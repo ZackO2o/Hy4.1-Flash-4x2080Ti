@@ -1088,7 +1088,7 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
             sl.in_thinking = cand->sp.enable_thinking;
             sl.think_toks = 0;
             sl.phase_tok_start = 0;
-            sl.think_budget = tp4_detail::compute_think_budget(cand->sp.max_new_tokens, cand->sp.max_thinking_tokens);
+            sl.think_budget = tp4_detail::compute_think_budget(cand->sp.max_new_tokens, cand->sp.max_thinking_tokens, &cand->prompt);
             if (!cand->on_token && !cand->sp.stop_sequences.empty()) {
                 for (const auto& ss : cand->sp.stop_sequences) {
                     if (ss.size() > sl.max_stop_len) sl.max_stop_len = ss.size();

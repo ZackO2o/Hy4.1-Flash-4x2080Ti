@@ -199,7 +199,7 @@ struct SpecMoeWorkspace {
     int32_t* mid_g128_packed = nullptr; // [256 * 3 * 32] int32 = 96 KB
     float*   mid_g128_sc = nullptr;     // [256 * 3] float
     int32_t* mid_g128_sum8 = nullptr;   // [256 * 3] int32
-    half*    dn_compact = nullptr;      // [256 * 1536] FP16 = 768 KB (Zero-Atomic CSR Down!)
+    float*   dn_compact = nullptr;      // [512 * 1536] FP32 = 3.0 MiB (Zero-Atomic Bit-Exact FP32 CSR Down!)
 };
 
 // Multi-SM Fast Batched iHC Pre + RMSNorm for M <= 8 (saturates all 68 SMs -> 3.5x faster!)

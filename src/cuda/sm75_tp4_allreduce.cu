@@ -742,9 +742,13 @@ __global__ void __launch_bounds__(512) tp4_hier_allreduce_smallM_fp16_kernel(
             uint4 other = my_src8[i];
             float4 t0, t1;
             uint4 t8 = add_unpack8(mine, other, t0, t1);
-            buf4[i * 2]     = t0;
-            buf4[i * 2 + 1] = t1;
-            my_scr8[i]      = t8;
+            my_scr8[i] = t8;
+            // Symmetric FP16 round-trip across ALL 4 ranks & ALL M=1..15 (0 cross-rank/M drift!)
+            const auto* ht = reinterpret_cast<const half2*>(&t8);
+            float2 r0 = __half22float2(ht[0]), r1 = __half22float2(ht[1]);
+            float2 r2 = __half22float2(ht[2]), r3 = __half22float2(ht[3]);
+            buf4[i * 2]     = make_float4(r0.x, r0.y, r1.x, r1.y);
+            buf4[i * 2 + 1] = make_float4(r2.x, r2.y, r3.x, r3.y);
         }
         __syncthreads();
         if (tid == 0) {
@@ -1196,8 +1200,6 @@ __global__ void __launch_bounds__(512) tp4_split2ch_fp16_ar_fused_ihc_kernel(
         float2 fa3 = __half22float2(ha[3]), fb3 = __half22float2(hb[3]);
         float4 loc0 = make_float4(fa0.x + fb0.x, fa0.y + fb0.y, fa1.x + fb1.x, fa1.y + fb1.y);
         float4 loc1 = make_float4(fa2.x + fb2.x, fa2.y + fb2.y, fa3.x + fb3.x, fa3.y + fb3.y);
-        buf4[i * 2]     = loc0;
-        buf4[i * 2 + 1] = loc1;
         uint4 out;
         auto* ho = reinterpret_cast<half2*>(&out);
         ho[0] = __floats2half2_rn(loc0.x, loc0.y);
@@ -1205,6 +1207,11 @@ __global__ void __launch_bounds__(512) tp4_split2ch_fp16_ar_fused_ihc_kernel(
         ho[2] = __floats2half2_rn(loc1.x, loc1.y);
         ho[3] = __floats2half2_rn(loc1.z, loc1.w);
         peer_dst8[i] = out;
+        // Store exact FP16-rounded pair sum so both sockets add identical FP16 operands!
+        float2 q0 = __half22float2(ho[0]), q1 = __half22float2(ho[1]);
+        float2 q2 = __half22float2(ho[2]), q3 = __half22float2(ho[3]);
+        buf4[i * 2]     = make_float4(q0.x, q0.y, q1.x, q1.y);
+        buf4[i * 2 + 1] = make_float4(q2.x, q2.y, q3.x, q3.y);
     }
     __syncthreads();
     if (tid == 0) {
@@ -1226,8 +1233,6 @@ __global__ void __launch_bounds__(512) tp4_split2ch_fp16_ar_fused_ihc_kernel(
         float2 g3 = __half22float2(hb[3]);
         float4 o0 = make_float4(loc0.x + g0.x, loc0.y + g0.y, loc0.z + g1.x, loc0.w + g1.y);
         float4 o1 = make_float4(loc1.x + g2.x, loc1.y + g2.y, loc1.z + g3.x, loc1.w + g3.y);
-        dst4[i * 2]     = o0;
-        dst4[i * 2 + 1] = o1;
         uint4 out;
         auto* ho = reinterpret_cast<half2*>(&out);
         ho[0] = __floats2half2_rn(o0.x, o0.y);
@@ -1235,6 +1240,10 @@ __global__ void __launch_bounds__(512) tp4_split2ch_fp16_ar_fused_ihc_kernel(
         ho[2] = __floats2half2_rn(o1.x, o1.y);
         ho[3] = __floats2half2_rn(o1.z, o1.w);
         my_scr8[i] = out;
+        float2 r0 = __half22float2(ho[0]), r1 = __half22float2(ho[1]);
+        float2 r2 = __half22float2(ho[2]), r3 = __half22float2(ho[3]);
+        dst4[i * 2]     = make_float4(r0.x, r0.y, r1.x, r1.y);
+        dst4[i * 2 + 1] = make_float4(r2.x, r2.y, r3.x, r3.y);
     }
     __syncthreads();
     if (tid == 0) {
@@ -1520,14 +1529,17 @@ __global__ void __launch_bounds__(512) tp4_hier_fp16_ar_fused_ihc_m23_kernel(
         for (int i = tid; i < n8; i += 512) {
             float4 loc0 = buf4[i * 2];
             float4 loc1 = buf4[i * 2 + 1];
+            // Symmetric FP16 round-trip on local operand matching split2ch/smallM (0 cross-rank/M drift!)
+            float2 l0 = __half22float2(__floats2half2_rn(loc0.x, loc0.y));
+            float2 l1 = __half22float2(__floats2half2_rn(loc0.z, loc0.w));
+            float2 l2 = __half22float2(__floats2half2_rn(loc1.x, loc1.y));
+            float2 l3 = __half22float2(__floats2half2_rn(loc1.z, loc1.w));
             uint4 p = peer_scr8[i];
             const auto* hp = reinterpret_cast<const half2*>(&p);
             float2 f0 = __half22float2(hp[0]), f1 = __half22float2(hp[1]);
             float2 f2 = __half22float2(hp[2]), f3 = __half22float2(hp[3]);
-            float4 sum0 = make_float4(loc0.x + f0.x, loc0.y + f0.y, loc0.z + f1.x, loc0.w + f1.y);
-            float4 sum1 = make_float4(loc1.x + f2.x, loc1.y + f2.y, loc1.z + f3.x, loc1.w + f3.y);
-            s_b4[i * 2]     = sum0;
-            s_b4[i * 2 + 1] = sum1;
+            float4 sum0 = make_float4(l0.x + f0.x, l0.y + f0.y, l1.x + f1.x, l1.y + f1.y);
+            float4 sum1 = make_float4(l2.x + f2.x, l2.y + f2.y, l3.x + f3.x, l3.y + f3.y);
             uint4 out;
             auto* ho = reinterpret_cast<half2*>(&out);
             ho[0] = __floats2half2_rn(sum0.x, sum0.y);
@@ -1535,6 +1547,10 @@ __global__ void __launch_bounds__(512) tp4_hier_fp16_ar_fused_ihc_m23_kernel(
             ho[2] = __floats2half2_rn(sum1.x, sum1.y);
             ho[3] = __floats2half2_rn(sum1.z, sum1.w);
             peer_dst8[i] = out;
+            float2 q0 = __half22float2(ho[0]), q1 = __half22float2(ho[1]);
+            float2 q2 = __half22float2(ho[2]), q3 = __half22float2(ho[3]);
+            s_b4[i * 2]     = make_float4(q0.x, q0.y, q1.x, q1.y);
+            s_b4[i * 2 + 1] = make_float4(q2.x, q2.y, q3.x, q3.y);
         }
         __syncthreads();
         if (tid == 0) {
@@ -1552,8 +1568,6 @@ __global__ void __launch_bounds__(512) tp4_hier_fp16_ar_fused_ihc_m23_kernel(
             float2 g2 = __half22float2(ho[2]), g3 = __half22float2(ho[3]);
             float4 t0 = make_float4(sum0.x + g0.x, sum0.y + g0.y, sum0.z + g1.x, sum0.w + g1.y);
             float4 t1 = make_float4(sum1.x + g2.x, sum1.y + g2.y, sum1.z + g3.x, sum1.w + g3.y);
-            s_b4[i * 2]     = t0;
-            s_b4[i * 2 + 1] = t1;
             uint4 out;
             auto* h2 = reinterpret_cast<half2*>(&out);
             h2[0] = __floats2half2_rn(t0.x, t0.y);
@@ -1561,6 +1575,10 @@ __global__ void __launch_bounds__(512) tp4_hier_fp16_ar_fused_ihc_m23_kernel(
             h2[2] = __floats2half2_rn(t1.x, t1.y);
             h2[3] = __floats2half2_rn(t1.z, t1.w);
             my_scr8[i] = out;
+            float2 r0 = __half22float2(h2[0]), r1 = __half22float2(h2[1]);
+            float2 r2 = __half22float2(h2[2]), r3 = __half22float2(h2[3]);
+            s_b4[i * 2]     = make_float4(r0.x, r0.y, r1.x, r1.y);
+            s_b4[i * 2 + 1] = make_float4(r2.x, r2.y, r3.x, r3.y);
         }
         __syncthreads();
         if (tid == 0) {
@@ -1756,19 +1774,28 @@ __global__ void __launch_bounds__(512) tp4_hier_fp16_ar_fused_ihc_m1_kernel(
 
         float4 sum0, sum1;
         if (tid < n8) {
+            // Symmetric FP16 round-trip on local operand matching m23/smallM/split2ch (0 cross-rank/M drift!)
+            float2 l0 = __half22float2(__floats2half2_rn(loc0.x, loc0.y));
+            float2 l1 = __half22float2(__floats2half2_rn(loc0.z, loc0.w));
+            float2 l2 = __half22float2(__floats2half2_rn(loc1.x, loc1.y));
+            float2 l3 = __half22float2(__floats2half2_rn(loc1.z, loc1.w));
             uint4 p = peer_scr8[tid];
             const auto* hp = reinterpret_cast<const half2*>(&p);
             float2 f0 = __half22float2(hp[0]), f1 = __half22float2(hp[1]);
             float2 f2 = __half22float2(hp[2]), f3 = __half22float2(hp[3]);
-            sum0 = make_float4(loc0.x + f0.x, loc0.y + f0.y, loc0.z + f1.x, loc0.w + f1.y);
-            sum1 = make_float4(loc1.x + f2.x, loc1.y + f2.y, loc1.z + f3.x, loc1.w + f3.y);
+            float4 p0 = make_float4(l0.x + f0.x, l0.y + f0.y, l1.x + f1.x, l1.y + f1.y);
+            float4 p1 = make_float4(l2.x + f2.x, l2.y + f2.y, l3.x + f3.x, l3.y + f3.y);
             uint4 out;
             auto* ho = reinterpret_cast<half2*>(&out);
-            ho[0] = __floats2half2_rn(sum0.x, sum0.y);
-            ho[1] = __floats2half2_rn(sum0.z, sum0.w);
-            ho[2] = __floats2half2_rn(sum1.x, sum1.y);
-            ho[3] = __floats2half2_rn(sum1.z, sum1.w);
+            ho[0] = __floats2half2_rn(p0.x, p0.y);
+            ho[1] = __floats2half2_rn(p0.z, p0.w);
+            ho[2] = __floats2half2_rn(p1.x, p1.y);
+            ho[3] = __floats2half2_rn(p1.z, p1.w);
             peer_dst8[tid] = out;
+            float2 q0 = __half22float2(ho[0]), q1 = __half22float2(ho[1]);
+            float2 q2 = __half22float2(ho[2]), q3 = __half22float2(ho[3]);
+            sum0 = make_float4(q0.x, q0.y, q1.x, q1.y);
+            sum1 = make_float4(q2.x, q2.y, q3.x, q3.y);
         }
         __syncthreads();
         if (tid == 0) {
@@ -1784,8 +1811,6 @@ __global__ void __launch_bounds__(512) tp4_hier_fp16_ar_fused_ihc_m1_kernel(
             float2 g2 = __half22float2(ho[2]), g3 = __half22float2(ho[3]);
             float4 t0 = make_float4(sum0.x + g0.x, sum0.y + g0.y, sum0.z + g1.x, sum0.w + g1.y);
             float4 t1 = make_float4(sum1.x + g2.x, sum1.y + g2.y, sum1.z + g3.x, sum1.w + g3.y);
-            sb4[tid * 2]     = t0;
-            sb4[tid * 2 + 1] = t1;
             uint4 out;
             auto* h2 = reinterpret_cast<half2*>(&out);
             h2[0] = __floats2half2_rn(t0.x, t0.y);
@@ -1793,6 +1818,10 @@ __global__ void __launch_bounds__(512) tp4_hier_fp16_ar_fused_ihc_m1_kernel(
             h2[2] = __floats2half2_rn(t1.x, t1.y);
             h2[3] = __floats2half2_rn(t1.z, t1.w);
             my_scr8[tid] = out;
+            float2 r0 = __half22float2(h2[0]), r1 = __half22float2(h2[1]);
+            float2 r2 = __half22float2(h2[2]), r3 = __half22float2(h2[3]);
+            sb4[tid * 2]     = make_float4(r0.x, r0.y, r1.x, r1.y);
+            sb4[tid * 2 + 1] = make_float4(r2.x, r2.y, r3.x, r3.y);
         }
         __syncthreads();
         if (tid == 0) {
@@ -2120,7 +2149,7 @@ void Tp4Communicator::allreduce_fp16_fused_rmsnorm_ihc(
     } else {
         static const int32_t s_ar_i8_min_m = []() {
             const char* e = std::getenv("HUATENG_DECODE_AR_I8_MIN_M");
-            return (e && e[0]) ? std::atoi(e) : 16;
+            return (e && e[0]) ? std::atoi(e) : 0;
         }();
         if (s_ar_i8_min_m > 0 && M >= s_ar_i8_min_m && M <= 32 && ((M * D) & 255) == 0) {
             tp4_split2ch_g128i8_ar_kernel<<<ar_grid, 512, 0, stream>>>(

@@ -2583,28 +2583,24 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
     bool in_thinking = eff_sp.enable_thinking;
     int32_t think_toks = 0;
     size_t phase_tok_start = 0;
-    int32_t think_budget = tp4_detail::compute_think_budget(eff_sp.max_new_tokens, eff_sp.max_thinking_tokens);
-    bool artifact_think_capped = false;
-    int32_t next_artifact_check = eff_sp.max_new_tokens / 5;
+    int32_t think_budget = tp4_detail::compute_think_budget(eff_sp.max_new_tokens, eff_sp.max_thinking_tokens, &prompt);
+    bool artifact_think_capped = (eff_sp.max_thinking_tokens == 0 &&
+                                  eff_sp.max_new_tokens >= 2048 && eff_sp.max_new_tokens <= 6144 &&
+                                  tp4_detail::has_svg_markup_hint(prompt));
+    int32_t next_artifact_check = eff_sp.max_new_tokens / 10;
     auto should_close_think_budget = [&](int32_t last_tok, const std::vector<int32_t>& gen_vec) -> bool {
-        // Long-artifact double-drafting guard: if the model is planning/drafting a large SVG/HTML
-        // artifact inside <think> under a 2K..6K token cap, reserve 80% of max_new_tokens for the
-        // final artifact so complex SVGs finish cleanly with </svg> and finish_reason="stop"!
+        // Fallback CoT markup detector for prompts that don't name SVG/HTML explicitly.
         if (!artifact_think_capped && eff_sp.max_thinking_tokens == 0 &&
             eff_sp.max_new_tokens >= 2048 && eff_sp.max_new_tokens <= 6144 &&
             think_toks >= next_artifact_check) {
             next_artifact_check = think_toks + 32;
             const std::string cot_so_far = tokenizer_.decode(gen_vec);
-            int markup_hits = 0;
-            if (cot_so_far.find("<svg") != std::string::npos || cot_so_far.find("viewBox") != std::string::npos ||
-                cot_so_far.find("<!DOCTYPE") != std::string::npos || cot_so_far.find("<html") != std::string::npos) {
-                markup_hits += 2;
-            }
+            int markup_hits = tp4_detail::has_svg_markup_hint(cot_so_far) ? 2 : 0;
             if (cot_so_far.find("<path") != std::string::npos) ++markup_hits;
             if (cot_so_far.find("<circle") != std::string::npos || cot_so_far.find("<ellipse") != std::string::npos) ++markup_hits;
             if (cot_so_far.find("<line") != std::string::npos || cot_so_far.find("<polygon") != std::string::npos) ++markup_hits;
             if (markup_hits >= 2) {
-                think_budget = std::min(think_budget, eff_sp.max_new_tokens / 5);
+                think_budget = std::min(think_budget, eff_sp.max_new_tokens / 10);
                 artifact_think_capped = true;
             }
         }

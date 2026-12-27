@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cuda_fp16.h>
 #include <cstdint>
+#include <cstring>
+#include <string>
 
 #include "huateng/loader.hpp"
 #include "huateng/memory_tier.hpp"
@@ -10,11 +12,39 @@
 namespace huateng {
 namespace tp4_detail {
 
-// Single source of truth for proportional thinking budget (shared by solo & continuous batcher).
-// Reserves ~30% for the final answer (2,868 CoT at 4096; 5,735 CoT at 8192); long SVG/HTML
-// artifacts double-drafted inside <think> are capped early at max_new_tokens/4 via
-// `is_drafting_long_artifact_in_think` so neither deep math proofs nor 4K SVGs truncate!
-inline int32_t compute_think_budget(int32_t max_new_tokens, int32_t max_thinking_tokens) {
+// Case-insensitive standalone word/markup check for SVG/HTML vector-artifact prompts.
+inline bool has_svg_markup_hint(const std::string& hay) {
+    if (hay.find("<svg") != std::string::npos || hay.find("viewBox") != std::string::npos ||
+        hay.find("<!DOCTYPE") != std::string::npos || hay.find("<html") != std::string::npos) {
+        return true;
+    }
+    auto is_alnum = [](unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+    };
+    const size_t n = hay.size();
+    for (size_t i = 0; i + 3 <= n; ++i) {
+        unsigned char c0 = static_cast<unsigned char>(hay[i]);
+        unsigned char c1 = static_cast<unsigned char>(hay[i + 1]);
+        unsigned char c2 = static_cast<unsigned char>(hay[i + 2]);
+        if (c0 >= 'A' && c0 <= 'Z') c0 = static_cast<unsigned char>(c0 + 32);
+        if (c1 >= 'A' && c1 <= 'Z') c1 = static_cast<unsigned char>(c1 + 32);
+        if (c2 >= 'A' && c2 <= 'Z') c2 = static_cast<unsigned char>(c2 + 32);
+        if (c0 == 's' && c1 == 'v' && c2 == 'g') {
+            const bool lo = (i == 0) || !is_alnum(static_cast<unsigned char>(hay[i - 1]));
+            const bool hi = (i + 3 == n) || !is_alnum(static_cast<unsigned char>(hay[i + 3]));
+            if (lo && hi) return true;
+        }
+    }
+    return false;
+}
+
+// Single source of truth for proportional thinking budget (shared by solo, batch & multimodal).
+// Reserves ~30% for the final answer (2,868 CoT at 4096) and caps auto-CoT at 3,072 for
+// max_new_tokens <= 16384 (preventing 5K+ self-doubt loops unless max_thinking_tokens is explicit);
+// standalone SVG/HTML markup generation under 2K..6K caps reserves 90% (409 CoT at 4096) so
+// complex SVGs always close cleanly with </svg> and finish_reason="stop".
+inline int32_t compute_think_budget(int32_t max_new_tokens, int32_t max_thinking_tokens,
+                                    const std::string* prompt_opt = nullptr) {
     if (max_thinking_tokens > 0) return max_thinking_tokens;
     const int32_t reserve_ans = (max_new_tokens <= 128)
         ? std::max<int32_t>(16, max_new_tokens / 3)
@@ -23,7 +53,14 @@ inline int32_t compute_think_budget(int32_t max_new_tokens, int32_t max_thinking
             : (max_new_tokens <= 16384)
                 ? std::max<int32_t>(384, (max_new_tokens * 30) / 100)
                 : std::min<int32_t>(6144, max_new_tokens / 3);
-    return std::min<int32_t>(32768, std::max<int32_t>(8, max_new_tokens - reserve_ans));
+    int32_t budget = std::min<int32_t>(32768, std::max<int32_t>(8, max_new_tokens - reserve_ans));
+    if (max_new_tokens <= 16384) {
+        budget = std::min<int32_t>(budget, 3072);
+    }
+    if (prompt_opt && max_new_tokens >= 2048 && max_new_tokens <= 6144 && has_svg_markup_hint(*prompt_opt)) {
+        budget = std::min<int32_t>(budget, max_new_tokens / 10);
+    }
+    return budget;
 }
 
 float* upload_fp32_full(const MappedTensor* mt, int32_t gpu_id, TieredMemoryManager& mem);

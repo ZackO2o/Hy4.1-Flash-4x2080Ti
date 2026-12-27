@@ -1655,9 +1655,9 @@ __global__ void __launch_bounds__(128) mla_verify_step1_qlat_smallM_kernel(
                          fmaxf(fabsf(f2.x), fabsf(f2.y)));
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
-        float sc  = fmaxf(mx, 1e-8f) / 127.0f;
+        float sc  = fmaxf(mx, 1e-8f) * (1.0f / 127.0f);
         float inv = 1.0f / sc;
-        if (lane == 0) s_qsc[m] = sc;
+        if (lane == 0) s_qsc[m] = sc * scale;
         int8_t* dst = &s_qi8[m][lane * 6];
         dst[0] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(f0.x * inv))));
         dst[1] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(f0.y * inv))));
@@ -1677,7 +1677,7 @@ __global__ void __launch_bounds__(128) mla_verify_step1_qlat_smallM_kernel(
         const int4* w16 = reinterpret_cast<const int4*>(w_knope_T_i8_H512x192 + (static_cast<size_t>(h) * 512 + d) * 192);
         wv = __ldcs(&w16[j]);
     }
-    const float wsc = (j == 0) ? (__ldg(&w_knope_T_sc_H512[static_cast<size_t>(h) * 512 + d]) * scale) : 0.0f;
+    const float wsc = (j == 0) ? __ldg(&w_knope_T_sc_H512[static_cast<size_t>(h) * 512 + d]) : 0.0f;
 
     for (int m = 0; m < M; ++m) {
         int32_t acc = 0;
@@ -1688,7 +1688,7 @@ __global__ void __launch_bounds__(128) mla_verify_step1_qlat_smallM_kernel(
         #pragma unroll
         for (int off = 8; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
         if (j == 0) {
-            q_lat_MH512[(static_cast<size_t>(m) * H_loc + h) * 512 + d] = static_cast<float>(acc) * s_qsc[m] * wsc;
+            q_lat_MH512[(static_cast<size_t>(m) * H_loc + h) * 512 + d] = static_cast<float>(acc) * (s_qsc[m] * wsc);
         }
     }
 }
@@ -1924,7 +1924,7 @@ __global__ void __launch_bounds__(128) mla_verify_step3_wv_smallM_kernel(
             fmaxf(fmaxf(fabsf(v3.x), fabsf(v3.y)), fmaxf(fabsf(v3.z), fabsf(v3.w)))));
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
-        float sc  = fmaxf(mx, 1e-8f) / 127.0f;
+        float sc  = fmaxf(mx, 1e-8f) * (1.0f / 127.0f);
         float inv = 1.0f / sc;
         if (lane == 0) s_csc[m] = sc;
         auto pack4 = [&](float4 v) -> uint32_t {
@@ -1950,7 +1950,7 @@ __global__ void __launch_bounds__(128) mla_verify_step3_wv_smallM_kernel(
         acc = warp_sum_i(acc);
         if (lane == 0) {
             out_all_MH256[(static_cast<size_t>(m) * H_loc + h) * 256 + row] =
-                __float2half(static_cast<float>(acc) * s_csc[m] * wsc);
+                __float2half(static_cast<float>(acc) * (s_csc[m] * wsc));
         }
     }
 }
@@ -1988,7 +1988,7 @@ __global__ void __launch_bounds__(128) mla_verify_step3_wv_lg_fused_smallM_tpl(
             fmaxf(fmaxf(fabsf(v3.x), fabsf(v3.y)), fmaxf(fabsf(v3.z), fabsf(v3.w)))));
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
-        float sc  = fmaxf(mx, 1e-8f) / 127.0f;
+        float sc  = fmaxf(mx, 1e-8f) * (1.0f / 127.0f);
         float inv = 1.0f / sc;
         if (lane == 0) s_csc[m] = sc;
         auto pack4 = [&](float4 v) -> uint32_t {
@@ -2015,7 +2015,7 @@ __global__ void __launch_bounds__(128) mla_verify_step3_wv_lg_fused_smallM_tpl(
         int4 cv = *reinterpret_cast<const int4*>(&s_ci8[m][lane * 16]);
         int32_t acc = __dp4a(wv.w, cv.w, __dp4a(wv.z, cv.z, __dp4a(wv.y, cv.y, __dp4a(wv.x, cv.x, 0))));
         acc = warp_sum_i(acc);
-        v_out[m] = (lane == 0) ? (static_cast<float>(acc) * s_csc[m] * wsc) : 0.0f;
+        v_out[m] = (lane == 0) ? (static_cast<float>(acc) * (s_csc[m] * wsc)) : 0.0f;
     }
 
     // Immediately stream linear_gate[grow, K] x X_i8[m, K] in the SAME warp (0 attn_out HBM roundtrip!)
@@ -2410,7 +2410,7 @@ __global__ void __launch_bounds__(256, 4) spec_moe_dn_w4a8_csr_noatomic_kernel(
     const int32_t* __restrict__ mid_packed, // [M*16, 3, 16, 2]
     const float*   __restrict__ mid_sc,     // [M*16, 3]
     const int32_t* __restrict__ mid_sum8,   // [M*16, 3]
-    half*          __restrict__ dn_compact, // [M*16, dim]
+    float*         __restrict__ dn_compact, // [M*16, dim] exact FP32 (0-ULP parity with M=1!)
     int32_t dim, int32_t inter_local) {
     const int32_t u = blockIdx.y;
     if (u >= *d_num_unique) return;
@@ -2461,30 +2461,30 @@ __global__ void __launch_bounds__(256, 4) spec_moe_dn_w4a8_csr_noatomic_kernel(
             d1 -= __ldg(&m8_base[1]);
             d2 -= __ldg(&m8_base[2]);
         }
-        float acc = fmaf(s0 * __ldg(&ms_base[0]), static_cast<float>(d0),
-                    fmaf(s1 * __ldg(&ms_base[1]), static_cast<float>(d1),
-                         s2 * __ldg(&ms_base[2]) * static_cast<float>(d2)));
+        float acc = fmaf(s0 * __ldg(&ms_base[0]), static_cast<float>(d0), 0.0f);
+        acc = fmaf(s1 * __ldg(&ms_base[1]), static_cast<float>(d1), acc);
+        acc = fmaf(s2 * __ldg(&ms_base[2]), static_cast<float>(d2), acc);
         #pragma unroll
         for (int off = 8; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
         if (j == 0) {
-            dn_compact[static_cast<size_t>(slot) * dim + row] = __float2half(rw * acc);
+            dn_compact[static_cast<size_t>(slot) * dim + row] = rw * acc;
         }
     }
 }
 
 __global__ void __launch_bounds__(256) spec_moe_dn_reduce16_kernel(
-    const half* __restrict__ dn_compact,     // [M * 16, dim]
-    float*      __restrict__ y_latent_partial, // [M, dim]
+    const float* __restrict__ dn_compact,      // [M * 16, dim] exact FP32
+    float*       __restrict__ y_latent_partial, // [M, dim]
     int32_t dim) {
     const int32_t m    = blockIdx.y;
     const int32_t col2 = blockIdx.x * blockDim.x + threadIdx.x;
     const int32_t dim2 = dim >> 1;
     if (col2 >= dim2) return;
-    const half2* base = reinterpret_cast<const half2*>(dn_compact + static_cast<size_t>(m * 16) * dim) + col2;
+    const float2* base = reinterpret_cast<const float2*>(dn_compact + static_cast<size_t>(m * 16) * dim) + col2;
     float s0 = 0.0f, s1 = 0.0f;
     #pragma unroll
     for (int k = 0; k < 16; ++k) {
-        float2 f = __half22float2(base[static_cast<size_t>(k) * dim2]);
+        float2 f = base[static_cast<size_t>(k) * dim2];
         s0 += f.x;
         s1 += f.y;
     }
@@ -2643,10 +2643,11 @@ __global__ void __launch_bounds__(64, 8) sm75_tp4_moe_dn_w4a8_m1_kernel(
             if (j == 0) dd -= s_ms8[k * 3 + 2];
             acc = fmaf(__half2float(__ldg(&S_down[2])) * s_msc[k * 3 + 2], static_cast<float>(dd), acc);
         }
-        tot = fmaf(s_rw[k], acc, tot);
+        // Reduce 16 lanes per expert FIRST so M=1/2 matches CSR M=3..10 bit-for-bit in FP32!
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+        if (j == 0) tot += s_rw[k] * acc;
     }
-    #pragma unroll
-    for (int off = 8; off > 0; off >>= 1) tot += __shfl_down_sync(0xFFFFFFFFu, tot, off);
     if (j == 0) {
         y_latent_partial_1536[row] = tot;
     }

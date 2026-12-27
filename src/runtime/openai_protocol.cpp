@@ -990,6 +990,60 @@ bool validate_response_format_obj(const std::string& rf_obj,
         return true;
     }
     if (out_type == "json_schema") {
+        auto validate_schema_obj = [&](const std::string& schema_val, const char* label) -> bool {
+            if (!is_json_literal_value(schema_val)) {
+                out_err_msg = std::string(label) + " must be a valid JSON object";
+                out_err_code = "invalid_json_schema";
+                return false;
+            }
+            size_t ts = 0, te = 0;
+            if (find_top_level_json_val(schema_val, "type", ts, te) && ts < te) {
+                auto is_legal_js_type = [](const std::string& t) {
+                    return t == "object" || t == "array" || t == "string" ||
+                           t == "integer" || t == "number" || t == "boolean" || t == "null";
+                };
+                if (schema_val[ts] == '"') {
+                    size_t q = ts;
+                    std::string t = parse_json_str_at(schema_val, q);
+                    if (!is_legal_js_type(t)) {
+                        out_err_msg = std::string(label) + " has unsupported JSON Schema type '" + t + "'";
+                        out_err_code = "invalid_json_schema";
+                        return false;
+                    }
+                } else if (schema_val[ts] == '[') {
+                    size_t p = ts + 1;
+                    bool saw_any = false;
+                    while (p < te) {
+                        while (p < te && (schema_val[p] == ' ' || schema_val[p] == '\t' || schema_val[p] == '\n' || schema_val[p] == '\r')) ++p;
+                        if (p >= te || schema_val[p] == ']') break;
+                        if (schema_val[p] != '"') {
+                            out_err_msg = std::string(label) + ".type array must contain strings";
+                            out_err_code = "invalid_json_schema";
+                            return false;
+                        }
+                        std::string t = parse_json_str_at(schema_val, p);
+                        if (!is_legal_js_type(t)) {
+                            out_err_msg = std::string(label) + " has unsupported JSON Schema type '" + t + "'";
+                            out_err_code = "invalid_json_schema";
+                            return false;
+                        }
+                        saw_any = true;
+                        while (p < te && (schema_val[p] == ' ' || schema_val[p] == '\t' || schema_val[p] == '\n' || schema_val[p] == '\r')) ++p;
+                        if (p < te && schema_val[p] == ',') ++p;
+                    }
+                    if (!saw_any) {
+                        out_err_msg = std::string(label) + ".type array must be non-empty";
+                        out_err_code = "invalid_json_schema";
+                        return false;
+                    }
+                } else {
+                    out_err_msg = std::string(label) + ".type must be a string or array of strings";
+                    out_err_code = "invalid_json_schema";
+                    return false;
+                }
+            }
+            return true;
+        };
         size_t jss = 0, jse = 0;
         if (find_top_level_json_val(rf_obj, "json_schema", jss, jse) && jss < jse) {
             if (rf_obj[jss] != '{') {
@@ -1005,11 +1059,7 @@ bool validate_response_format_obj(const std::string& rf_obj,
                 return false;
             }
             std::string schema_val = js_obj.substr(ss, se - ss);
-            if (!is_json_literal_value(schema_val)) {
-                out_err_msg = "response_format.json_schema.schema must be a valid JSON object";
-                out_err_code = "invalid_json_schema";
-                return false;
-            }
+            if (!validate_schema_obj(schema_val, "response_format.json_schema.schema")) return false;
             out_schema_str = std::move(schema_val);
             return true;
         }
@@ -1017,11 +1067,7 @@ bool validate_response_format_obj(const std::string& rf_obj,
             size_t ss = 0, se = 0;
             if (find_top_level_json_val(rf_obj, "schema", ss, se) && ss < se && rf_obj[ss] == '{') {
                 std::string schema_val = rf_obj.substr(ss, se - ss);
-                if (!is_json_literal_value(schema_val)) {
-                    out_err_msg = "format.schema must be a valid JSON object";
-                    out_err_code = "invalid_json_schema";
-                    return false;
-                }
+                if (!validate_schema_obj(schema_val, "format.schema")) return false;
                 out_schema_str = std::move(schema_val);
                 return true;
             }
