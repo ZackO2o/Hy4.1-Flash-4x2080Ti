@@ -1271,11 +1271,44 @@ void write_typed_arg_json(std::ostringstream& args,
         return;
     }
     std::string v_trim = trim_ascii_ws(raw_val);
+    if (expected_type == "boolean") {
+        std::string lo = v_trim;
+        if (lo.size() >= 2 && ((lo.front() == '"' && lo.back() == '"') || (lo.front() == '\'' && lo.back() == '\''))) {
+            lo = trim_ascii_ws(lo.substr(1, lo.size() - 2));
+        }
+        for (char& ch : lo) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        }
+        if (lo == "true")  { args << "true";  return; }
+        if (lo == "false") { args << "false"; return; }
+    }
+    if (expected_type == "integer" || expected_type == "number") {
+        std::string num = v_trim;
+        if (num.size() >= 2 && ((num.front() == '"' && num.back() == '"') || (num.front() == '\'' && num.back() == '\''))) {
+            num = trim_ascii_ws(num.substr(1, num.size() - 2));
+        }
+        if (!num.empty() && (num[0] == '-' || (num[0] >= '0' && num[0] <= '9')) && is_json_literal_value(num)) {
+            args << num;
+            return;
+        }
+    }
     if (is_json_literal_value(v_trim)) {
         args << v_trim;
-    } else {
-        args << "\"" << json_escape(raw_val) << "\"";
+        return;
     }
+    // Safe Python-style single-quoted list recovery (e.g. `['ctrl', 'shift', 'p']`) for declared array params.
+    if (expected_type == "array" && v_trim.size() >= 2 && v_trim.front() == '[' && v_trim.back() == ']' &&
+        v_trim.find('"') == std::string::npos && v_trim.find('\'') != std::string::npos) {
+        std::string conv = v_trim;
+        for (char& ch : conv) {
+            if (ch == '\'') ch = '"';
+        }
+        if (is_json_literal_value(conv)) {
+            args << conv;
+            return;
+        }
+    }
+    args << "\"" << json_escape(raw_val) << "\"";
 }
 
 // Parse a complete JSON object {"name":"...", "arguments":{...}|"..."} (in any key order) into ToolCallItem.
@@ -1635,7 +1668,9 @@ bool parse_hy41_tool_calls(const std::string& content_in,
                 if (!trimmed.empty() && trimmed.front() == '{' && trimmed.back() == '}') {
                     // Fallback 1b: JSON object inside native <tool_call:opensource>...</tool_call:opensource>
                     huateng::ToolCallItem tci;
-                    if (parse_json_tool_call_obj(trimmed, param_types, tc_seq.fetch_add(1), tci)) {
+                    const uint64_t sid = tc_seq.fetch_add(1);
+                    if (parse_json_tool_call_obj(trimmed, param_types, sid, tci) ||
+                        repair_drifted_json_tool_call_obj(trimmed, param_types, sid, tci)) {
                         out_calls.push_back(std::move(tci));
                     }
                 } else if (!trimmed.empty() && trimmed.find('<') == std::string::npos &&
@@ -1866,6 +1901,40 @@ bool parse_hy41_tool_calls(const std::string& content_in,
             size_t wp = find_dsml_tag(content_in, false, "function_calls", 0, wrap_after);
             if (wp != std::string::npos && wp < cut) cut = wp;
             out_clean_content = content_in.substr(0, cut);
+            while (!out_clean_content.empty() && (out_clean_content.back() == '\n' || out_clean_content.back() == '\r' || out_clean_content.back() == ' ')) {
+                out_clean_content.pop_back();
+            }
+            return true;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Path 4: Drifted generic `<tool_call>{...}</tool_call>` (strictly whitelisted by declared tools!)
+    // -------------------------------------------------------------------------
+    {
+        static const std::string kGenB = "<tool_call>";
+        static const std::string kGenE = "</tool_call>";
+        size_t first_hit = std::string::npos;
+        size_t pos = 0;
+        while (pos < content_in.size()) {
+            size_t gs = content_in.find(kGenB, pos);
+            if (gs == std::string::npos) break;
+            if (first_hit == std::string::npos) first_hit = gs;
+            size_t ge = content_in.find(kGenE, gs + kGenB.size());
+            if (ge == std::string::npos) { if (out_truncated) *out_truncated = true; break; }
+            std::string body = trim_ascii_ws(content_in.substr(gs + kGenB.size(), ge - (gs + kGenB.size())));
+            if (!body.empty() && body.front() == '{') {
+                huateng::ToolCallItem tci;
+                const uint64_t sid = tc_seq.fetch_add(1);
+                if (parse_json_tool_call_obj(body, param_types, sid, tci) ||
+                    repair_drifted_json_tool_call_obj(body, param_types, sid, tci)) {
+                    out_calls.push_back(std::move(tci));
+                }
+            }
+            pos = ge + kGenE.size();
+        }
+        if (!out_calls.empty()) {
+            out_clean_content = content_in.substr(0, first_hit);
             while (!out_clean_content.empty() && (out_clean_content.back() == '\n' || out_clean_content.back() == '\r' || out_clean_content.back() == ' ')) {
                 out_clean_content.pop_back();
             }

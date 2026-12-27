@@ -519,13 +519,11 @@ std::vector<int32_t> BpeTokenizer::encode(const std::string& text, bool add_bos)
                 i = j;
                 continue;
             }
-            // Stage 3c: [optional space] + punct+ + [\r\n]*
+            // Stage 3c: ?[\p{P}\p{S}]+[\r\n]* (strict greedy match matching official tokenizer.json: preserves ://, ::, ->, ":", =")
             if ((clen == 1 && is_ascii_punct(static_cast<unsigned char>(chunk[i]))) ||
                 (clen == 1 && chunk[i] == ' ' && i + 1 < n && is_ascii_punct(static_cast<unsigned char>(chunk[i + 1])))) {
                 size_t j = (chunk[i] == ' ') ? (i + 1) : i;
                 while (j < n && is_ascii_punct(static_cast<unsigned char>(chunk[j]))) {
-                    if (j > i && !(chunk[i] == ' ' && j == i + 1) &&
-                        j + 1 < n && is_ascii_alpha(static_cast<unsigned char>(chunk[j + 1]))) break;
                     ++j;
                 }
                 while (j < n && (chunk[j] == '\r' || chunk[j] == '\n')) ++j;

@@ -700,7 +700,7 @@ Status Hy41Tp4Runner::generate_multimodal(const std::string& prompt,
     bool in_thinking = eff_sp.enable_thinking;
     int32_t think_toks = 0;
     size_t phase_tok_start = 0;
-    const int32_t think_budget = tp4_detail::compute_think_budget(eff_sp.max_new_tokens, eff_sp.max_thinking_tokens);
+    const int32_t think_budget = tp4_detail::compute_think_budget(eff_sp.max_new_tokens, eff_sp.max_thinking_tokens, &prompt);
     const bool need_filtered_decode = (!eff_sp.greedy || eff_sp.suppress_tool_tags || !eff_sp.enable_thinking);
     auto step_next_mm_tok = [&](int32_t cur_t) -> int32_t {
         if (!need_filtered_decode) {

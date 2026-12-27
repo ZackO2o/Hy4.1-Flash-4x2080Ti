@@ -361,7 +361,7 @@ int main(int argc, char** argv) {
                 auto uptime_s = std::chrono::duration_cast<std::chrono::seconds>(
                     std::chrono::steady_clock::now() - server_start_tp).count();
                 std::ostringstream oss;
-                oss << "{\"status\":\"ok\",\"engine\":\"HuaTeng\",\"version\":\"1.3.0\""
+                oss << "{\"status\":\"ok\",\"engine\":\"HuaTeng\",\"version\":\"1.3.1\""
                     << ",\"engram_63b\":" << (tp4.engram_loaded() ? "true" : "false")
                     << ",\"fp16_master_router\":true,\"hybrid_kv_i8\":true,\"json_schema_fsm\":true"
                     << ",\"anthropic_messages\":true,\"responses_api\":true,\"swarm_fanout\":true"
@@ -688,8 +688,21 @@ int main(int argc, char** argv) {
                 int32_t req_think_budget = std::max(0, jidx.i32("max_thinking_tokens", 0));
                 if (req_think_budget <= 0) req_think_budget = std::max(0, jidx.i32("thinking_budget", 0));
                 if (req_think_budget <= 0) req_think_budget = think_obj_budget;
+                // Honor distinct reasoning_effort tiers when no explicit token budget was provided:
+                //   low=512 (snappy agent/browser/GUI steps), medium=1536 (balanced), high=auto(<=3072), xhigh=8192!
+                if (req_think_budget <= 0 && pr.enable_thinking) {
+                    if (effort == "low") {
+                        req_think_budget = 512;
+                    } else if (effort == "medium") {
+                        req_think_budget = 1536;
+                    } else if (effort == "xhigh") {
+                        req_think_budget = 8192;
+                    }
+                }
                 if (req_think_budget > 0 && pr.req_sp.max_new_tokens > 1) {
-                    const int32_t reserve_answer = std::min<int32_t>(64, pr.req_sp.max_new_tokens / 2);
+                    const int32_t reserve_answer = std::min<int32_t>(
+                        std::max<int32_t>(64, (pr.req_sp.max_new_tokens * 25) / 100),
+                        std::max<int32_t>(1, pr.req_sp.max_new_tokens / 2));
                     const int32_t max_allowed_think = std::max<int32_t>(1, pr.req_sp.max_new_tokens - reserve_answer);
                     req_think_budget = std::min(req_think_budget, max_allowed_think);
                 } else if (pr.req_sp.max_new_tokens <= 1) {
@@ -852,7 +865,10 @@ int main(int argc, char** argv) {
                     }
                     if (tok_id == 120030) { // </think:opensource>
                         if (!pending_utf8.empty()) {
-                            if (!flush_delta(pending_utf8, in_think)) return false;
+                            std::string clean_tail = (pending_utf8.find('<') != std::string::npos)
+                                ? strip_hy41_tool_blocks(pending_utf8, true)
+                                : pending_utf8;
+                            if (!clean_tail.empty() && !flush_delta(clean_tail, in_think)) return false;
                             pending_utf8.clear();
                         }
                         in_think = false;
@@ -926,7 +942,7 @@ int main(int argc, char** argv) {
                     }
                     // Answer region: zero-leak SSE tool-tag & drifted-markup holdback (0 latency on normal prose)
                     if (pr.has_tools || pr.req_sp.suppress_tool_tags) {
-                        const bool strip_gen_xml = pr.req_sp.suppress_tool_tags;
+                        const bool strip_gen_xml = true;
                         size_t cut = find_tool_tag_start(pending_utf8, nullptr, strip_gen_xml);
                         if (cut != std::string::npos) {
                             if (cut > 0) {
