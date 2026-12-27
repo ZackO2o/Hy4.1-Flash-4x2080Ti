@@ -1088,18 +1088,7 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
             sl.in_thinking = cand->sp.enable_thinking;
             sl.think_toks = 0;
             sl.phase_tok_start = 0;
-            const int32_t b_reserve = (cand->sp.max_new_tokens <= 128)
-                ? std::max<int32_t>(16, cand->sp.max_new_tokens / 3)
-                : (cand->sp.max_new_tokens <= 1024)
-                    ? std::max<int32_t>(64, (cand->sp.max_new_tokens * 30) / 100)
-                    : (cand->sp.max_new_tokens <= 4096)
-                        ? std::max<int32_t>(384, (cand->sp.max_new_tokens * 58) / 100)
-                        : (cand->sp.max_new_tokens <= 16384)
-                            ? std::max<int32_t>(2400, (cand->sp.max_new_tokens * 42) / 100)
-                            : std::min<int32_t>(6144, cand->sp.max_new_tokens / 3);
-            sl.think_budget = (cand->sp.max_thinking_tokens > 0)
-                ? cand->sp.max_thinking_tokens
-                : std::min<int32_t>(32768, std::max<int32_t>(8, cand->sp.max_new_tokens - b_reserve));
+            sl.think_budget = tp4_detail::compute_think_budget(cand->sp.max_new_tokens, cand->sp.max_thinking_tokens);
             if (!cand->on_token && !cand->sp.stop_sequences.empty()) {
                 for (const auto& ss : cand->sp.stop_sequences) {
                     if (ss.size() > sl.max_stop_len) sl.max_stop_len = ss.size();

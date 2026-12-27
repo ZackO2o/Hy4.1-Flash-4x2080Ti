@@ -10,14 +10,14 @@
 
 <br/><br/>
 
-# HuaTeng (`v1.1.0`)
+# HuaTeng (`v1.1.1`)
 
 ### **63.5B MoE + 118 GiB DDR4 Engram · 1M Context · Native Vision · Up to 504 tok/s — on 4× Modded RTX 2080 Ti 22GB**
 
 *100% Clean-Room Native C++20 & CUDA SM75 Inference Engine for `Tencent-Hunyuan/Hy4.1-flash-INT4`. Zero Python. Zero PyTorch. Zero Register Spills.*
 
 <p>
-  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.1.0"><img src="https://img.shields.io/badge/Release-v1.1.0-00e5ff?style=for-the-badge" alt="Release v1.1.0"/></a>
+  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.1.1"><img src="https://img.shields.io/badge/Release-v1.1.1-00e5ff?style=for-the-badge" alt="Release v1.1.1"/></a>
   <img src="https://img.shields.io/badge/CUDA-SM75_Turing-10d994?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA SM75"/>
   <img src="https://img.shields.io/badge/Kernel_Audit-0_Spills_|_0_Warns-3898ff?style=for-the-badge" alt="0 Spills"/>
   <img src="https://img.shields.io/badge/Spec_Verify-TVD%3D0_Lossless-a878ff?style=for-the-badge" alt="TVD=0 Lossless"/>
@@ -69,7 +69,7 @@ Everyone told you **2018 Turing GPUs are obsolete** for frontier MoE models with
 | **26K 3-Needle Multi-Pos (`pt=26,081`)** | **`4,910 tok/s`** prefill · **`98.0 tok/s`** decode | **3 / 3 Exact** · `441 ms` warm Tier-3 DDR4 restore |
 | **52K 3-Needle Cross-Ref (`pt=52,080`)** | **`~4,900 tok/s`** prefill | **3 / 3 Exact** · `475 ms` warm Tier-3 restore |
 | **142.5K 3-Needle RULER (`pt=142,577`)** | **`4,983.9 tok/s`** prefill · **`87.6 tok/s`** decode | **3 / 3 Exact** · NVLink Pair-Leader DSA + Async Engram (`+23%` vs v1.0) |
-| **1.04M 3-Needle RULER (`pt=1,042,578`)** | **`4,016.8 tok/s`** prefill (`302.15 s` wall) | **3 / 3 Exact** · 4-Thread Parallel UVA + 2× Less PCIe DSA + 256-Bin Hist |
+| **1M 3-Needle RULER (`pt=996,158`)** | **`3,892.6 tok/s`** prefill (`297.6 s` wall) | **3 / 3 Exact** · Full 12-Probe + Exact 18-Iter Binary DSA + NVLink Twin Broadcast |
 | **Staggered C=4 (1.5K prompt, 150ms)** | **`401 ms` TTFT** · **`2,185 ms` wall** | Dedicated `sched_thread_` (`7.7×` wall-time reduction) |
 | **Concurrent C=8 Burst** | **`311 – 331 tok/s`** aggregate | `~39 – 41 tok/s` per active user |
 | **Concurrent C=16 Burst** | **`348 – 432 tok/s`** aggregate | `~22 – 27 tok/s` per user · `M >= 16` 2× INT8 PCIe AR |

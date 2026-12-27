@@ -266,7 +266,6 @@ int32_t Hy41Tp4Runner::prefill_tokens_batched(const std::vector<int32_t>& tokens
         const int32_t chunk_pos = start_pos + off;
         const bool is_last_chunk = (off + M == total_m);
         const bool want_head_now = (is_last_chunk && compute_logits);
-        const bool full_dsa_probes = (off + 2 * max_chunk >= total_m || want_head_now);
 
         if (off > 0 && eng_next_fut.valid()) {
             eng_next_fut.get();
@@ -551,8 +550,7 @@ int32_t Hy41Tp4Runner::prefill_tokens_batched(const std::vector<int32_t>& tokens
                                         static_cast<const half*>(kv.kv_latent_uva_dev),
                                         d_dsa_idx_scratch_[r], stage_vram, d_sel_toks, d_qa_probe, d_tmp_scores,
                                         M, chunk_pos, kv.uva_max_tokens / 4, hist_budget, cfg_.rms_norm_eps, stream,
-                                        d_cap_out, &dsa_mid_toks, cpu_gate_ptr, hot_i8_dst, hot_len_tgt, hot_sel_out,
-                                        full_dsa_probes);
+                                        d_cap_out, &dsa_mid_toks, cpu_gate_ptr, hot_i8_dst, hot_len_tgt, hot_sel_out);
                                     if (use_nvlink_dsa_twin) {
                                         while (dsa_pair_rdy[pair_id].load(std::memory_order_acquire) < dsa_ep) {
                                             std::this_thread::yield();

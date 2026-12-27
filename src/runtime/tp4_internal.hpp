@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cuda_fp16.h>
 #include <cstdint>
 
@@ -8,6 +9,21 @@
 
 namespace huateng {
 namespace tp4_detail {
+
+// Single source of truth for proportional thinking budget (shared by solo & continuous batcher).
+inline int32_t compute_think_budget(int32_t max_new_tokens, int32_t max_thinking_tokens) {
+    if (max_thinking_tokens > 0) return max_thinking_tokens;
+    const int32_t reserve_ans = (max_new_tokens <= 128)
+        ? std::max<int32_t>(16, max_new_tokens / 3)
+        : (max_new_tokens <= 1024)
+            ? std::max<int32_t>(64, (max_new_tokens * 30) / 100)
+            : (max_new_tokens <= 4096)
+                ? std::max<int32_t>(384, (max_new_tokens * 58) / 100)
+                : (max_new_tokens <= 16384)
+                    ? std::max<int32_t>(2400, (max_new_tokens * 42) / 100)
+                    : std::min<int32_t>(6144, max_new_tokens / 3);
+    return std::min<int32_t>(32768, std::max<int32_t>(8, max_new_tokens - reserve_ans));
+}
 
 float* upload_fp32_full(const MappedTensor* mt, int32_t gpu_id, TieredMemoryManager& mem);
 float* upload_fp32_slice(const MappedTensor* mt, size_t offset, size_t count,
