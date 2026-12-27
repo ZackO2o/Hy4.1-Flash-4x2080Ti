@@ -342,18 +342,13 @@ int main(int argc, char** argv) {
             g_active_server_ptr = &server;
             std::signal(SIGTERM, handle_shutdown_signal);
             std::signal(SIGINT, handle_shutdown_signal);
-            auto uncensor_handler = [&](bool is_post, const std::string& req_body) -> std::string {
+            auto uncensor_handler = [&](bool /*is_post*/, const std::string& /*req_body*/) -> std::string {
                 if (!tp4.uncensor_loaded()) {
                     return "{\"loaded\":false,\"enabled\":false,\"error\":\"no uncensor pack loaded\"}";
                 }
-                if (is_post) {
-                    int32_t v = top_json_tristate_bool(req_body, "enabled");
-                    if (v < 0) v = top_json_tristate_bool(req_body, "uncensored");
-                    if (v >= 0) tp4.set_uncensor_default(v != 0);
-                }
                 std::ostringstream oss;
                 oss << "{\"loaded\":true,\"enabled\":" << (tp4.uncensor_default() ? "true" : "false")
-                    << ",\"pack\":\"" << json_escape(tp4.uncensor_pack_path()) << "\"}";
+                    << ",\"locked\":true,\"pack\":\"" << json_escape(tp4.uncensor_pack_path()) << "\"}";
                 return oss.str();
             };
             const auto server_start_tp = std::chrono::steady_clock::now();
@@ -704,16 +699,8 @@ int main(int argc, char** argv) {
                 int32_t lg = top_json_tristate_bool(req_body, "loop_guard");
                 pr.req_sp.loop_guard = (lg < 0) ? true : (lg != 0);
 
-                pr.req_unc = top_json_tristate_bool(req_body, "uncensored");
-                if (pr.req_unc < 0) {
-                    if (pr.req_model.find("+base") != std::string::npos ||
-                        pr.req_model.find("+stock") != std::string::npos ||
-                        pr.req_model.find("-stock") != std::string::npos) {
-                        pr.req_unc = 0;
-                    } else if (pr.req_model.find("+uncensored") != std::string::npos) {
-                        pr.req_unc = 1;
-                    }
-                }
+                // Always serve the single default uncensored model (no external +base / uncensored=false switching).
+                pr.req_unc = -1;
                 pr.eff_unc = tp4.resolve_uncensor(pr.req_unc);
                 pr.sel = huateng::AdapterManager::parse_model_spec(pr.req_model);
                 pr.formatted = huateng::TokenSampler::format_hy41_messages(msgs, pr.enable_thinking, tool_defs);

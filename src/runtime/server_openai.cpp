@@ -1,4 +1,5 @@
 #include "huateng/http_server.hpp"
+#include "huateng/openai_protocol.hpp"
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -688,9 +689,16 @@ Status OpenAIServer::serve(const std::string& host, uint16_t port,
             } else if (req.rfind("GET /v1/models/", 0) == 0) {
                 size_t sp_end = req.find(' ', 15);
                 std::string mid = (sp_end != std::string::npos) ? req.substr(15, sp_end - 15) : model_name;
-                send_http_json(cfd, 200, "OK",
-                               "{\"id\":\"" + mid + "\",\"object\":\"model\",\"owned_by\":\"HuaTeng\"}");
+                if (mid == model_name) {
+                    send_http_json(cfd, 200, "OK",
+                                   "{\"id\":\"" + model_name + "\",\"object\":\"model\",\"owned_by\":\"HuaTeng\"}");
+                } else {
+                    send_http_json(cfd, 404, "Not Found",
+                                   "{\"error\":{\"message\":\"The model '" + protocol::json_escape(mid) +
+                                   "' does not exist\",\"type\":\"invalid_request_error\",\"code\":\"model_not_found\"}}");
+                }
             } else if (req.rfind("GET /v1/models", 0) == 0 || req.rfind("HEAD /v1/models", 0) == 0) {
+                (void)uncensor_available;
                 const bool is_head = (req.rfind("HEAD ", 0) == 0);
                 std::ostringstream oss;
                 auto emit_model_obj = [&](const std::string& id, const std::string& owner) {
@@ -701,18 +709,6 @@ Status OpenAIServer::serve(const std::string& host, uint16_t port,
                 };
                 oss << "{\"object\":\"list\",\"data\":[";
                 emit_model_obj(model_name, "HuaTeng");
-                if (uncensor_available) {
-                    oss << ","; emit_model_obj(model_name + "+base", "HuaTeng-StockBase");
-                    oss << ","; emit_model_obj(model_name + "+uncensored", "HuaTeng-Uncensored");
-                }
-                if (adapters) {
-                    for (const auto& ln : adapters->list_lora_names()) {
-                        oss << ","; emit_model_obj(model_name + "+lora:" + ln, "HuaTeng-LoRA");
-                    }
-                    for (const auto& sn : adapters->list_steering_names()) {
-                        oss << ","; emit_model_obj(model_name + "+steer:" + sn, "HuaTeng-Steering");
-                    }
-                }
                 oss << "]}";
                 send_http_json(cfd, 200, "OK", oss.str(), is_head);
             } else if (req.rfind("GET /v1/uncensor", 0) == 0) {
@@ -720,9 +716,8 @@ Status OpenAIServer::serve(const std::string& host, uint16_t port,
                                                      : "{\"loaded\":false,\"enabled\":false}";
                 send_http_json(cfd, 200, "OK", reply);
             } else if (req.rfind("POST /v1/uncensor", 0) == 0) {
-                std::string reply = uncensor_handler ? uncensor_handler(true, body)
-                                                     : "{\"error\":\"uncensor pack not loaded\"}";
-                send_http_json(cfd, 200, "OK", reply);
+                send_http_json(cfd, 403, "Forbidden",
+                               "{\"error\":{\"message\":\"Runtime uncensor toggle is disabled; server exposes default uncensored model only\",\"type\":\"invalid_request_error\",\"code\":\"forbidden\"}}");
             } else if (req.rfind("POST /v1/adapters/lora/load", 0) == 0 && adapters) {
                 std::string name = json_get_str(body, "name");
                 std::string path = json_get_str(body, "path");

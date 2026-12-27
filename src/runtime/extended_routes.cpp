@@ -140,8 +140,7 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
                 return true;
             }
             std::string req_model = top_json_str(body, "model", "Hy4.1-flash-INT4");
-            int32_t req_unc = top_json_tristate_bool(body, "uncensored");
-            if (req_unc < 0 && req_model.find("+base") != std::string::npos) req_unc = 0;
+            const int32_t req_unc = -1;
             auto sel = AdapterManager::parse_model_spec(req_model);
             double nll = 0.0, sum_lp = 0.0;
             int32_t ctoks = 0;
@@ -208,7 +207,7 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
             if (text.empty()) text = top_json_str(body, "text", "");
             int64_t ttl = static_cast<int64_t>(top_json_int(body, "ttl_secs", 3600));
             std::string tenant = top_json_str(body, "user", "");
-            int32_t req_unc = top_json_tristate_bool(body, "uncensored");
+            const int32_t req_unc = -1;
             int32_t n_toks = 0;
             Status st = tp4.pin_prefix_text(label, text, ttl, tenant, req_unc, n_toks);
             if (!st) {
@@ -283,9 +282,8 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
                     out_body = make_openai_error_json(rf_err, "invalid_request_error", rf_code);
                     return true;
                 }
-                br.uncensor_override = top_json_tristate_bool(bobj, "uncensored");
+                br.uncensor_override = -1;
                 std::string bmod = top_json_str(bobj, "model", "Hy4.1-flash-INT4");
-                if (br.uncensor_override < 0 && bmod.find("+base") != std::string::npos) br.uncensor_override = 0;
                 br.sel = AdapterManager::parse_model_spec(bmod);
                 branches.push_back(std::move(br));
             }
@@ -420,8 +418,7 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
                 }
             }
 
-            int32_t req_unc = top_json_tristate_bool(body, "uncensored");
-            if (req_unc < 0 && req_model.find("+base") != std::string::npos) req_unc = 0;
+            const int32_t req_unc = -1;
             auto sel = AdapterManager::parse_model_spec(req_model);
             std::string formatted = TokenSampler::format_hy41_messages(msgs, enable_think, tool_defs);
             const bool want_stream = top_json_bool(body, "stream", false);
@@ -644,8 +641,7 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
                 }
             }
 
-            int32_t req_unc = top_json_tristate_bool(body, "uncensored");
-            if (req_unc < 0 && req_model.find("+base") != std::string::npos) req_unc = 0;
+            const int32_t req_unc = -1;
             auto sel = AdapterManager::parse_model_spec(req_model);
             std::string formatted = TokenSampler::format_hy41_messages(msgs, false, {});
             std::string reply;
