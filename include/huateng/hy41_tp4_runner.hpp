@@ -855,6 +855,7 @@ private:
     int32_t hot_vram_prompt_len_ = 0;
     int32_t hot_vram_mid_toks_ = 0;
     int32_t hot_vram_hist_toks_ = 0;
+    int32_t hot_vram_sink_g_ = 16; // Pinned system-prompt + tool-protocol head groups (16..768 = 64..3072 tok!)
     bool hot_vram_active_ = false;
     bool hot_kv_i8_active_ = false;
     // Zero-VRAM mapped host buffers for CPU salience gate + Hot-VRAM selected tokens + patch index

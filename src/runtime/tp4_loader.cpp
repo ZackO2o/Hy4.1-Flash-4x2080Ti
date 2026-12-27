@@ -2494,13 +2494,14 @@ int32_t Hy41Tp4Runner::apply_eviction_bloom_hot_patch(const std::vector<int32_t>
     if (hit_positions.empty()) return 0;
 
     // Gather deduplicated +-24-token contiguous window around each exact evicted anchor hit,
-    // strictly bounded to <= 1/3 of the middle DSA zone so we NEVER touch sinks [0..64)
-    // or the contiguous local+chunk tail [64 + hot_vram_mid_toks_ .. hot_vram_len_)!
+    // strictly bounded to <= 1/3 of the middle DSA zone so we NEVER touch pinned system/sink rows [0..sink_toks)
+    // or the contiguous local+chunk tail [sink_toks + hot_vram_mid_toks_ .. hot_vram_len_)!
+    const int32_t sink_toks = std::max<int32_t>(64, hot_vram_sink_g_ * 4);
     std::vector<int32_t> src_toks;
     src_toks.reserve(hit_positions.size() * 48);
     const int32_t max_src = std::max<int32_t>(0, hot_vram_prompt_len_);
     for (int32_t p : hit_positions) {
-        const int32_t lo = std::max<int32_t>(64, p - 24);
+        const int32_t lo = std::max<int32_t>(sink_toks, p - 24);
         const int32_t hi = std::min<int32_t>(max_src, p + 24);
         for (int32_t t = lo; t < hi; ++t) {
             src_toks.push_back(t);
@@ -2513,8 +2514,8 @@ int32_t Hy41Tp4Runner::apply_eviction_bloom_hot_patch(const std::vector<int32_t>
     if (src_toks.empty()) return 0;
 
     const int32_t num_rows = static_cast<int32_t>(src_toks.size());
-    // Place patched rows strictly at the lowest-priority tail of the middle DSA zone [64 .. 64 + hot_vram_mid_toks_)
-    const int32_t dst_base = 64 + hot_vram_mid_toks_ - num_rows;
+    // Place patched rows strictly at the lowest-priority tail of the middle DSA zone [sink_toks .. sink_toks + hot_vram_mid_toks_)
+    const int32_t dst_base = sink_toks + hot_vram_mid_toks_ - num_rows;
     for (int32_t i = 0; i < num_rows; ++i) {
         h_patch_idx_[i]        = src_toks[static_cast<size_t>(i)];
         h_patch_idx_[2048 + i] = dst_base + i;
@@ -2555,16 +2556,19 @@ void Hy41Tp4Runner::schedule_lazy_uva_trim() {
     }
     if (old_thread.joinable()) old_thread.join();
     uva_trim_thread_ = std::thread([this]() {
-        constexpr int kIdleTrimSec = 15;
         while (!destroying_.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
             if (destroying_.load(std::memory_order_acquire)) break;
             std::unique_lock<std::mutex> lk(req_mu_);
             if (!uva_trim_pending_) break;
             if (engine_busy_ || !pending_reqs_.empty()) continue;
+            // Adaptive idle trim: keep 128K-256K pools resident for 5 min across active coding agent turns
+            // (eliminates mid-session cudaHostAlloc + CUDA Graph thrashing), while trimming 512K-1M after 60s!
+            const int32_t cur_uva = kv_caches_[0] ? kv_caches_[0]->max_uva_seq_len() : kInitUvaSeqLen;
+            const int idle_trim_sec = (cur_uva <= 262144) ? 300 : 60;
             auto idle_s = std::chrono::duration_cast<std::chrono::seconds>(
                 std::chrono::steady_clock::now() - last_uva_use_tp_).count();
-            if (idle_s < kIdleTrimSec) continue;
+            if (idle_s < idle_trim_sec) continue;
             engine_busy_ = true;
             uva_trim_pending_ = false;
             lk.unlock();

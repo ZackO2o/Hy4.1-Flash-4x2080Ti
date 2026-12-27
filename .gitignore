@@ -44,6 +44,8 @@ Thumbs.db
 
 # Credentials & local secrets
 *token*
+!include/huateng/tokenizer.hpp
+!src/tokenizer.cpp
 *.pem
 *.key
 .env

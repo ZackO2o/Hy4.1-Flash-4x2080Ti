@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -399,15 +400,24 @@ enum class DriftedTagKind : uint8_t {
 
 inline bool match_pipe_at(const std::string& s, size_t i, size_t& adv) {
     if (i < s.size() && s[i] == '|') { adv = 1; return true; }
-    if (i + 3 <= s.size() && s.compare(i, 3, "\xef\xbd\x9c") == 0) { adv = 3; return true; }
+    if (i + 3 <= s.size() &&
+        (s.compare(i, 3, "\xef\xbd\x9c") == 0 || // ｜ U+FF5C
+         s.compare(i, 3, "\xe2\x94\x82") == 0 || // │ U+2502
+         s.compare(i, 3, "\xe2\x88\xa3") == 0)) { // ∣ U+2223
+        adv = 3;
+        return true;
+    }
     return false;
 }
 
 inline bool is_pipe_partial_at_end(const std::string& s, size_t i) {
     const size_t rem = s.size() - i;
-    if (rem == 1 && static_cast<unsigned char>(s[i]) == 0xEF) return true;
-    if (rem == 2 && static_cast<unsigned char>(s[i]) == 0xEF &&
-        static_cast<unsigned char>(s[i + 1]) == 0xBD) return true;
+    const unsigned char c0 = static_cast<unsigned char>(s[i]);
+    if (rem == 1 && (c0 == 0xEF || c0 == 0xE2)) return true;
+    if (rem == 2) {
+        const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+        if ((c0 == 0xEF && c1 == 0xBD) || (c0 == 0xE2 && (c1 == 0x94 || c1 == 0x88))) return true;
+    }
     return false;
 }
 
@@ -1165,14 +1175,18 @@ std::string unescape_lenient_json_str_body(const std::string& inner) {
     for (size_t i = 0; i < n; ++i) {
         if (inner[i] == '\\' && i + 1 < n) {
             char nx = inner[i + 1];
+            const bool looks_win_path =
+                (i > 0 && i + 2 < n &&
+                 (std::isalnum(static_cast<unsigned char>(inner[i - 1])) || inner[i - 1] == '_' || inner[i - 1] == ':') &&
+                 (std::isalnum(static_cast<unsigned char>(inner[i + 2])) || inner[i + 2] == '_'));
             if (nx == '"')      { out.push_back('"'); ++i; continue; }
             if (nx == '\\')     { out.push_back('\\'); ++i; continue; }
             if (nx == '/')      { out.push_back('/'); ++i; continue; }
-            if (nx == 'n')      { out.push_back('\n'); ++i; continue; }
-            if (nx == 'r')      { out.push_back('\r'); ++i; continue; }
-            if (nx == 't')      { out.push_back('\t'); ++i; continue; }
-            if (nx == 'b')      { out.push_back('\b'); ++i; continue; }
-            if (nx == 'f')      { out.push_back('\f'); ++i; continue; }
+            if (nx == 'n' && !looks_win_path) { out.push_back('\n'); ++i; continue; }
+            if (nx == 'r' && !looks_win_path) { out.push_back('\r'); ++i; continue; }
+            if (nx == 't' && !looks_win_path) { out.push_back('\t'); ++i; continue; }
+            if (nx == 'b' && !looks_win_path) { out.push_back('\b'); ++i; continue; }
+            if (nx == 'f' && !looks_win_path) { out.push_back('\f'); ++i; continue; }
             if (nx == 'u') {
                 uint32_t cp = 0;
                 if (parse_hex4(inner, i + 2, cp)) {
@@ -1317,6 +1331,17 @@ bool repair_drifted_json_tool_call_obj(const std::string& slice,
 
         if (idx > 0) oss << ",";
         oss << "\"" << json_escape(anchors[idx].name) << "\":";
+        // Repair drifted stray closing `}` appended right after a string value (e.g. `"command":"...""},"description":...`)
+        if (anchors[idx].type == "string" && raw_val.size() >= 3 && raw_val.front() == '"' &&
+            raw_val.back() == '}' && raw_val[raw_val.size() - 2] == '"') {
+            raw_val.pop_back();
+            if (raw_val.size() >= 3 && raw_val[raw_val.size() - 2] == '"') {
+                // Collapse stray doubled closing quote (`""}` -> `"`) when quote count is odd
+                size_t qcnt = 0;
+                for (char ch : raw_val) if (ch == '"') ++qcnt;
+                if (qcnt & 1U) raw_val.pop_back();
+            }
+        }
         const bool looks_quoted = (raw_val.size() >= 2 && raw_val.front() == '"' && raw_val.back() == '"');
         if (anchors[idx].type == "string" || looks_quoted) {
             std::string inner = looks_quoted ? raw_val.substr(1, raw_val.size() - 2) : raw_val;

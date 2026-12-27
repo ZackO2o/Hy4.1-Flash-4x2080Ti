@@ -1065,10 +1065,11 @@ int32_t launch_dsa_prefill_gather_kv(
     const float* d_cpu_group_gate_opt,
     void* d_hot_vram_i8_dst_opt,
     int32_t hot_target_len,
-    int32_t* d_out_hot_sel_toks_opt) {
+    int32_t* d_out_hot_sel_toks_opt,
+    int32_t hot_sink_g_opt) {
     const int32_t hist_groups = min(max_groups, chunk_pos >> 2);
     const int32_t rem_tail = chunk_pos - (hist_groups << 2);
-    const int32_t sink_g = 16;   // first 64 sink tokens
+    const int32_t sink_g = 16;   // first 64 sink tokens for prefill staging
     // Keep local past window <= half of target budget so at least 512 top DSA groups (2,048 tokens = official Hy4.1!)
     // are always selected even when max_hist_toks = 4096 (single-shot expanded FA2 exact fit!).
     const int32_t target_groups = max_hist_toks >> 2;
@@ -1135,17 +1136,20 @@ int32_t launch_dsa_prefill_gather_kv(
         kv_latent_uva, d_sel_toks_scratch, d_stage_vram, S_hist, chunk_pos, M);
 
     // Expanded 10,560-Slot Hybrid-INT8 Hot-VRAM Materialization directly from UVA!
-    //   Packs 64 sinks + up to 6,400+ Top-DSA + ~4,096 local/question rows into idle Tier-1 VRAM (656 B/row -> 0 extra VRAM!)
+    //   Pins full System Prompt + Tool Protocol prefix (64..3,072 tokens via hot_sink_g_opt) +
+    //   Top-DSA middle anchors + ~4,096 local/recent rows into idle Tier-1 VRAM (0 extra VRAM!).
     if (d_hot_vram_i8_dst_opt && hot_target_len > M + 64) {
         const int32_t hot_hist_need = hot_target_len - M;
         const int32_t hot_g_tot = (hot_hist_need - rem_tail) >> 2;
-        const int32_t hot_local_g = min(hist_groups - sink_g, max(512, min(1024, hot_g_tot - sink_g - 512)));
-        const int32_t hot_mid_g = max(0, min(hist_groups - sink_g - hot_local_g, hot_g_tot - sink_g - hot_local_g));
-        const int32_t hot_s_hist = (sink_g + hot_mid_g + hot_local_g) * 4 + rem_tail;
+        const int32_t max_safe_sink_g = max(16, min(768, min(hist_groups - 512, hot_g_tot - 1024)));
+        const int32_t hot_sink_g = max(16, min(hot_sink_g_opt, max_safe_sink_g));
+        const int32_t hot_local_g = min(hist_groups - hot_sink_g, max(512, min(1024, hot_g_tot - hot_sink_g - 512)));
+        const int32_t hot_mid_g = max(0, min(hist_groups - hot_sink_g - hot_local_g, hot_g_tot - hot_sink_g - hot_local_g));
+        const int32_t hot_s_hist = (hot_sink_g + hot_mid_g + hot_local_g) * 4 + rem_tail;
         if (hot_s_hist + M == hot_target_len && hot_mid_g > 0) {
             int32_t* hot_sel_buf = d_out_hot_sel_toks_opt ? d_out_hot_sel_toks_opt : d_sel_toks_scratch;
             dsa_prefill_select_hist_kernel<<<1, 256, 0, stream>>>(
-                score_for_sel, hot_sel_buf, chunk_pos, hist_groups, sink_g, hot_local_g, hot_mid_g,
+                score_for_sel, hot_sel_buf, chunk_pos, hist_groups, hot_sink_g, hot_local_g, hot_mid_g,
                 d_out_capture_ratio);
             dsa_gather_pack_hot_i8_kernel<<<hot_s_hist + M, 256, 0, stream>>>(
                 kv_latent_uva, hot_sel_buf, static_cast<uint8_t*>(d_hot_vram_i8_dst_opt),

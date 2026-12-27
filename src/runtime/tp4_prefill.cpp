@@ -511,12 +511,15 @@ int32_t Hy41Tp4Runner::prefill_tokens_batched(const std::vector<int32_t>& tokens
                                             const int32_t h_grps   = std::min<int32_t>(kv.uva_max_tokens / 4, chunk_pos >> 2);
                                             const int32_t r_tail   = chunk_pos - (h_grps << 2);
                                             const int32_t h_gtot   = (hot_len - M - r_tail) >> 2;
-                                            const int32_t h_loc_g  = std::min<int32_t>(h_grps - 16, std::max<int32_t>(512, std::min<int32_t>(1024, h_gtot - 16 - 512)));
-                                            const int32_t h_mid_g  = std::max<int32_t>(0, std::min<int32_t>(h_grps - 16 - h_loc_g, h_gtot - 16 - h_loc_g));
+                                            const int32_t max_sg   = std::max<int32_t>(16, std::min<int32_t>(768, std::min<int32_t>(h_grps - 512, h_gtot - 1024)));
+                                            const int32_t eff_sg   = std::max<int32_t>(16, std::min<int32_t>(hot_vram_sink_g_, max_sg));
+                                            const int32_t h_loc_g  = std::min<int32_t>(h_grps - eff_sg, std::max<int32_t>(512, std::min<int32_t>(1024, h_gtot - eff_sg - 512)));
+                                            const int32_t h_mid_g  = std::max<int32_t>(0, std::min<int32_t>(h_grps - eff_sg - h_loc_g, h_gtot - eff_sg - h_loc_g));
                                             hot_vram_len_        = hot_len;
                                             hot_vram_prompt_len_ = kv_end_tok;
+                                            hot_vram_sink_g_     = eff_sg;
                                             hot_vram_mid_toks_   = h_mid_g * 4;
-                                            hot_vram_hist_toks_  = (16 + h_mid_g + h_loc_g) * 4 + r_tail;
+                                            hot_vram_hist_toks_  = (eff_sg + h_mid_g + h_loc_g) * 4 + r_tail;
                                             hot_kv_i8_active_    = true;
                                         }
                                     }
@@ -550,7 +553,8 @@ int32_t Hy41Tp4Runner::prefill_tokens_batched(const std::vector<int32_t>& tokens
                                         static_cast<const half*>(kv.kv_latent_uva_dev),
                                         d_dsa_idx_scratch_[r], stage_vram, d_sel_toks, d_qa_probe, d_tmp_scores,
                                         M, chunk_pos, kv.uva_max_tokens / 4, hist_budget, cfg_.rms_norm_eps, stream,
-                                        d_cap_out, &dsa_mid_toks, cpu_gate_ptr, hot_i8_dst, hot_len_tgt, hot_sel_out);
+                                        d_cap_out, &dsa_mid_toks, cpu_gate_ptr, hot_i8_dst, hot_len_tgt, hot_sel_out,
+                                        hot_vram_sink_g_);
                                     if (use_nvlink_dsa_twin) {
                                         while (dsa_pair_rdy[pair_id].load(std::memory_order_acquire) < dsa_ep) {
                                             std::this_thread::yield();

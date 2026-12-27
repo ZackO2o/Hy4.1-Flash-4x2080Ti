@@ -2245,6 +2245,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
     hot_vram_prompt_len_ = 0;
     hot_vram_mid_toks_ = 0;
     hot_vram_hist_toks_ = 0;
+    hot_vram_sink_g_ = 16;
     cpu_salience_groups_ = 0;
     invalidate_mm_prefix_cache();
 
@@ -2377,8 +2378,25 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                         static_cast<size_t>(cpu_salience_groups_) * sizeof(float));
             __atomic_thread_fence(__ATOMIC_RELEASE);
         }
-        std::printf("[HuaTeng Tier-2 UVA] Activated %dK Pinned Host UVA + 12/12 DSA (prompt=%zu tok | noise_g=%d anchor_g=%d bp_g=%d)\n",
-                    target_uva / 1024, ids.size(), last_salience_prof_.noise_groups,
+        // Pin the entire System Prompt + Tool Protocol prefix (up to 3,072 tokens = 768 groups) in Hot-VRAM-INT8
+        // so 90K-1M multi-turn coding agents NEVER evict tool schemas or `<tool_calls:opensource>` instructions!
+        {
+            static const std::vector<int32_t> kHyEndIds = tokenizer_.encode("<\xef\xbd\x9chy_end:opensource\xef\xbd\x9c>", false);
+            int32_t sys_end_tok = 64;
+            if (!kHyEndIds.empty()) {
+                const int32_t end_id = kHyEndIds[0];
+                const size_t scan_lim = std::min<size_t>(ids.size(), 3072);
+                for (size_t k = 16; k < scan_lim; ++k) {
+                    if (ids[k] == end_id) {
+                        sys_end_tok = static_cast<int32_t>(k + 1);
+                        break;
+                    }
+                }
+            }
+            hot_vram_sink_g_ = std::clamp((sys_end_tok + 3) >> 2, 16, 768);
+        }
+        std::printf("[HuaTeng Tier-2 UVA] Activated %dK Pinned Host UVA + 12/12 DSA (prompt=%zu tok | pin_sys=%d tok | noise_g=%d anchor_g=%d bp_g=%d)\n",
+                    target_uva / 1024, ids.size(), hot_vram_sink_g_ * 4, last_salience_prof_.noise_groups,
                     last_salience_prof_.anchor_groups, last_salience_prof_.boilerplate_groups);
     }
 
@@ -2663,7 +2681,8 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                     int32_t g = t >> 2;
                     if (g >= 0 && g < total_g) kept_mask[static_cast<size_t>(g)] = 1;
                 }
-                const int32_t cont_tail_toks = std::max<int32_t>(0, hot_vram_len_ - 64 - hot_vram_mid_toks_);
+                const int32_t sink_toks = hot_vram_sink_g_ * 4;
+                const int32_t cont_tail_toks = std::max<int32_t>(0, hot_vram_len_ - sink_toks - hot_vram_mid_toks_);
                 const int32_t cont_tail_g = (cont_tail_toks + 3) >> 2;
                 for (int32_t g = std::max<int32_t>(0, total_g - cont_tail_g); g < total_g; ++g) {
                     kept_mask[static_cast<size_t>(g)] = 1;
@@ -2673,9 +2692,9 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
             }
             pos = hot_vram_len_;
             use_uva_kv_ = false; // Decode inside Hot-VRAM [0..hot_vram_len_-1] with full CUDA Graph + DFly2.1!
-            std::printf("[HuaTeng Hot-VRAM%s Decode] Promoted %zu tok -> %d hot VRAM slots (delta=%d | enrich=%.2fx | bloom_ev=%zu patch=%d | 0 extra VRAM!)\n",
+            std::printf("[HuaTeng Hot-VRAM%s Decode] Promoted %zu tok -> %d hot VRAM slots (delta=%d | pin_sys=%d | enrich=%.2fx | bloom_ev=%zu patch=%d | 0 extra VRAM!)\n",
                         hot_kv_i8_active_ ? "-INT8" : "-FP16",
-                        ids.size(), hot_vram_len_, hot_delta, min_enrich,
+                        ids.size(), hot_vram_len_, hot_delta, hot_vram_sink_g_ * 4, min_enrich,
                         hot_eviction_bloom_.evicted_count(), patched_rows);
         }
     }
