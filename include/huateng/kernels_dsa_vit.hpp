@@ -81,7 +81,8 @@ int32_t launch_dsa_prefill_gather_kv(
     void* d_hot_vram_i8_dst_opt = nullptr,
     int32_t hot_target_len = 0,
     int32_t* d_out_hot_sel_toks_opt = nullptr,
-    int32_t hot_sink_g_opt = 16);
+    int32_t hot_sink_g_opt = 16,
+    bool is_final_chunk = true);
 
 // Targeted <0.05 ms GPU Patch of evicted UVA FP16 KV rows -> Hybrid-INT8 Hot-VRAM slots!
 void launch_dsa_patch_hot_vram_i8(

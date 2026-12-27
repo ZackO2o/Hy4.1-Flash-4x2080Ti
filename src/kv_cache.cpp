@@ -1,5 +1,7 @@
 #include "huateng/kv_cache.hpp"
 
+#include <algorithm>
+#include <cstring>
 #include <cuda_runtime.h>
 
 namespace huateng {
@@ -82,7 +84,7 @@ void HybridKvCache::reset_sequence() {
     }
 }
 
-Status HybridKvCache::ensure_uva_pool(const Hy41Config& cfg, int32_t gpu_id, int32_t uva_max_seq_len) {
+Status HybridKvCache::ensure_uva_pool(const Hy41Config& cfg, int32_t gpu_id, int32_t uva_max_seq_len, int32_t preserve_tokens) {
     if (max_mla_uva_len_ >= uva_max_seq_len) return Status::OK();
     if (cudaSetDevice(gpu_id) != cudaSuccess) {
         return Status::Error("Failed to select GPU " + std::to_string(gpu_id));
@@ -96,18 +98,48 @@ Status HybridKvCache::ensure_uva_pool(const Hy41Config& cfg, int32_t gpu_id, int
     for (size_t l = 0; l < layers_.size(); ++l) {
         auto& st = layers_[l];
         if (st.type == LayerAttnType::SLIDING_SWA) continue;
-        if (st.kv_latent_uva_host) { cudaFreeHost(st.kv_latent_uva_host); st.kv_latent_uva_host = nullptr; st.kv_latent_uva_dev = nullptr; }
-        if (st.indexer_k_uva_host) { cudaFreeHost(st.indexer_k_uva_host); st.indexer_k_uva_host = nullptr; st.indexer_k_uva_dev = nullptr; }
+        void* old_kv_host  = st.kv_latent_uva_host;
+        void* old_idx_host = st.indexer_k_uva_host;
+        const int32_t old_max = st.uva_max_tokens;
+        const int32_t keep_n = (preserve_tokens > 0 && old_kv_host && old_max > 0)
+            ? std::min(preserve_tokens, std::min(old_max, uva_max_seq_len)) : 0;
+
+        if (keep_n == 0) {
+            if (old_kv_host)  { cudaFreeHost(old_kv_host);  old_kv_host = nullptr;  st.kv_latent_uva_host = nullptr;  st.kv_latent_uva_dev = nullptr; }
+            if (old_idx_host) { cudaFreeHost(old_idx_host); old_idx_host = nullptr; st.indexer_k_uva_host = nullptr; st.indexer_k_uva_dev = nullptr; }
+        }
 
         // Use cudaHostAllocMapped (without Portable) so each GPU only maps its own UVA pages into its MMU
         // page tables -> cuts GPU page-table VRAM overhead by 4x at 512K-1M context!
-        if (cudaHostAlloc(&st.kv_latent_uva_host, kv_bytes, cudaHostAllocMapped) != cudaSuccess ||
-            cudaHostGetDevicePointer(&st.kv_latent_uva_dev, st.kv_latent_uva_host, 0) != cudaSuccess ||
-            cudaHostAlloc(&st.indexer_k_uva_host, idx_bytes, cudaHostAllocMapped) != cudaSuccess ||
-            cudaHostGetDevicePointer(&st.indexer_k_uva_dev, st.indexer_k_uva_host, 0) != cudaSuccess) {
+        void* new_kv_host = nullptr;
+        void* new_kv_dev  = nullptr;
+        void* new_idx_host = nullptr;
+        void* new_idx_dev  = nullptr;
+        if (cudaHostAlloc(&new_kv_host, kv_bytes, cudaHostAllocMapped) != cudaSuccess ||
+            cudaHostGetDevicePointer(&new_kv_dev, new_kv_host, 0) != cudaSuccess ||
+            cudaHostAlloc(&new_idx_host, idx_bytes, cudaHostAllocMapped) != cudaSuccess ||
+            cudaHostGetDevicePointer(&new_idx_dev, new_idx_host, 0) != cudaSuccess) {
+            if (new_kv_host)  cudaFreeHost(new_kv_host);
+            if (new_idx_host) cudaFreeHost(new_idx_host);
             return Status::Error("Tier-2 UVA cudaHostAlloc failed at layer " + std::to_string(l));
         }
-        st.uva_max_tokens = uva_max_seq_len;
+        if (keep_n > 0) {
+            const size_t copy_kv = static_cast<size_t>(keep_n) * latent_width * sizeof(uint16_t);
+            std::memcpy(new_kv_host, old_kv_host, copy_kv);
+            if (old_idx_host) {
+                const size_t keep_g = (static_cast<size_t>(keep_n) + cfg.index_compress_ratio - 1) /
+                                      static_cast<size_t>(cfg.index_compress_ratio);
+                const size_t copy_idx = keep_g * static_cast<size_t>(cfg.index_head_dim) * sizeof(uint16_t);
+                std::memcpy(new_idx_host, old_idx_host, copy_idx);
+            }
+            if (old_kv_host)  cudaFreeHost(old_kv_host);
+            if (old_idx_host) cudaFreeHost(old_idx_host);
+        }
+        st.kv_latent_uva_host  = new_kv_host;
+        st.kv_latent_uva_dev   = new_kv_dev;
+        st.indexer_k_uva_host  = new_idx_host;
+        st.indexer_k_uva_dev   = new_idx_dev;
+        st.uva_max_tokens      = uva_max_seq_len;
     }
     max_mla_uva_len_ = uva_max_seq_len;
     return Status::OK();

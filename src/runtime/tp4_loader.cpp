@@ -2489,18 +2489,33 @@ void Hy41Tp4Runner::ensure_salience_mapped_buffers() {
 int32_t Hy41Tp4Runner::apply_eviction_bloom_hot_patch(const std::vector<int32_t>& query_ids) {
     if (!hot_vram_active_ || !hot_kv_i8_active_ || hot_vram_len_ < 4096 || hot_vram_mid_toks_ < 128 ||
         !h_patch_idx_ || !d_patch_idx_) return 0;
+    const int32_t max_patch = std::min<int32_t>(1024, hot_vram_mid_toks_ / 3);
+    const int32_t rem_patch = max_patch - hot_bloom_patched_rows_;
+    if (rem_patch < 16) return 0;
+
     std::vector<int32_t> hit_positions;
     (void)hot_eviction_bloom_.probe_query_anchors(query_ids, tokenizer_, hit_positions, 24);
     if (hit_positions.empty()) return 0;
 
-    // Gather deduplicated +-24-token contiguous window around each exact evicted anchor hit,
-    // strictly bounded to <= 1/3 of the middle DSA zone so we NEVER touch pinned system/sink rows [0..sink_toks)
-    // or the contiguous local+chunk tail [sink_toks + hot_vram_mid_toks_ .. hot_vram_len_)!
+    // Filter out anchor positions already patched into Hot-VRAM during prefill or earlier decode turns
+    std::vector<int32_t> fresh_hits;
+    fresh_hits.reserve(hit_positions.size());
+    for (int32_t p : hit_positions) {
+        if (std::find(hot_bloom_patched_anchors_.begin(), hot_bloom_patched_anchors_.end(), p) ==
+            hot_bloom_patched_anchors_.end()) {
+            fresh_hits.push_back(p);
+        }
+    }
+    if (fresh_hits.empty()) return 0;
+
+    // Gather deduplicated +-24-token contiguous window around each fresh evicted anchor hit,
+    // strictly bounded within the cumulative tail budget of the middle DSA zone so we NEVER touch
+    // pinned system/sink rows [0..sink_toks), earlier patched rows, or the local+chunk tail!
     const int32_t sink_toks = std::max<int32_t>(64, hot_vram_sink_g_ * 4);
     std::vector<int32_t> src_toks;
-    src_toks.reserve(hit_positions.size() * 48);
+    src_toks.reserve(fresh_hits.size() * 48);
     const int32_t max_src = std::max<int32_t>(0, hot_vram_prompt_len_);
-    for (int32_t p : hit_positions) {
+    for (int32_t p : fresh_hits) {
         const int32_t lo = std::max<int32_t>(sink_toks, p - 24);
         const int32_t hi = std::min<int32_t>(max_src, p + 24);
         for (int32_t t = lo; t < hi; ++t) {
@@ -2509,13 +2524,13 @@ int32_t Hy41Tp4Runner::apply_eviction_bloom_hot_patch(const std::vector<int32_t>
     }
     std::sort(src_toks.begin(), src_toks.end());
     src_toks.erase(std::unique(src_toks.begin(), src_toks.end()), src_toks.end());
-    const int32_t max_patch = std::min<int32_t>(1024, hot_vram_mid_toks_ / 3);
-    if (static_cast<int32_t>(src_toks.size()) > max_patch) src_toks.resize(static_cast<size_t>(max_patch));
+    if (static_cast<int32_t>(src_toks.size()) > rem_patch) src_toks.resize(static_cast<size_t>(rem_patch));
     if (src_toks.empty()) return 0;
 
     const int32_t num_rows = static_cast<int32_t>(src_toks.size());
-    // Place patched rows strictly at the lowest-priority tail of the middle DSA zone [sink_toks .. sink_toks + hot_vram_mid_toks_)
-    const int32_t dst_base = sink_toks + hot_vram_mid_toks_ - num_rows;
+    // Allocate cumulative non-overlapping slots downward from the lowest-priority tail of the middle DSA zone
+    const int32_t dst_base = sink_toks + hot_vram_mid_toks_ - hot_bloom_patched_rows_ - num_rows;
+    if (dst_base < sink_toks) return 0;
     for (int32_t i = 0; i < num_rows; ++i) {
         h_patch_idx_[i]        = src_toks[static_cast<size_t>(i)];
         h_patch_idx_[2048 + i] = dst_base + i;
@@ -2537,9 +2552,11 @@ int32_t Hy41Tp4Runner::apply_eviction_bloom_hot_patch(const std::vector<int32_t>
         cudaSetDevice(r);
         check_cuda_watchdog(cudaStreamSynchronize(streams_[r]), "bloom_hot_patch_sync", r);
     }
+    hot_bloom_patched_rows_ += num_rows;
+    for (int32_t p : fresh_hits) hot_bloom_patched_anchors_.push_back(p);
     bloom_hot_refreshes_telemetry_.fetch_add(1, std::memory_order_relaxed);
     std::printf("[HuaTeng Eviction-Bloom Patch] Hit %zu evicted anchor(s) -> patched %d KV rows into Hot-VRAM slots [%d..%d) in <0.5ms!\n",
-                hit_positions.size(), num_rows, dst_base, dst_base + num_rows);
+                fresh_hits.size(), num_rows, dst_base, dst_base + num_rows);
     return num_rows;
 }
 

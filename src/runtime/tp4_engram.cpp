@@ -495,9 +495,10 @@ void Hy41Tp4Runner::fill_engram_small_cpu(const int32_t* tok_curr, const int32_t
 }
 
 void Hy41Tp4Runner::prepare_engram_single(int32_t tok_curr, int32_t pos) {
-    const int32_t p1 = get_solo_token(pos - 1);
-    const int32_t p2 = get_solo_token(pos - 2);
-    record_solo_tokens(pos, &tok_curr, 1);
+    const int32_t lpos = logical_solo_pos(pos);
+    const int32_t p1 = get_solo_token(lpos - 1);
+    const int32_t p2 = get_solo_token(lpos - 2);
+    record_solo_tokens(lpos, &tok_curr, 1);
     if (!engram_loaded_) return;
     fill_engram_small_cpu(&tok_curr, &p1, &p2, 1);
 }
@@ -506,14 +507,15 @@ void Hy41Tp4Runner::prepare_engram_block(const int32_t* toks, int32_t M, int32_t
     if (M <= 0 || !toks) return;
     int32_t tc[16], p1[16], p2[16];
     const int32_t n = std::min(M, 16);
-    const int32_t pre1 = get_solo_token(start_pos - 1);
-    const int32_t pre2 = get_solo_token(start_pos - 2);
+    const int32_t lpos = logical_solo_pos(start_pos);
+    const int32_t pre1 = get_solo_token(lpos - 1);
+    const int32_t pre2 = get_solo_token(lpos - 2);
     for (int m = 0; m < n; ++m) {
         tc[m] = toks[m];
         p1[m] = (m >= 1) ? toks[m - 1] : pre1;
         p2[m] = (m >= 2) ? toks[m - 2] : ((m == 1) ? pre1 : pre2);
     }
-    record_solo_tokens(start_pos, toks, n);
+    record_solo_tokens(lpos, toks, n);
     if (!engram_loaded_) return;
     fill_engram_small_cpu(tc, p1, p2, n);
 }
@@ -522,11 +524,12 @@ void Hy41Tp4Runner::prepare_engram_root_slot0(int32_t tok_curr, int32_t pos) {
     engram_root_ready_pos_ = -1;
     engram_root_ready_tok_ = -1;
     if (!engram_loaded_ || !h_engram_small_) return;
+    const int32_t lpos = logical_solo_pos(pos);
     const bool active = is_engram_active_tok(tok_curr);
     h_engram_small_->mask[0] = active ? 1 : 0;
     if (active) {
-        const int32_t p1 = get_solo_token(pos - 1);
-        const int32_t p2 = get_solo_token(pos - 2);
+        const int32_t p1 = get_solo_token(lpos - 1);
+        const int32_t p2 = get_solo_token(lpos - 2);
         const bool do_fp8_rt = engram_fp8_rt_;
         constexpr float kEps = 1.1920929e-7f;
         #pragma omp parallel for schedule(static) num_threads(4)
@@ -536,21 +539,22 @@ void Hy41Tp4Runner::prepare_engram_root_slot0(int32_t tok_curr, int32_t pos) {
                                  tok_curr, p1, p2, do_fp8_rt, kEps, h_engram_small_->emb[ei][0]);
         }
     }
-    engram_root_ready_pos_ = pos;
+    engram_root_ready_pos_ = lpos;
     engram_root_ready_tok_ = tok_curr;
 }
 
 void Hy41Tp4Runner::prepare_engram_tree(const SpecTree& tree, int32_t start_pos) {
     const int32_t n = std::min<int32_t>(static_cast<int32_t>(tree.toks.size()), 16);
     if (n <= 0) return;
-    const bool root_ready = (engram_root_ready_pos_ == start_pos && engram_root_ready_tok_ == tree.toks[0]);
+    const int32_t lpos = logical_solo_pos(start_pos);
+    const bool root_ready = (engram_root_ready_pos_ == lpos && engram_root_ready_tok_ == tree.toks[0]);
     engram_root_ready_pos_ = -1;
     engram_root_ready_tok_ = -1;
     if (!engram_loaded_ || !h_engram_small_) return;
 
     int32_t tc[16], p1[16], p2[16];
-    const int32_t pre1 = get_solo_token(start_pos - 1);
-    const int32_t pre2 = get_solo_token(start_pos - 2);
+    const int32_t pre1 = get_solo_token(lpos - 1);
+    const int32_t pre2 = get_solo_token(lpos - 2);
     for (int m = 0; m < n; ++m) {
         tc[m] = tree.toks[m];
         if (m == 0) {

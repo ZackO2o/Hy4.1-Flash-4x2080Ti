@@ -51,8 +51,9 @@ public:
     Status init_layers(const Hy41Config& cfg, int32_t layer_begin, int32_t layer_end,
                        int32_t gpu_id, int32_t max_mla_seq_len, int32_t max_batch_slots = 8);
 
-    // Lazily allocates Tier-2 Pinned Host UVA KV + Indexer K pool (e.g. 65536 tokens = 64K, 0 B VRAM!)
-    Status ensure_uva_pool(const Hy41Config& cfg, int32_t gpu_id, int32_t uva_max_seq_len);
+    // Lazily allocates or grows Tier-2 Pinned Host UVA KV + Indexer K pool (e.g. 64K -> 1M, 0 B VRAM!).
+    // When `preserve_tokens > 0`, copies [0 .. preserve_tokens) from the previous pool before freeing it.
+    Status ensure_uva_pool(const Hy41Config& cfg, int32_t gpu_id, int32_t uva_max_seq_len, int32_t preserve_tokens = 0);
 
     // Reclaims grown >64K Tier-2 Pinned Host UVA pool back to target_seq_len (64K)
     // immediately after a 128K-1M solo request completes, freeing 25-53 GiB pinned DDR4 + GPU MMU page tables!

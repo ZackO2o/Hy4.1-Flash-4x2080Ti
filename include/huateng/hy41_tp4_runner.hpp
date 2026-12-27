@@ -856,8 +856,13 @@ private:
     int32_t hot_vram_mid_toks_ = 0;
     int32_t hot_vram_hist_toks_ = 0;
     int32_t hot_vram_sink_g_ = 16; // Pinned system-prompt + tool-protocol head groups (16..768 = 64..3072 tok!)
+    int32_t hot_bloom_patched_rows_ = 0;
+    std::vector<int32_t> hot_bloom_patched_anchors_;
     bool hot_vram_active_ = false;
     bool hot_kv_i8_active_ = false;
+    int32_t logical_solo_pos(int32_t kv_pos) const {
+        return hot_vram_active_ ? (kv_pos + (hot_vram_prompt_len_ - hot_vram_len_)) : kv_pos;
+    }
     // Zero-VRAM mapped host buffers for CPU salience gate + Hot-VRAM selected tokens + patch index
     float*   h_cpu_salience_gate_ = nullptr;   // [262,144] float (1 MiB pinned mapped -> 0 VRAM!)
     float*   d_cpu_salience_gate_ = nullptr;

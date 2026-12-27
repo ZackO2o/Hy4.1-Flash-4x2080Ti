@@ -366,9 +366,10 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_top512_kernel(
         return;
     }
 
-    const int32_t sink_g = 4;
-    const int32_t local_start = num_groups - 16;
-    const int32_t want_mid = 512 - sink_g - 16; // 492 middle groups
+    const int32_t sink_g = 16;             // Preserve first 64 sink tokens in per-step UVA DSA
+    const int32_t local_g = 64;            // Preserve 256 recent local tokens for CoT continuity
+    const int32_t local_start = num_groups - local_g;
+    const int32_t want_mid = 512 - sink_g - local_g; // 432 middle groups (1,728 top DSA tokens -> 2,048 total!)
 
     __shared__ float s_min_sh[256];
     __shared__ float s_max_sh[256];
@@ -1066,13 +1067,15 @@ int32_t launch_dsa_prefill_gather_kv(
     void* d_hot_vram_i8_dst_opt,
     int32_t hot_target_len,
     int32_t* d_out_hot_sel_toks_opt,
-    int32_t hot_sink_g_opt) {
+    int32_t hot_sink_g_opt,
+    bool is_final_chunk) {
     const int32_t hist_groups = min(max_groups, chunk_pos >> 2);
     const int32_t rem_tail = chunk_pos - (hist_groups << 2);
-    const int32_t sink_g = 16;   // first 64 sink tokens for prefill staging
-    // Keep local past window <= half of target budget so at least 512 top DSA groups (2,048 tokens = official Hy4.1!)
-    // are always selected even when max_hist_toks = 4096 (single-shot expanded FA2 exact fit!).
     const int32_t target_groups = max_hist_toks >> 2;
+    // Pin system prompt + tool definitions (up to 1,024 tokens = 256 groups) even during intermediate prefill
+    // chunks while guaranteeing >= 512 Top-DSA groups (2,048 tokens) and >= 256 local groups (1,024 tokens)!
+    const int32_t max_stage_sink = max(16, min(256, min(hist_groups - 512, target_groups - 768)));
+    const int32_t sink_g = max(16, min(hot_sink_g_opt, max_stage_sink));
     const int32_t local_g = min(hist_groups - sink_g, (target_groups >= 1536) ? 1024 : max(0, target_groups - sink_g - 512));
     const int32_t want_mid_g = max(0, target_groups - sink_g - local_g);
     if (out_dsa_mid_toks) *out_dsa_mid_toks = want_mid_g * 4;
@@ -1096,12 +1099,21 @@ int32_t launch_dsa_prefill_gather_kv(
         for (int32_t k = 0; k < n_probes; ++k) if (probe_idx[k] == idx) return;
         if (n_probes < 12) probe_idx[n_probes++] = idx;
     };
-    const int32_t tail_offs[8] = {1, 3, 6, 10, 15, 22, 32, 44};
-    for (int32_t t = 0; t < 8; ++t) {
-        if (M >= tail_offs[t]) push_unique(M - tail_offs[t]);
-    }
-    for (int32_t b = 0; b < 4; ++b) {
-        push_unique((M > 1) ? ((b * (M - 1)) / 3) : 0);
+    if (is_final_chunk) {
+        // Final chunk: concentrate 8 probes on trailing query + 4 body probes for maximum answer recall
+        const int32_t tail_offs[8] = {1, 3, 6, 10, 15, 22, 32, 44};
+        for (int32_t t = 0; t < 8; ++t) {
+            if (M >= tail_offs[t]) push_unique(M - tail_offs[t]);
+        }
+        for (int32_t b = 0; b < 4; ++b) {
+            push_unique((M > 1) ? ((b * (M - 1)) / 3) : 0);
+        }
+    } else {
+        // Intermediate prefill chunk: distribute all 12 probes evenly across [0 .. M-1] so early/middle
+        // turns inside a 4,096-token chunk are never starved by trailing boundary tokens!
+        for (int32_t b = 0; b < 12; ++b) {
+            push_unique((M > 1) ? ((b * (M - 1)) / 11) : 0);
+        }
     }
     for (int32_t p = 0; p < n_probes; ++p) {
         const int32_t m_idx = probe_idx[p];

@@ -2246,6 +2246,8 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
     hot_vram_mid_toks_ = 0;
     hot_vram_hist_toks_ = 0;
     hot_vram_sink_g_ = 16;
+    hot_bloom_patched_rows_ = 0;
+    hot_bloom_patched_anchors_.clear();
     cpu_salience_groups_ = 0;
     invalidate_mm_prefix_cache();
 
@@ -2751,28 +2753,60 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
     // ran under json_schema or speculative=false!).
     auto ensure_decode_kv_capacity = [&](int32_t margin, int32_t rem_gen, bool& out_migrated) -> Status {
         out_migrated = false;
-        if (use_uva_kv_) return Status::OK();
+        if (use_uva_kv_) {
+            // Live lossless UVA pool growth across 64K->128K->256K->512K->1M boundaries during long decode!
+            const int32_t cur_uva_cap = kv_caches_[0] ? kv_caches_[0]->max_uva_seq_len() : 0;
+            if (pos + margin < cur_uva_cap || cur_uva_cap >= kMaxUvaSeqLen) return Status::OK();
+            const int32_t need_more = std::min(kMaxUvaSeqLen, pos + std::min(rem_gen, 16384) + margin + 64);
+            int32_t target_uva = std::max(kInitUvaSeqLen, cur_uva_cap);
+            while (target_uva < need_more && target_uva < kMaxUvaSeqLen) target_uva = std::min(kMaxUvaSeqLen, target_uva * 2);
+            if (target_uva > cur_uva_cap) {
+                evict_batch_graphs(0);
+                evict_verify_graphs(0);
+                for (int r = 0; r < kRanks; ++r) {
+                    Status ust = kv_caches_[r]->ensure_uva_pool(cfg_, r, target_uva, pos);
+                    if (!ust) return ust;
+                }
+                std::printf("[HuaTeng Tier-2 UVA] Lossless live decode growth: %dK -> %dK tokens (preserved %d tokens)\n",
+                            cur_uva_cap / 1024, target_uva / 1024, pos);
+            }
+            return Status::OK();
+        }
         const int32_t eff_vram_cap = (hot_vram_active_ && hot_kv_i8_active_)
             ? static_cast<int32_t>((static_cast<size_t>(vram_max_seq) * 1152ULL) / 656ULL)
             : vram_max_seq;
         if (pos + margin < eff_vram_cap) return Status::OK();
         if (hot_vram_active_) {
             const int32_t gen_so_far = pos - hot_vram_len_;
-            sync_hot_vram_tail_to_uva(gen_so_far);
+            const int32_t prompt_len = hot_vram_prompt_len_;
             hot_vram_active_ = false;
             hot_kv_i8_active_ = false;
             if (h_step_) { h_step_->rope_delta = 0; h_step_->hot_kv_i8 = 0; }
             if (h_spec_state_) { h_spec_state_->rope_delta = 0; h_spec_state_->hot_kv_i8 = 0; }
             __atomic_thread_fence(__ATOMIC_RELEASE);
-            pos = hot_vram_prompt_len_ + gen_so_far;
             use_uva_kv_ = true;
-            const int32_t need_more = pos + rem_gen + 64;
+            const int32_t need_more = prompt_len + gen_so_far + std::min(rem_gen, 16384) + 64;
             int32_t target_uva = kInitUvaSeqLen;
             while (target_uva < need_more && target_uva < kMaxUvaSeqLen) target_uva = std::min(kMaxUvaSeqLen, target_uva * 2);
+            if (kv_caches_[0]->max_uva_seq_len() < target_uva) {
+                evict_batch_graphs(0);
+                evict_verify_graphs(0);
+            }
             for (int r = 0; r < kRanks; ++r) {
-                Status ust = kv_caches_[r]->ensure_uva_pool(cfg_, r, target_uva);
+                Status ust = kv_caches_[r]->ensure_uva_pool(cfg_, r, target_uva, prompt_len);
                 if (!ust) return ust;
             }
+            // Exact FP16 UVA + 12-Layer DSA Indexer + 30-Layer SWA reconstruction of generated[0..gen_so_far)!
+            // Eliminates stale/uninitialized indexer_k_uva_dev keys after >3.8K-token long-context generation!
+            if (gen_so_far > 0 && static_cast<size_t>(gen_so_far) <= generated.size()) {
+                std::vector<int32_t> tail_ids(generated.begin(), generated.begin() + gen_so_far);
+                (void)prefill_tokens_batched(tail_ids, prompt_len, true, nullptr, 0, false, 0, false);
+            } else if (gen_so_far > 0) {
+                sync_hot_vram_tail_to_uva(gen_so_far);
+            }
+            pos = prompt_len + gen_so_far;
+            std::printf("[HuaTeng Hot-VRAM->UVA Handoff] Rebuilt exact FP16 UVA + 12/12 DSA Indexer for %d generated tokens at pos=%d\n",
+                        gen_so_far, pos);
         } else {
             Status mst = migrate_solo_vram_to_uva(pos, pos + rem_gen + 64);
             if (!mst) return mst;
@@ -2796,6 +2830,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
             if (!pred_ids.empty()) spec_mem_.seed_prediction(pred_ids);
         }
         int32_t spec_steps = 0, spec_total_accepted = 0, spec_mem_hits = 0, single_steps = 0;
+        size_t next_bloom_probe_gen = 64;
         double draft_ms_sum = 0.0, verify_ms_sum = 0.0;
 
         while (!stream_canceled && static_cast<int32_t>(generated.size()) < eff_sp.max_new_tokens) {
@@ -2806,7 +2841,20 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
             if (!emit_tok(next_tok)) break;
             if (in_thinking) {
                 ++think_toks;
-                if (check_closed_thinking(generated)) { in_thinking = false; phase_tok_start = generated.size(); }
+                if (check_closed_thinking(generated)) {
+                    in_thinking = false;
+                    phase_tok_start = generated.size();
+                    if (hot_vram_active_ && hot_kv_i8_active_ && hot_eviction_bloom_.evicted_count() > 0) {
+                        (void)apply_eviction_bloom_hot_patch(generated);
+                    }
+                }
+            }
+            // Dynamic Mid-Decode Eviction-Bloom Hot-VRAM Refresh (~5 us CPU probe every 64 generated tokens):
+            // Faults any earlier evicted 100K-1M file/symbol/fact back into Hot-VRAM in <0.5 ms when referenced by CoT!
+            if (hot_vram_active_ && hot_kv_i8_active_ && hot_eviction_bloom_.evicted_count() > 0 &&
+                generated.size() >= next_bloom_probe_gen) {
+                next_bloom_probe_gen = generated.size() + 64;
+                (void)apply_eviction_bloom_hot_patch(generated);
             }
 
             // Thinking Budget & Stem Loop Guard enforcement (sentence-boundary soft close!)
@@ -3004,7 +3052,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                     std::vector<int32_t> path_toks;
                     path_toks.reserve(win_path.size());
                     for (int32_t wi : win_path) path_toks.push_back(tree.toks[wi]);
-                    record_solo_tokens(pos, path_toks.data(), static_cast<int32_t>(path_toks.size()));
+                    record_solo_tokens(logical_solo_pos(pos), path_toks.data(), static_cast<int32_t>(path_toks.size()));
                 }
                 if (hit_eos || stream_canceled || static_cast<int32_t>(generated.size()) >= eff_sp.max_new_tokens) break;
 

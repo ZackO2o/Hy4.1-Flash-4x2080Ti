@@ -277,9 +277,11 @@ PromptSalienceProfile analyze_prompt_salience_cpu(const std::vector<int32_t>& id
             continue;
         }
 
-        // 2. Decode 64-token block once to measure Shannon H0 + whitespace ratio + exact byte->token map
+        // 2. Decode 64-token block once to measure Shannon H0 + whitespace + non-ASCII + structural punctuation
         blk_txt.clear();
         size_t ws_cnt = 0;
+        size_t non_ascii_cnt = 0;
+        size_t struct_punct_cnt = 0;
         bool blk_has_flip[kBlockGroups] = {};
         size_t tok_byte_end[kBlockGroups * 4] = {};
         const int32_t blk_toks = t1 - t0;
@@ -291,17 +293,25 @@ PromptSalienceProfile analyze_prompt_salience_cpu(const std::vector<int32_t>& id
                 tok_byte_end[loc_t] = blk_txt.size();
                 for (unsigned char c : piece) {
                     if (c == ' ' || c == '\n' || c == '\t') ++ws_cnt;
+                    else if (c >= 0x80) ++non_ascii_cnt;
+                    else if (c == '{' || c == '}' || c == '[' || c == ']' ||
+                             c == ':' || c == ';' || c == '"' || c == ',' ||
+                             c == '(' || c == ')') ++struct_punct_cnt;
                 }
                 if (is_polarity_or_logic_piece(piece)) blk_has_flip[g - g0] = true;
             }
         }
 
         const float h0 = byte_shannon_h0(reinterpret_cast<const uint8_t*>(blk_txt.data()), blk_txt.size());
-        const float ws_ratio = blk_txt.empty() ? 0.0f
-            : (static_cast<float>(ws_cnt) / static_cast<float>(blk_txt.size()));
-        // Sustained random/base64/hash/minified noise: high byte entropy AND minimal whitespace
-        // Note: incompressible random ASCII/base64 averages ~1.3-1.8 bytes/BPE-token, so 64 tokens ~ 80-115 bytes!
-        if (blk_txt.size() >= 64 && h0 > 5.30f && ws_ratio < 0.04f) {
+        const float inv_sz = blk_txt.empty() ? 0.0f : (1.0f / static_cast<float>(blk_txt.size()));
+        const float ws_ratio        = static_cast<float>(ws_cnt) * inv_sz;
+        const float non_ascii_ratio = static_cast<float>(non_ascii_cnt) * inv_sz;
+        const float struct_ratio    = static_cast<float>(struct_punct_cnt) * inv_sz;
+        // Strict incompressible ASCII noise filter (base64 / random token floods ONLY!):
+        //   - NEVER misclassifies UTF-8 CJK/Chinese prose (non_ascii_ratio >= 0.02)
+        //   - NEVER misclassifies compact JSON / XML / PowerShell / code (struct_ratio >= 0.04)
+        if (blk_txt.size() >= 64 && non_ascii_ratio < 0.02f &&
+            ws_ratio < 0.02f && struct_ratio < 0.04f && h0 > 5.65f) {
             for (int32_t g = g0; g < g1; ++g) raw_noise[static_cast<size_t>(g)] = 1;
             continue;
         }
