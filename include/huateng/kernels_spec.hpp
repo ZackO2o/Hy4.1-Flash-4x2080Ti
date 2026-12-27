@@ -116,7 +116,8 @@ void launch_sm75_mla_verify_smallM_indirect(
     const int32_t* d_tree_pos_off = nullptr, const uint16_t* d_tree_mask = nullptr,
     const uint8_t* d_use_tree = nullptr, const int32_t* d_hot_kv_i8 = nullptr,
     const int8_t* linear_gate_i8_opt = nullptr, const float* linear_gate_sc_opt = nullptr,
-    const int8_t* x_i8_MK_opt = nullptr, const float* x_sc_MG_opt = nullptr, int32_t gate_K = 0);
+    const int8_t* x_i8_MK_opt = nullptr, const float* x_sc_MG_opt = nullptr, int32_t gate_K = 0,
+    float* mla_split_co_opt = nullptr, float* mla_split_ml_opt = nullptr);
 
 // Single-launch <6us 42-layer KV path compaction (supports both FP16 & Hybrid-INT8 Hot-VRAM!)
 void launch_compact_tree_kv_path(

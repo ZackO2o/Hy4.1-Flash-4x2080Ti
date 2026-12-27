@@ -72,7 +72,8 @@ void Hy41Tp4Runner::record_dfly_stage1_on_rank(int32_t r, int32_t M, bool use_lc
             dl.learnable_sink, sp.q_lat, sp.c_out, sp.attn_out,
             M, H_loc, d_spos, target_kv.max_tokens, false, cfg_.sliding_window, attn_scale, stream,
             nullptr, nullptr, nullptr, &d_spec_state_[r]->hot_kv_i8,
-            dl.linear_gate_i8, dl.linear_gate_scales, sp.x_i8_MK, sp.x_sc_M, dl.linear_gate_i8 ? D : 0);
+            dl.linear_gate_i8, dl.linear_gate_scales, sp.x_i8_MK, sp.x_sc_M, dl.linear_gate_i8 ? D : 0,
+            sp.mla_split_co, sp.mla_split_ml);
 
         cuda_ops::launch_quant_fp16_to_i8_smallM(sp.attn_out, sp.x_i8_MK, sp.x_sc_M, M, H_loc * 256, stream);
         cuda_ops::launch_sm75_dp4a_gemm_smallM(
@@ -685,7 +686,8 @@ void Hy41Tp4Runner::record_verify_step_on_rank(int32_t r, int32_t M) {
             M, H_loc, d_spos, kv.max_tokens, is_swa, cfg_.sliding_window, attn_scale, stream,
             d_spec_state_[r]->tree_pos_off, d_spec_state_[r]->tree_mask, &d_spec_state_[r]->use_tree_mask,
             &d_spec_state_[r]->hot_kv_i8,
-            w.linear_gate_i8, w.linear_gate_scales, sp.x_i8_MK, sp.x_sc_M, w.linear_gate_i8 ? D : 0);
+            w.linear_gate_i8, w.linear_gate_scales, sp.x_i8_MK, sp.x_sc_M, w.linear_gate_i8 ? D : 0,
+            is_swa ? nullptr : sp.mla_split_co, is_swa ? nullptr : sp.mla_split_ml);
 
         // o_proj via 480 GB/s __dp4a!
         cuda_ops::launch_quant_fp16_to_i8_smallM(sp.attn_out, sp.x_i8_MK, sp.x_sc_M, M, H_loc * 256, stream);
@@ -1417,6 +1419,19 @@ void Hy41Tp4Runner::propose_dfly_tree_tp4(int32_t anchor_tok, int32_t anchor_pos
             ? (exp7 / (d0_ms + 1.8 * lc1_ms + v7)) : 0.0;
 
         const double best_small = std::max(std::max(rate2, rate3_sib), std::max(std::max(rate3_ch, rate4), rate4_fan));
+        // Marginal M=1 Bypass for flat high-entropy tokens (e.g. T=0.7 creative prose):
+        // when remaining spec rate across M=2/3/4 falls below exact graphed M=1 rate (1.0/v1),
+        // skipping verify and running 11.1ms Top-64 M=1 strictly improves TPS with 100% TVD=0!
+        if (!hot_vram_active_ && mem_branch.empty() && cp0 < 0.24 && (cp0 + cp1) < 0.36) {
+            const double rate_m1 = 1.0 / v1;
+            const double rem_r2  = (1.0 + cp0) / v2;
+            const double rem_r3  = sib_ok ? ((1.0 + cp0 + cp1) / v3_sib_eff) : 0.0;
+            const double rem_r4  = (cap >= 4 && cp2 >= 0.06) ? ((1.0 + cp0 + cp1 + cp2) / v4) : 0.0;
+            if (std::max(rem_r2, std::max(rem_r3, rem_r4)) < rate_m1 &&
+                rate7 < rate_m1 * 0.98) {
+                return; // out_tree.toks.size() == 1 -> triggers exact graphed M=1 bypass!
+            }
+        }
         if (best_small > rate7 || cap < 7 || M_stage1 < 3) {
             // Pick best ultra-light verify width M in {2, 3, 4} (0..1 Graphed LC call!)
             if (rate2 >= rate3_sib && rate2 >= rate3_ch && rate2 >= rate4 && rate2 >= rate4_fan && mem_branch.empty()) {
@@ -1965,10 +1980,11 @@ void Hy41Tp4Runner::commit_verified_hidden(int32_t accepted_idx, bool from_pf) {
 void Hy41Tp4Runner::warmup_decode_graphs() {
     if (!loaded_) return;
     auto t0 = std::chrono::steady_clock::now();
-    // 1. Pre-capture Verify Static CUDA Graphs for all active tree/chain widths M in {2,3,4,6,7}
+    // 1. Pre-capture Verify Static CUDA Graphs for all active tree/chain widths M in {2,3,4,6,7} + Top-64 M=1!
     for (int32_t m : {2, 3, 4, 6, 7}) {
         if (!verify_graphs_captured_[m]) (void)capture_verify_graphs(m);
     }
+    if (!top64_graphs_captured_) (void)capture_decode_top64_graphs();
     // 2. Pre-capture DFly Stage-1 + LC-Head + Batch-K1 graphs so zero cold captures hit live traffic!
     if (dfly_[0].loaded) {
         const bool use_lc      = dfly_[0].has_lc && (dfly_fuse_mode_ >= 1 && dfly_fuse_mode_ <= 4);
@@ -2340,6 +2356,19 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
         }
     }
 
+    // Build per-tenant + adapter + uncensor isolation key BEFORE UVA setup so L1 resident UVA & salience cache can match!
+    std::string adp_key;
+    const std::string& eff_tenant = !eff_sp.tenant_scope.empty() ? eff_sp.tenant_scope : current_tenant_scope_;
+    if (!eff_tenant.empty()) {
+        char tbuf[24];
+        std::snprintf(tbuf, sizeof(tbuf), "T:%016llx;",
+                      static_cast<unsigned long long>(compute_tenant_isolation_tag(eff_tenant)));
+        adp_key += tbuf;
+    }
+    adp_key += eff_unc ? "U:1;" : "U:0;";
+    for (const auto& s : active_adapters.lora_names) adp_key += "L:" + s + ";";
+    for (const auto& s : active_adapters.steering_names) adp_key += "S:" + s + ";";
+
     const int32_t need_total = static_cast<int32_t>(ids.size()) + eff_sp.max_new_tokens;
     const bool need_uva = (static_cast<int32_t>(ids.size()) + 16 > vram_max_seq);
     use_uva_kv_ = false;
@@ -2350,28 +2379,84 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
         while (target_uva < init_uva_need && target_uva < kMaxUvaSeqLen) {
             target_uva = std::min(kMaxUvaSeqLen, target_uva * 2);
         }
-        if (kv_caches_[0]->max_uva_seq_len() < target_uva) {
+        // Check L1 resident UVA LCP so pool growth (e.g. 128K->256K) preserves exact resident FP16 KV AND
+        // salience scan skips re-decoding the unchanged 100K+ prefix (~0.5ms vs ~80ms)!
+        int32_t l1_sal_lcp = 0;
+        const bool l1_key_ok = (adp_key == l1_uva_adapter_key_ && !l1_uva_prefix_tokens_.empty() &&
+                                kv_caches_[0]->max_uva_seq_len() == l1_uva_pool_cap_);
+        if (l1_key_ok) {
+            const size_t lim = std::min(ids.size(), l1_uva_prefix_tokens_.size());
+            size_t m = 0;
+            while (m < lim && ids[m] == l1_uva_prefix_tokens_[m]) ++m;
+            l1_sal_lcp = static_cast<int32_t>(m & ~size_t(3));
+        }
+        int32_t preserve_uva_toks = 0;
+        const bool growing_uva = (kv_caches_[0]->max_uva_seq_len() < target_uva);
+        if (growing_uva) {
             // Reclaim all CUDA Graphs before reallocating UVA pool pointers so no graph holds stale addresses!
             evict_batch_graphs(0);
             evict_verify_graphs(0);
+            if (l1_key_ok && l1_sal_lcp >= 64) {
+                preserve_uva_toks = static_cast<int32_t>(l1_uva_prefix_tokens_.size());
+            } else {
+                invalidate_l1_uva_cache();
+            }
         }
         ensure_salience_mapped_buffers();
+        const bool can_inc_sal = (l1_key_ok && l1_sal_lcp >= 1024 &&
+                                  !l1_uva_salience_prof_.group_gate.empty() &&
+                                  static_cast<size_t>(l1_sal_lcp >> 2) <= l1_uva_salience_prof_.group_gate.size());
+        auto build_salience = [&]() -> PromptSalienceProfile {
+            if (!can_inc_sal) return analyze_prompt_salience_cpu(ids, tokenizer_, 262144);
+            PromptSalienceProfile out;
+            const size_t lcp_g = static_cast<size_t>(l1_sal_lcp >> 2);
+            const size_t tot_g = std::min<size_t>(262144, (ids.size() + 3) >> 2);
+            out.group_gate.reserve(tot_g);
+            out.group_gate.insert(out.group_gate.end(),
+                                  l1_uva_salience_prof_.group_gate.begin(),
+                                  l1_uva_salience_prof_.group_gate.begin() + static_cast<ptrdiff_t>(lcp_g));
+            out.anchors.reserve(l1_uva_salience_prof_.anchors.size() + 64);
+            for (const auto& a : l1_uva_salience_prof_.anchors) {
+                if (a.tok_pos < l1_sal_lcp) out.anchors.push_back(a);
+            }
+            out.boilerplate_groups = l1_uva_salience_prof_.boilerplate_groups;
+            if (static_cast<size_t>(l1_sal_lcp) < ids.size()) {
+                std::vector<int32_t> tail_ids(ids.begin() + l1_sal_lcp, ids.end());
+                auto tprof = analyze_prompt_salience_cpu(tail_ids, tokenizer_,
+                    static_cast<int32_t>(std::max<size_t>(1, tot_g - lcp_g)));
+                out.boilerplate_groups += tprof.boilerplate_groups;
+                for (float g : tprof.group_gate) {
+                    if (out.group_gate.size() < 262144) out.group_gate.push_back(g);
+                }
+                for (auto a : tprof.anchors) {
+                    a.tok_pos += l1_sal_lcp;
+                    a.group_id += static_cast<int32_t>(lcp_g);
+                    out.anchors.push_back(a);
+                }
+            }
+            for (float g : out.group_gate) {
+                if (g < -0.5f) ++out.noise_groups;
+                else if (g > 0.5f) ++out.anchor_groups;
+            }
+            return out;
+        };
         // Overlap CPU salience scan with 4-thread parallel NUMA Pinned UVA allocation (3-4x faster 1M setup!)
-        auto sal_fut = std::async(std::launch::async, [&]() {
-            return analyze_prompt_salience_cpu(ids, tokenizer_, 262144);
-        });
+        auto sal_fut = std::async(std::launch::async, build_salience);
         std::array<Status, kRanks> usts;
         std::vector<std::thread> u_ths;
         u_ths.reserve(kRanks);
         for (int r = 0; r < kRanks; ++r) {
             u_ths.emplace_back([&, r]() {
-                usts[r] = kv_caches_[r]->ensure_uva_pool(cfg_, r, target_uva);
+                usts[r] = kv_caches_[r]->ensure_uva_pool(cfg_, r, target_uva, preserve_uva_toks);
             });
         }
         for (auto& th : u_ths) th.join();
         last_salience_prof_ = sal_fut.get();
         for (int r = 0; r < kRanks; ++r) {
             if (!usts[r]) return usts[r];
+        }
+        if (growing_uva && preserve_uva_toks > 0) {
+            l1_uva_pool_cap_ = kv_caches_[0]->max_uva_seq_len();
         }
         use_uva_kv_ = true;
         if (h_cpu_salience_gate_ && !last_salience_prof_.group_gate.empty()) {
@@ -2397,26 +2482,20 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
             }
             hot_vram_sink_g_ = std::clamp((sys_end_tok + 3) >> 2, 16, 768);
         }
-        std::printf("[HuaTeng Tier-2 UVA] Activated %dK Pinned Host UVA + 12/12 DSA (prompt=%zu tok | pin_sys=%d tok | noise_g=%d anchor_g=%d bp_g=%d)\n",
+        std::printf("[HuaTeng Tier-2 UVA] Activated %dK Pinned Host UVA + 12/12 DSA (prompt=%zu tok | pin_sys=%d tok | noise_g=%d anchor_g=%d bp_g=%d%s)\n",
                     target_uva / 1024, ids.size(), hot_vram_sink_g_ * 4, last_salience_prof_.noise_groups,
-                    last_salience_prof_.anchor_groups, last_salience_prof_.boilerplate_groups);
+                    last_salience_prof_.anchor_groups, last_salience_prof_.boilerplate_groups,
+                    can_inc_sal ? " | inc_sal=ON" : "");
     }
 
-    // SWA-Bridge + Tier-3 DDR4 Prefix Cache Check (thread-safe per-tenant tag + adapter + uncensor isolated!)
-    std::string adp_key;
-    const std::string& eff_tenant = !eff_sp.tenant_scope.empty() ? eff_sp.tenant_scope : current_tenant_scope_;
-    if (!eff_tenant.empty()) {
-        char tbuf[24];
-        std::snprintf(tbuf, sizeof(tbuf), "T:%016llx;",
-                      static_cast<unsigned long long>(compute_tenant_isolation_tag(eff_tenant)));
-        adp_key += tbuf;
-    }
-    adp_key += eff_unc ? "U:1;" : "U:0;";
-    for (const auto& s : active_adapters.lora_names) adp_key += "L:" + s + ";";
-    for (const auto& s : active_adapters.steering_names) adp_key += "S:" + s + ";";
-
+    // L1 Resident UVA / SWA-Bridge / Tier-3 DDR4 Prefix Cache Check (per-tenant + adapter + uncensor isolated!)
     int32_t matched_prefix = 0;
-    if (!use_uva_kv_ && adp_key == cached_adapter_key_ && !cached_prefix_tokens_.empty()) {
+    if (use_uva_kv_) {
+        int32_t l1_matched = 0;
+        if (try_restore_l1_uva_prefix(ids, adp_key, l1_matched)) {
+            matched_prefix = l1_matched;
+        }
+    } else if (adp_key == cached_adapter_key_ && !cached_prefix_tokens_.empty()) {
         size_t lim = std::min(ids.size(), cached_prefix_tokens_.size());
         while (static_cast<size_t>(matched_prefix) < lim && ids[matched_prefix] == cached_prefix_tokens_[matched_prefix]) {
             ++matched_prefix;
@@ -2437,6 +2516,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
         }
     }
     if (matched_prefix == 0) {
+        if (use_uva_kv_) invalidate_l1_uva_cache();
         for (int r = 0; r < kRanks; ++r) {
             if (kv_caches_[r]) kv_caches_[r]->reset_sequence();
         }
@@ -2586,6 +2666,11 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
         cached_prefix_tokens_.clear();
         cached_last_top256_.clear();
         cached_target_postnorm_last_.clear();
+        if (active_adapters.empty()) {
+            // Always update L1 resident UVA snapshot (~2ms SWA-ring D2H) so the very next multi-turn
+            // follow-up hits 100% lossless FP16 UVA in ~2ms with ZERO DDR4 INT8 unpack!
+            save_l1_uva_snapshot(ids, adp_key);
+        }
         if (rem_prefill >= 256 && static_cast<int32_t>(ids.size()) <= kMaxTier3UvaTokens && active_adapters.empty()) {
             save_tier3_prefix(ids, adp_key, next_tok);
         }
@@ -2702,6 +2787,11 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
     }
 
     // Strict TVD=0 Speculative Decode (active for greedy AND all T>0 via Coupled Gumbel-Max; disabled under strict JSON FSM)
+    if (use_uva_kv_) {
+        // Non-Hot-VRAM UVA decode will append generated tokens directly into kv_latent_uva_host;
+        // invalidate L1 UVA snapshot so subsequent turns never read stale/mixed SWA state!
+        invalidate_l1_uva_cache();
+    }
     const bool can_spec = !has_json_fsm && use_speculative && dfly_[0].loaded && active_adapters.empty() && !profile_breakdown && !use_uva_kv_;
 
     std::vector<int32_t> generated;
@@ -2777,6 +2867,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
             : vram_max_seq;
         if (pos + margin < eff_vram_cap) return Status::OK();
         if (hot_vram_active_) {
+            invalidate_l1_uva_cache();
             const int32_t gen_so_far = pos - hot_vram_len_;
             const int32_t prompt_len = hot_vram_prompt_len_;
             hot_vram_active_ = false;
@@ -2944,6 +3035,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                     auto d1_skip = std::chrono::steady_clock::now();
                     draft_ms_sum += std::chrono::duration<double, std::milli>(d1_skip - d0).count();
                     auto s0 = std::chrono::steady_clock::now();
+                    record_solo_tokens(logical_solo_pos(pos), &next_tok, 1);
                     if (eff_sp.greedy) {
                         next_tok = run_single_token(next_tok, pos++, true, use_cuda_graph && !use_uva_kv_,
                                                     false, adapters, active_adapters, nullptr);

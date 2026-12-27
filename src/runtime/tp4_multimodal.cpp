@@ -783,6 +783,7 @@ Status Hy41Tp4Runner::generate_multimodal(const std::string& prompt,
         cached_mm_rope_delta_ = M - cur_pos;
     } else {
         invalidate_mm_prefix_cache();
+        invalidate_l1_uva_cache();
     }
     h_step_->rope_delta = 0;
     use_uva_kv_ = false;

@@ -372,6 +372,8 @@ struct Tp4SpecScratch {
     half*    q_buf = nullptr;              // [8, 16 * 256]
     float*   q_lat = nullptr;              // [8, 16 * 512]
     float*   c_out = nullptr;              // [8, 16 * 512]
+    float*   mla_split_co = nullptr;       // [8 splits, 8 M, 8 H_loc, 512] FP32 (1.0 MiB/GPU: Multi-M Split-K!)
+    float*   mla_split_ml = nullptr;       // [8 splits, 8 M, 8 H_loc, 2]   FP32 (4 KiB/GPU)
     half*    attn_out = nullptr;           // [8, 16 * 256]
     half*    draft_kv_tail = nullptr;      // [8, 576]
     float*   router_logits = nullptr;      // [8, 512]
@@ -874,6 +876,24 @@ private:
     PromptSalienceProfile last_salience_prof_;
     EvictionSymbolBloom   hot_eviction_bloom_;
     std::string           current_tenant_scope_;
+    // L1 Resident UVA Prefix Cache (0 ms lossless FP16 UVA reuse + ~18 MiB pinned SWA ring snapshot!)
+    std::vector<int32_t>  l1_uva_prefix_tokens_;
+    std::string           l1_uva_adapter_key_;
+    int32_t               l1_uva_pool_cap_ = 0;
+    void*                 l1_uva_swa_pinned_ = nullptr;
+    size_t                l1_uva_swa_total_bytes_ = 0;
+    std::vector<size_t>   l1_uva_swa_off_;
+    std::vector<size_t>   l1_uva_swa_bytes_;
+    PromptSalienceProfile l1_uva_salience_prof_;
+    void invalidate_l1_uva_cache() {
+        l1_uva_prefix_tokens_.clear();
+        l1_uva_adapter_key_.clear();
+        l1_uva_pool_cap_ = 0;
+        l1_uva_salience_prof_ = PromptSalienceProfile{};
+    }
+    void save_l1_uva_snapshot(const std::vector<int32_t>& ids, const std::string& adp_key);
+    bool try_restore_l1_uva_prefix(const std::vector<int32_t>& ids, const std::string& adp_key,
+                                   int32_t& out_matched);
     void ensure_salience_mapped_buffers();
     int32_t apply_eviction_bloom_hot_patch(const std::vector<int32_t>& query_ids);
     std::chrono::steady_clock::time_point last_uva_use_tp_{};

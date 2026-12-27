@@ -361,7 +361,7 @@ int main(int argc, char** argv) {
                 auto uptime_s = std::chrono::duration_cast<std::chrono::seconds>(
                     std::chrono::steady_clock::now() - server_start_tp).count();
                 std::ostringstream oss;
-                oss << "{\"status\":\"ok\",\"engine\":\"HuaTeng\",\"version\":\"1.2.5\""
+                oss << "{\"status\":\"ok\",\"engine\":\"HuaTeng\",\"version\":\"1.3.0\""
                     << ",\"engram_63b\":" << (tp4.engram_loaded() ? "true" : "false")
                     << ",\"fp16_master_router\":true,\"hybrid_kv_i8\":true,\"json_schema_fsm\":true"
                     << ",\"anthropic_messages\":true,\"responses_api\":true,\"swarm_fanout\":true"
@@ -460,24 +460,24 @@ int main(int argc, char** argv) {
 
             auto parse_chat_req = [&](const std::string& req_body) -> ParsedChatReq {
                 ParsedChatReq pr;
-                size_t first_nb = req_body.find_first_not_of(" \t\r\n");
-                if (first_nb == std::string::npos || req_body[first_nb] != '{') {
+                huateng::protocol::TopLevelJsonIndex jidx;
+                if (!jidx.parse(req_body)) {
                     pr.valid = false;
                     pr.err_msg = "Request body must be a valid JSON object";
                     return pr;
                 }
-                pr.req_model = top_json_str(req_body, "model", "Hy4.1-flash-INT4");
+                pr.req_model = jidx.str("model", "Hy4.1-flash-INT4");
                 std::vector<huateng::ChatMessage> msgs;
                 bool has_injected_img_tok = false;
-                parse_chat_messages(req_body, msgs, pr.img_urls, &has_injected_img_tok);
+                parse_chat_messages(req_body, msgs, pr.img_urls, &has_injected_img_tok, &jidx);
                 if (msgs.empty()) {
-                    std::string fallback_msg = top_json_str(req_body, "prompt", "");
+                    std::string fallback_msg = jidx.str("prompt", "");
                     if (!fallback_msg.empty()) {
                         pr.is_legacy_completion = true;
                         pr.raw_prompt_str = fallback_msg;
                     } else {
-                        fallback_msg = top_json_str(req_body, "text", "");
-                        if (fallback_msg.empty()) fallback_msg = top_json_str(req_body, "content", "");
+                        fallback_msg = jidx.str("text", "");
+                        if (fallback_msg.empty()) fallback_msg = jidx.str("content", "");
                     }
                     if (fallback_msg.empty()) {
                         pr.valid = false;
@@ -496,11 +496,11 @@ int main(int argc, char** argv) {
                 }
 
                 std::vector<std::string> tool_defs;
-                std::string tool_choice = top_json_str(req_body, "tool_choice", "auto");
+                std::string tool_choice = jidx.str("tool_choice", "auto");
                 std::string forced_tool_name;
                 {
                     size_t tcs = 0, tce = 0;
-                    if (find_top_level_json_val(req_body, "tool_choice", tcs, tce) && tcs < tce && req_body[tcs] == '{') {
+                    if (jidx.find("tool_choice", tcs, tce) && tcs < tce && req_body[tcs] == '{') {
                         std::string tc_obj = req_body.substr(tcs, tce - tcs);
                         size_t fs = 0, fe = 0;
                         if (find_top_level_json_val(tc_obj, "function", fs, fe) && fs < fe && tc_obj[fs] == '{') {
@@ -509,7 +509,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (tool_choice != "none") {
-                    parse_tools_array(req_body, tool_defs);
+                    parse_tools_array(req_body, tool_defs, &jidx);
                     if (!forced_tool_name.empty() && !tool_defs.empty()) {
                         std::vector<std::string> filtered;
                         for (const auto& td : tool_defs) {
@@ -533,7 +533,7 @@ int main(int argc, char** argv) {
                 std::shared_ptr<const huateng::CompiledJsonSchema> compiled_fsm;
                 {
                     size_t rfs = 0, rfe = 0;
-                    if (find_top_level_json_val(req_body, "response_format", rfs, rfe) && rfs < rfe) {
+                    if (jidx.find("response_format", rfs, rfe) && rfs < rfe) {
                         std::string rf_raw = req_body.substr(rfs, rfe - rfs);
                         if (rf_raw != "null") {
                             std::string rf_type, schema_str, rf_err, rf_code;
@@ -566,13 +566,13 @@ int main(int argc, char** argv) {
                 }
 
                 pr.req_sp = sp;
-                pr.req_sp.tenant_scope = top_json_str(req_body, "user", "");
+                pr.req_sp.tenant_scope = jidx.str("user", "");
                 pr.req_sp.json_schema_fsm = std::move(compiled_fsm);
                 pr.req_sp.suppress_tool_tags = (!pr.has_tools || tool_choice == "none");
-                pr.req_sp.strip_noise_prefill = (top_json_str(req_body, "context_guard", "") == "strip_noise");
-                pr.req_sp.confidence_audit = top_json_bool(req_body, "confidence_audit", false);
+                pr.req_sp.strip_noise_prefill = (jidx.str("context_guard", "") == "strip_noise");
+                pr.req_sp.confidence_audit = jidx.boolean("confidence_audit", false);
                 {
-                    std::string pstr = top_json_str(req_body, "priority", "interactive");
+                    std::string pstr = jidx.str("priority", "interactive");
                     if (pstr == "critical") pr.req_sp.priority = huateng::RequestPriority::CRITICAL;
                     else if (pstr == "worker") pr.req_sp.priority = huateng::RequestPriority::WORKER;
                     else if (pstr == "background") pr.req_sp.priority = huateng::RequestPriority::BACKGROUND;
@@ -585,19 +585,19 @@ int main(int argc, char** argv) {
                     }
                 }
 
-                const bool req_echo = top_json_bool(req_body, "echo", false);
-                pr.req_logprobs_n = std::max(0, top_json_int(req_body, "logprobs", 0));
+                const bool req_echo = jidx.boolean("echo", false);
+                pr.req_logprobs_n = std::max(0, jidx.i32("logprobs", 0));
                 int32_t default_max_toks = (sp.max_new_tokens > 0) ? sp.max_new_tokens : 2048;
                 bool has_mct = false, has_mt = false;
                 int32_t mct_val = 0, mt_val = 0;
                 const bool allow_zero_echo = (pr.is_legacy_completion && req_echo &&
-                                              top_json_int(req_body, "max_tokens", -1) == 0);
+                                              jidx.i32("max_tokens", -1) == 0);
                 if (allow_zero_echo) {
                     pr.echo_logprobs = true;
                     pr.req_sp.max_new_tokens = 0;
                 } else {
-                    if (!parse_top_json_pos_int_or_null(req_body, "max_completion_tokens", has_mct, mct_val) ||
-                        !parse_top_json_pos_int_or_null(req_body, "max_tokens", has_mt, mt_val)) {
+                    if (!jidx.pos_int_or_null("max_completion_tokens", has_mct, mct_val) ||
+                        !jidx.pos_int_or_null("max_tokens", has_mt, mt_val)) {
                         pr.valid = false;
                         pr.err_msg = "max_tokens and max_completion_tokens must be positive integers";
                         return pr;
@@ -612,20 +612,20 @@ int main(int argc, char** argv) {
                     }
                     pr.req_sp.max_new_tokens = std::clamp(req_max, 1, huateng::Hy41Tp4Runner::kMaxOutputTokens);
                 }
-                float req_temp = top_json_float(req_body, "temperature", sp.greedy ? 0.0f : sp.temperature);
+                float req_temp = jidx.f32("temperature", sp.greedy ? 0.0f : sp.temperature);
                 if (!std::isfinite(req_temp)) req_temp = 0.0f;
                 req_temp = std::clamp(req_temp, 0.0f, 4.0f);
                 pr.req_sp.temperature = req_temp;
                 pr.req_sp.greedy = (req_temp <= 1e-5f);
-                float req_top_p = top_json_float(req_body, "top_p", pr.req_sp.top_p);
+                float req_top_p = jidx.f32("top_p", pr.req_sp.top_p);
                 pr.req_sp.top_p = std::isfinite(req_top_p) ? std::clamp(req_top_p, 0.01f, 1.0f) : 0.9f;
-                int32_t req_top_k = top_json_int(req_body, "top_k", pr.req_sp.top_k);
+                int32_t req_top_k = jidx.i32("top_k", pr.req_sp.top_k);
                 pr.req_sp.top_k = std::clamp(req_top_k, 1, 256);
-                float req_rep = top_json_float(req_body, "repetition_penalty", pr.req_sp.repetition_penalty);
+                float req_rep = jidx.f32("repetition_penalty", pr.req_sp.repetition_penalty);
                 pr.req_sp.repetition_penalty = std::isfinite(req_rep) ? std::clamp(req_rep, 1.0f, 2.0f) : 1.05f;
-                parse_stop_sequences(req_body, pr.req_sp.stop_sequences);
+                parse_stop_sequences(req_body, pr.req_sp.stop_sequences, &jidx);
                 uint64_t user_seed = 0;
-                if (top_json_u64(req_body, "seed", user_seed)) {
+                if (jidx.u64("seed", user_seed)) {
                     pr.req_sp.seed = user_seed;
                 } else {
                     auto now_ns = static_cast<uint64_t>(
@@ -633,14 +633,14 @@ int main(int argc, char** argv) {
                     pr.req_sp.seed = now_ns ^ (req_seed_seq.fetch_add(1) * 0x9E3779B97F4A7C15ULL);
                 }
 
-                pr.req_spec = top_json_bool(req_body, "speculative",
-                              top_json_bool(req_body, "use_speculative", use_spec));
-                pr.req_stream = top_json_bool(req_body, "stream", false);
+                pr.req_spec = jidx.boolean("speculative",
+                              jidx.boolean("use_speculative", use_spec));
+                pr.req_stream = jidx.boolean("stream", false);
 
                 // OpenAI Predicted Outputs (`"prediction": {"type":"content","content":"..."}` or string)
                 {
                     size_t ps = 0, pe = 0;
-                    if (find_top_level_json_val(req_body, "prediction", ps, pe) && ps < pe) {
+                    if (jidx.find("prediction", ps, pe) && ps < pe) {
                         if (req_body[ps] == '{') {
                             pr.req_sp.prediction_text = top_json_str(req_body.substr(ps, pe - ps), "content", "");
                         } else if (req_body[ps] == '"') {
@@ -656,11 +656,11 @@ int main(int argc, char** argv) {
                 //   - chat_template_kwargs.enable_thinking: true/false
                 //   - thinking: bool (true/false) OR {"type": "enabled"|"disabled", "budget_tokens": N}
                 //   - max_thinking_tokens / thinking_budget / thinking.budget_tokens
-                std::string effort = top_json_str(req_body, "reasoning_effort", "");
-                int32_t ethink = top_json_tristate_bool(req_body, "enable_thinking");
+                std::string effort = jidx.str("reasoning_effort", "");
+                int32_t ethink = jidx.tristate_bool("enable_thinking");
                 if (ethink < 0) {
                     size_t ctks = 0, ctke = 0;
-                    if (find_top_level_json_val(req_body, "chat_template_kwargs", ctks, ctke) &&
+                    if (jidx.find("chat_template_kwargs", ctks, ctke) &&
                         ctks < ctke && req_body[ctks] == '{') {
                         ethink = top_json_tristate_bool(req_body.substr(ctks, ctke - ctks), "enable_thinking");
                     }
@@ -668,7 +668,7 @@ int main(int argc, char** argv) {
                 int32_t think_obj_budget = 0;
                 {
                     size_t ts = 0, te = 0;
-                    if (find_top_level_json_val(req_body, "thinking", ts, te) && ts < te) {
+                    if (jidx.find("thinking", ts, te) && ts < te) {
                         if (req_body[ts] == '{') {
                             std::string tobj = req_body.substr(ts, te - ts);
                             std::string ttype = top_json_str(tobj, "type", "");
@@ -685,8 +685,8 @@ int main(int argc, char** argv) {
                 pr.enable_thinking = (effort == "xhigh" || effort == "high" || effort == "medium" || effort == "low" || ethink == 1);
                 if (effort == "no_think" || effort == "none" || effort == "off" || ethink == 0) pr.enable_thinking = false;
                 pr.req_sp.enable_thinking = pr.enable_thinking;
-                int32_t req_think_budget = std::max(0, top_json_int(req_body, "max_thinking_tokens", 0));
-                if (req_think_budget <= 0) req_think_budget = std::max(0, top_json_int(req_body, "thinking_budget", 0));
+                int32_t req_think_budget = std::max(0, jidx.i32("max_thinking_tokens", 0));
+                if (req_think_budget <= 0) req_think_budget = std::max(0, jidx.i32("thinking_budget", 0));
                 if (req_think_budget <= 0) req_think_budget = think_obj_budget;
                 if (req_think_budget > 0 && pr.req_sp.max_new_tokens > 1) {
                     const int32_t reserve_answer = std::min<int32_t>(64, pr.req_sp.max_new_tokens / 2);
@@ -696,7 +696,7 @@ int main(int argc, char** argv) {
                     req_think_budget = 0;
                 }
                 pr.req_sp.max_thinking_tokens = req_think_budget;
-                int32_t lg = top_json_tristate_bool(req_body, "loop_guard");
+                int32_t lg = jidx.tristate_bool("loop_guard");
                 pr.req_sp.loop_guard = (lg < 0) ? true : (lg != 0);
 
                 // Always serve the single default uncensored model (no external +base / uncensored=false switching).

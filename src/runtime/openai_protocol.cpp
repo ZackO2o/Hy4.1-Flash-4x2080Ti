@@ -180,23 +180,158 @@ std::string parse_json_str_at(const std::string& s, size_t& pos) {
     return val;
 }
 
-// Skip any JSON value cleanly (string, object, array, number, bool, null)
+// Zero-allocation string skipper (avoids heap allocation & unescaping when scanning past strings!)
+static inline void skip_json_str_fast(const std::string& s, size_t& pos, size_t lim) {
+    if (pos >= lim || s[pos] != '"') return;
+    ++pos;
+    while (pos < lim && s[pos] != '"') {
+        if (s[pos] == '\\' && pos + 1 < lim) ++pos;
+        ++pos;
+    }
+    if (pos < lim && s[pos] == '"') ++pos;
+}
+
+// Skip any JSON value cleanly (string, object, array, number, bool, null) with zero allocations!
 void skip_json_val(const std::string& s, size_t& pos) {
-    while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\n' || s[pos] == '\r')) ++pos;
-    if (pos >= s.size()) return;
-    if (s[pos] == '"') { (void)parse_json_str_at(s, pos); return; }
+    const size_t n = s.size();
+    while (pos < n && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\n' || s[pos] == '\r')) ++pos;
+    if (pos >= n) return;
+    if (s[pos] == '"') { skip_json_str_fast(s, pos, n); return; }
     if (s[pos] == '{' || s[pos] == '[') {
         char open = s[pos], close = (open == '{') ? '}' : ']';
         int depth = 0;
-        while (pos < s.size()) {
-            if (s[pos] == '"') { (void)parse_json_str_at(s, pos); continue; }
+        while (pos < n) {
+            if (s[pos] == '"') { skip_json_str_fast(s, pos, n); continue; }
             if (s[pos] == open) ++depth;
             else if (s[pos] == close) { --depth; ++pos; if (depth <= 0) break; continue; }
             ++pos;
         }
         return;
     }
-    while (pos < s.size() && s[pos] != ',' && s[pos] != '}' && s[pos] != ']') ++pos;
+    while (pos < n && s[pos] != ',' && s[pos] != '}' && s[pos] != ']') ++pos;
+}
+
+bool TopLevelJsonIndex::parse(const std::string& json_body, size_t obj_start, size_t obj_end) {
+    body = &json_body;
+    slices.clear();
+    const size_t n = std::min(json_body.size(), obj_end);
+    size_t i = obj_start;
+    auto skip_ws = [&]() {
+        while (i < n && (json_body[i] == ' ' || json_body[i] == '\t' || json_body[i] == '\n' || json_body[i] == '\r')) ++i;
+    };
+    auto skip_val_bounded = [&]() {
+        skip_ws();
+        if (i >= n) return;
+        if (json_body[i] == '"') { skip_json_str_fast(json_body, i, n); return; }
+        if (json_body[i] == '{' || json_body[i] == '[') {
+            char open = json_body[i], close = (open == '{') ? '}' : ']';
+            int depth = 0;
+            while (i < n) {
+                if (json_body[i] == '"') { skip_json_str_fast(json_body, i, n); continue; }
+                if (json_body[i] == open) ++depth;
+                else if (json_body[i] == close) { --depth; ++i; if (depth <= 0) break; continue; }
+                ++i;
+            }
+            return;
+        }
+        while (i < n && json_body[i] != ',' && json_body[i] != '}' && json_body[i] != ']') ++i;
+    };
+    skip_ws();
+    if (i >= n || json_body[i] != '{') return false;
+    ++i;
+    slices.reserve(32);
+    while (i < n) {
+        skip_ws();
+        if (i >= n || json_body[i] == '}') break;
+        if (json_body[i] == ',') { ++i; continue; }
+        if (json_body[i] != '"') break;
+        const size_t k0 = i + 1;
+        skip_json_str_fast(json_body, i, n);
+        const size_t k1 = (i > k0) ? (i - 1) : k0;
+        skip_ws();
+        if (i < n && json_body[i] == ':') ++i;
+        skip_ws();
+        const size_t v0 = i;
+        skip_val_bounded();
+        size_t v1 = i;
+        while (v1 > v0 && (json_body[v1 - 1] == ' ' || json_body[v1 - 1] == '\t' || json_body[v1 - 1] == '\n' || json_body[v1 - 1] == '\r')) --v1;
+        // Preserve first occurrence semantics matching find_top_level_json_val!
+        slices.emplace(json_body.substr(k0, k1 - k0), std::make_pair(v0, v1));
+    }
+    return true;
+}
+
+bool TopLevelJsonIndex::find(const std::string& key, size_t& out_start, size_t& out_end) const {
+    auto it = slices.find(key);
+    if (it == slices.end()) return false;
+    out_start = it->second.first;
+    out_end   = it->second.second;
+    return true;
+}
+
+std::string TopLevelJsonIndex::str(const std::string& key, const std::string& def) const {
+    size_t s = 0, e = 0;
+    if (!body || !find(key, s, e) || s >= e || (*body)[s] != '"') return def;
+    size_t p = s;
+    return parse_json_str_at(*body, p);
+}
+
+int32_t TopLevelJsonIndex::i32(const std::string& key, int32_t def) const {
+    size_t s = 0, e = 0;
+    if (!body || !find(key, s, e) || s >= e) return def;
+    char* endp = nullptr;
+    long v = std::strtol(body->c_str() + s, &endp, 10);
+    return (endp && endp > body->c_str() + s) ? static_cast<int32_t>(v) : def;
+}
+
+bool TopLevelJsonIndex::u64(const std::string& key, uint64_t& out) const {
+    size_t s = 0, e = 0;
+    if (!body || !find(key, s, e) || s >= e || (*body)[s] < '0' || (*body)[s] > '9') return false;
+    char* endp = nullptr;
+    unsigned long long v = std::strtoull(body->c_str() + s, &endp, 10);
+    if (!endp || endp == body->c_str() + s) return false;
+    out = static_cast<uint64_t>(v);
+    return true;
+}
+
+float TopLevelJsonIndex::f32(const std::string& key, float def) const {
+    size_t s = 0, e = 0;
+    if (!body || !find(key, s, e) || s >= e) return def;
+    char* endp = nullptr;
+    float v = std::strtof(body->c_str() + s, &endp);
+    return (endp && endp > body->c_str() + s) ? v : def;
+}
+
+int32_t TopLevelJsonIndex::tristate_bool(const std::string& key) const {
+    size_t s = 0, e = 0;
+    if (!body || !find(key, s, e) || s >= e) return -1;
+    if (e - s == 4 && body->compare(s, 4, "true") == 0) return 1;
+    if (e - s == 5 && body->compare(s, 5, "false") == 0) return 0;
+    return -1;
+}
+
+bool TopLevelJsonIndex::boolean(const std::string& key, bool def) const {
+    int32_t v = tristate_bool(key);
+    return (v < 0) ? def : (v != 0);
+}
+
+bool TopLevelJsonIndex::pos_int_or_null(const std::string& key, bool& out_present_non_null, int32_t& out_val) const {
+    out_present_non_null = false;
+    out_val = 0;
+    size_t s = 0, e = 0;
+    if (!body || !find(key, s, e) || s >= e) return true;
+    if (e - s == 4 && body->compare(s, 4, "null") == 0) return true;
+    out_present_non_null = true;
+    uint64_t v = 0;
+    for (size_t i = s; i < e; ++i) {
+        char c = (*body)[i];
+        if (c < '0' || c > '9') return false;
+        if (v > (static_cast<uint64_t>(INT32_MAX) - 9ULL) / 10ULL) return false;
+        v = v * 10ULL + static_cast<uint64_t>(c - '0');
+    }
+    if (v == 0 || v > static_cast<uint64_t>(INT32_MAX)) return false;
+    out_val = static_cast<int32_t>(v);
+    return true;
 }
 
 // Top-level JSON key scanner: locates value slice for `key` ONLY at object depth 1,
@@ -306,10 +441,12 @@ static std::string sanitize_tool_def_json(const std::string& raw_obj, bool& out_
 }
 
 // Parse OpenAI top-level "tools": [ {"type":"function","function":{...}}, ... ] array.
-void parse_tools_array(const std::string& body, std::vector<std::string>& out_tool_defs) {
+void parse_tools_array(const std::string& body, std::vector<std::string>& out_tool_defs,
+                       const TopLevelJsonIndex* idx_opt) {
     out_tool_defs.clear();
     size_t ts = 0, te = 0;
-    if (!find_top_level_json_val(body, "tools", ts, te)) return;
+    const bool ok = idx_opt ? idx_opt->find("tools", ts, te) : find_top_level_json_val(body, "tools", ts, te);
+    if (!ok) return;
     if (ts >= te || body[ts] != '[') return;
     size_t p = ts + 1;
     while (p < te) {
@@ -703,12 +840,15 @@ bool contains_hy41_image_special_token(const std::string& text) {
 void parse_chat_messages(const std::string& body,
                          std::vector<huateng::ChatMessage>& out_msgs,
                          std::vector<std::string>& out_img_urls,
-                         bool* out_has_injected_img_tok) {
+                         bool* out_has_injected_img_tok,
+                         const TopLevelJsonIndex* idx_opt) {
     out_msgs.clear();
     out_img_urls.clear();
     if (out_has_injected_img_tok) *out_has_injected_img_tok = false;
     size_t ms = 0, me = 0;
-    if (!find_top_level_json_val(body, "messages", ms, me) || ms >= me || body[ms] != '[') return;
+    const bool found_msgs = idx_opt ? idx_opt->find("messages", ms, me)
+                                    : find_top_level_json_val(body, "messages", ms, me);
+    if (!found_msgs || ms >= me || body[ms] != '[') return;
     size_t p = ms + 1;
     auto skip_ws = [&]() {
         while (p < me && (body[p] == ' ' || body[p] == '\t' || body[p] == '\n' || body[p] == '\r' || body[p] == ',')) ++p;
@@ -717,42 +857,45 @@ void parse_chat_messages(const std::string& body,
         "<｜hy_image\xe2\x96\x81" "start:opensource｜>"
         "<｜hy_image\xe2\x96\x81" "pad:opensource｜>"
         "<｜hy_image\xe2\x96\x81" "end:opensource｜>";
+    TopLevelJsonIndex msg_idx;
     while (p < me) {
         skip_ws();
         if (p >= me || body[p] == ']') break;
         if (body[p] != '{') { skip_json_val(body, p); continue; }
-        size_t obj_start = p;
+        const size_t obj_start = p;
         skip_json_val(body, p);
-        std::string obj = body.substr(obj_start, p - obj_start);
+        const size_t obj_end = p;
+        // Single-pass zero-copy index directly on `body[obj_start..obj_end)` (0 message copy + 1 scan vs 6!)
+        msg_idx.parse(body, obj_start, obj_end);
 
         huateng::ChatMessage cm;
-        cm.role = top_json_str(obj, "role", "user");
-        cm.reasoning = top_json_str(obj, "reasoning_content", "");
-        if (cm.reasoning.empty()) cm.reasoning = top_json_str(obj, "reasoning", "");
+        cm.role = msg_idx.str("role", "user");
+        cm.reasoning = msg_idx.str("reasoning_content", "");
+        if (cm.reasoning.empty()) cm.reasoning = msg_idx.str("reasoning", "");
         if (out_has_injected_img_tok && contains_hy41_image_special_token(cm.reasoning)) {
             *out_has_injected_img_tok = true;
         }
-        cm.tool_call_id = top_json_str(obj, "tool_call_id", "");
+        cm.tool_call_id = msg_idx.str("tool_call_id", "");
 
         size_t cs = 0, ce = 0;
-        if (find_top_level_json_val(obj, "content", cs, ce) && cs < ce) {
-            if (obj[cs] == '"') {
+        if (msg_idx.find("content", cs, ce) && cs < ce) {
+            if (body[cs] == '"') {
                 size_t cq = cs;
-                cm.content = parse_json_str_at(obj, cq);
+                cm.content = parse_json_str_at(body, cq);
                 if (out_has_injected_img_tok && contains_hy41_image_special_token(cm.content)) {
                     *out_has_injected_img_tok = true;
                 }
-            } else if (obj[cs] == '{') {
+            } else if (body[cs] == '{') {
                 // Handle JSON-object tool content (non-string) gracefully without dropping it!
-                cm.content = obj.substr(cs, ce - cs);
-            } else if (obj[cs] == '[') {
+                cm.content = body.substr(cs, ce - cs);
+            } else if (body[cs] == '[') {
                 size_t ap = cs + 1;
                 while (ap < ce) {
-                    while (ap < ce && (obj[ap] == ' ' || obj[ap] == '\t' || obj[ap] == '\n' || obj[ap] == '\r' || obj[ap] == ',')) ++ap;
-                    if (ap >= ce || obj[ap] == ']') break;
+                    while (ap < ce && (body[ap] == ' ' || body[ap] == '\t' || body[ap] == '\n' || body[ap] == '\r' || body[ap] == ',')) ++ap;
+                    if (ap >= ce || body[ap] == ']') break;
                     size_t is0 = ap;
-                    skip_json_val(obj, ap);
-                    std::string item = obj.substr(is0, ap - is0);
+                    skip_json_val(body, ap);
+                    std::string item = body.substr(is0, ap - is0);
                     std::string itype = top_json_str(item, "type", "");
                     if (itype == "text") {
                         std::string t = top_json_str(item, "text", "");
@@ -781,27 +924,28 @@ void parse_chat_messages(const std::string& body,
 
         // Parse assistant history tool_calls[] for full multi-turn agent tool loops!
         size_t tcs = 0, tce = 0;
-        if (find_top_level_json_val(obj, "tool_calls", tcs, tce) && tcs < tce && obj[tcs] == '[') {
+        if (msg_idx.find("tool_calls", tcs, tce) && tcs < tce && body[tcs] == '[') {
             size_t tp = tcs + 1;
+            TopLevelJsonIndex tc_idx, fn_idx;
             while (tp < tce) {
-                while (tp < tce && (obj[tp] == ' ' || obj[tp] == '\t' || obj[tp] == '\n' || obj[tp] == '\r' || obj[tp] == ',')) ++tp;
-                if (tp >= tce || obj[tp] == ']') break;
-                size_t ts0 = tp;
-                skip_json_val(obj, tp);
-                std::string tc_obj = obj.substr(ts0, tp - ts0);
+                while (tp < tce && (body[tp] == ' ' || body[tp] == '\t' || body[tp] == '\n' || body[tp] == '\r' || body[tp] == ',')) ++tp;
+                if (tp >= tce || body[tp] == ']') break;
+                const size_t ts0 = tp;
+                skip_json_val(body, tp);
+                tc_idx.parse(body, ts0, tp);
                 huateng::ToolCallItem tci;
-                tci.id = top_json_str(tc_obj, "id", "");
+                tci.id = tc_idx.str("id", "");
                 size_t fs = 0, fe = 0;
-                if (find_top_level_json_val(tc_obj, "function", fs, fe) && fs < fe && tc_obj[fs] == '{') {
-                    std::string fn_obj = tc_obj.substr(fs, fe - fs);
-                    tci.name = top_json_str(fn_obj, "name", "");
+                if (tc_idx.find("function", fs, fe) && fs < fe && body[fs] == '{') {
+                    fn_idx.parse(body, fs, fe);
+                    tci.name = fn_idx.str("name", "");
                     size_t as = 0, ae = 0;
-                    if (find_top_level_json_val(fn_obj, "arguments", as, ae) && as < ae) {
-                        if (fn_obj[as] == '"') {
+                    if (fn_idx.find("arguments", as, ae) && as < ae) {
+                        if (body[as] == '"') {
                             size_t aq = as;
-                            tci.arguments_json = parse_json_str_at(fn_obj, aq);
+                            tci.arguments_json = parse_json_str_at(body, aq);
                         } else {
-                            tci.arguments_json = fn_obj.substr(as, ae - as);
+                            tci.arguments_json = body.substr(as, ae - as);
                         }
                     }
                 }
@@ -926,10 +1070,12 @@ bool is_json_literal_value(const std::string& v) {
 }
 
 // Parse OpenAI top-level "stop": "..." | ["...", ...] (up to 8 non-empty stop sequences).
-void parse_stop_sequences(const std::string& body, std::vector<std::string>& out_stops) {
+void parse_stop_sequences(const std::string& body, std::vector<std::string>& out_stops,
+                          const TopLevelJsonIndex* idx_opt) {
     out_stops.clear();
     size_t s = 0, e = 0;
-    if (!find_top_level_json_val(body, "stop", s, e) || s >= e) return;
+    const bool ok = idx_opt ? idx_opt->find("stop", s, e) : find_top_level_json_val(body, "stop", s, e);
+    if (!ok || s >= e) return;
     if (body[s] == '"') {
         size_t p = s;
         std::string st = parse_json_str_at(body, p);

@@ -1151,6 +1151,7 @@ Status Hy41Tp4Runner::benchmark_prefill(int32_t num_tokens, bool test_warm_prefi
     prefill_tokens_batched(wu, 0, true, nullptr);
 
     // Cold Prefill measurement
+    invalidate_l1_uva_cache();
     for (int r = 0; r < kRanks; ++r) kv_caches_[r]->reset_sequence();
     auto t0 = std::chrono::steady_clock::now();
     out_next_tok = prefill_tokens_batched(prompt_ids, 0, true, nullptr);

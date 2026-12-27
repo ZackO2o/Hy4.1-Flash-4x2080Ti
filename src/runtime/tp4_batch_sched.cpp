@@ -508,6 +508,7 @@ Status Hy41Tp4Runner::generate_batch_hetero(const std::vector<std::string>& prom
     cached_prefix_tokens_.clear();
     cached_kv_end_pos_ = 0;
     invalidate_mm_prefix_cache();
+    invalidate_l1_uva_cache();
     use_uva_kv_ = false;
     out_replies.assign(B_tot, "");
     size_t total_gen_tokens = 0;
@@ -1104,6 +1105,7 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
         cached_prefix_tokens_.clear();
         cached_kv_end_pos_ = 0;
         invalidate_mm_prefix_cache();
+        invalidate_l1_uva_cache();
         use_uva_kv_ = false;
 
         // 3. Initial Burst Coalesced Prefill (when decoding_count == 0) OR

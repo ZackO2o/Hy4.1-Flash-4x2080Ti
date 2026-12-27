@@ -22,6 +22,22 @@ void skip_json_val(const std::string& s, size_t& pos);
 bool find_top_level_json_val(const std::string& body, const std::string& key,
                              size_t& out_start, size_t& out_end);
 
+// Single-pass zero-copy index of all top-level JSON object keys (avoids ~25x full-body scans on 100K-1M payloads!).
+struct TopLevelJsonIndex {
+    const std::string* body = nullptr;
+    std::unordered_map<std::string, std::pair<size_t, size_t>> slices;
+
+    bool parse(const std::string& json_body, size_t obj_start = 0, size_t obj_end = std::string::npos);
+    bool find(const std::string& key, size_t& out_start, size_t& out_end) const;
+    std::string str(const std::string& key, const std::string& def) const;
+    int32_t     i32(const std::string& key, int32_t def) const;
+    bool        u64(const std::string& key, uint64_t& out) const;
+    float       f32(const std::string& key, float def) const;
+    int32_t     tristate_bool(const std::string& key) const;
+    bool        boolean(const std::string& key, bool def) const;
+    bool        pos_int_or_null(const std::string& key, bool& out_present_non_null, int32_t& out_val) const;
+};
+
 // Typed top-level JSON field extractors
 std::string top_json_str(const std::string& body, const std::string& key, const std::string& def);
 int32_t     top_json_int(const std::string& body, const std::string& key, int32_t def);
@@ -34,16 +50,19 @@ bool        parse_top_json_pos_int_or_null(const std::string& body, const std::s
 bool        contains_hy41_image_special_token(const std::string& text);
 
 // OpenAI Chat / Tools / Stop / Thinking / Error protocol helpers
-void parse_tools_array(const std::string& body, std::vector<std::string>& out_tool_defs);
+void parse_tools_array(const std::string& body, std::vector<std::string>& out_tool_defs,
+                       const TopLevelJsonIndex* idx_opt = nullptr);
 ToolParamTypes extract_tool_param_types(const std::vector<std::string>& tool_defs);
 size_t find_tool_tag_start(const std::string& s, size_t* out_match_len = nullptr, bool include_generic_xml = false);
 size_t tool_tag_prefix_holdback_pos(const std::string& s, bool include_generic_xml = false);
 void parse_chat_messages(const std::string& body,
                          std::vector<ChatMessage>& out_msgs,
                          std::vector<std::string>& out_img_urls,
-                         bool* out_has_injected_img_tok = nullptr);
+                         bool* out_has_injected_img_tok = nullptr,
+                         const TopLevelJsonIndex* idx_opt = nullptr);
 bool is_json_literal_value(const std::string& v);
-void parse_stop_sequences(const std::string& body, std::vector<std::string>& out_stops);
+void parse_stop_sequences(const std::string& body, std::vector<std::string>& out_stops,
+                          const TopLevelJsonIndex* idx_opt = nullptr);
 bool trim_at_stop_sequences(std::string& text, const std::vector<std::string>& stops);
 std::string make_openai_error_json(const std::string& msg,
                                    const std::string& type = "invalid_request_error",

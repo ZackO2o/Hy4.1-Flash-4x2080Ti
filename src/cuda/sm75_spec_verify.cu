@@ -1896,6 +1896,441 @@ __global__ void __launch_bounds__(256) mla_verify_step2_softmax_smallM_kernel(
     dst[tid + 256] = out1 * inv_l;
 }
 
+// =============================================================================
+// 1-Warp-Per-Row H2-Shared Split-K (S=4) FlashMLA Step-2 (Non-SWA DSA Layers!)
+//   - Keeps full 128-bit uint4 LDG.E.128, 4x __dp4a per warp_sum, ZERO __syncthreads() in loop!
+//   - Shares ONE KV load across 2 DSA heads in registers (co0[16] + co1[16], 0 SMEM traffic in loop!)
+//   - grid(M, 4, 4) schedules all M*4 CTAs of split s in lockstep -> 1.67 MB slice fits 100% in 5.5 MB L2!
+//   - Zero short-context overhead: start_pos < 512 bypasses Split-K & writes c_out_MH512 directly!
+// =============================================================================
+__global__ void __launch_bounds__(256) mla_verify_step2_softmax_h2_splitk_kernel(
+    const half*  __restrict__ q_all_MH256,
+    const float* __restrict__ q_lat_MH512,
+    const half*  __restrict__ kv_pool_576,
+    const half*  __restrict__ draft_kv_tail_M576,
+    const float* __restrict__ sink_param_H,
+    float* __restrict__ c_out_MH512,
+    float* __restrict__ split_co,   // [4, M, 8, 512]
+    float* __restrict__ split_ml,   // [4, M, 8, 2]
+    int32_t M, int32_t H_loc,
+    const int32_t*  __restrict__ d_start_pos,
+    float scale,
+    const int32_t*  __restrict__ d_tree_pos_off,
+    const uint16_t* __restrict__ d_tree_mask,
+    const uint8_t*  __restrict__ d_use_tree,
+    const int32_t*  __restrict__ d_hot_kv_i8) {
+    constexpr int32_t kSplits = 4;
+    constexpr size_t kHybridKvI8RowBytes = 656;
+
+    const int32_t start_pos = *d_start_pos;
+    const int s = blockIdx.z;
+    const bool use_i8  = (d_hot_kv_i8 != nullptr && (*d_hot_kv_i8 != 0));
+    const bool do_split = (start_pos >= 512);
+    // Short-context FP16 (!do_split && !use_i8): s=0 handles h0, s=1 handles h1 in parallel (8*M active CTAs, 0 serial loop!).
+    if (!do_split) {
+        if (use_i8 ? (s > 0) : (s >= 2)) return;
+    }
+
+    const int m    = blockIdx.x;
+    const int h0   = blockIdx.y * 2;
+    const int h1   = h0 + 1;
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const bool is_tree = (d_use_tree != nullptr && (*d_use_tree != 0));
+    const int32_t qpos  = start_pos + (is_tree ? d_tree_pos_off[m] : m);
+    const uint16_t tmask = is_tree ? d_tree_mask[m] : 0xFFFFu;
+    const int32_t k_end = is_tree ? (start_pos + M) : (qpos + 1);
+
+    const int32_t chunk = do_split ? ((start_pos + kSplits - 1) / kSplits) : start_pos;
+    const int32_t k0    = do_split ? (s * chunk) : 0;
+    const int32_t k1    = min(start_pos, k0 + chunk);
+
+    __shared__ float s_m[8];
+    __shared__ float s_l[8];
+    __shared__ float s_co[8 * 512];
+
+    auto reduce_and_store_head = [&](int h, float m_w, float l_w, const float co_in[16]) {
+        if (lane == 0) { s_m[warp] = m_w; s_l[warp] = l_w; }
+        float* w_dst = s_co + warp * 512 + lane * 16;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) w_dst[i] = co_in[i];
+        __syncthreads();
+
+        float g_m = s_m[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) g_m = fmaxf(g_m, s_m[w]);
+        float g_l = 0.0f, w_scale[8];
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            float ew = (s_l[w] > 0.0f) ? __expf(s_m[w] - g_m) : 0.0f;
+            w_scale[w] = ew;
+            g_l += s_l[w] * ew;
+        }
+        float out0 = 0.0f, out1 = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            out0 = fmaf(w_scale[w], s_co[w * 512 + tid],       out0);
+            out1 = fmaf(w_scale[w], s_co[w * 512 + tid + 256], out1);
+        }
+        if (!do_split) {
+            const float inv_l = (g_l > 1e-12f) ? (1.0f / g_l) : 0.0f;
+            float* dst = c_out_MH512 + (static_cast<size_t>(m) * H_loc + h) * 512;
+            dst[tid]       = out0 * inv_l;
+            dst[tid + 256] = out1 * inv_l;
+        } else {
+            const size_t base_idx = (static_cast<size_t>(s) * M + m) * H_loc + h;
+            float* dst = split_co + base_idx * 512;
+            dst[tid]       = out0;
+            dst[tid + 256] = out1;
+            if (tid == 0) {
+                split_ml[base_idx * 2 + 0] = g_m;
+                split_ml[base_idx * 2 + 1] = g_l;
+            }
+        }
+    };
+
+    if (use_i8) {
+        auto load_q_i8 = [&](int h, int32_t ql_p[4], float& q_sc, float2& qr) {
+            const float4* ql4 = reinterpret_cast<const float4*>(
+                q_lat_MH512 + (static_cast<size_t>(m) * H_loc + h) * 512 + lane * 16);
+            float qmx = 1e-8f;
+            float4 qv[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                qv[i] = ql4[i];
+                qmx = fmaxf(qmx, fmaxf(fmaxf(fabsf(qv[i].x), fabsf(qv[i].y)),
+                                       fmaxf(fabsf(qv[i].z), fabsf(qv[i].w))));
+            }
+            q_sc = qmx * (1.0f / 127.0f);
+            const float q_inv = 1.0f / q_sc;
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                uint32_t b0 = static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(qv[w].x * q_inv)))));
+                uint32_t b1 = static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(qv[w].y * q_inv)))));
+                uint32_t b2 = static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(qv[w].z * q_inv)))));
+                uint32_t b3 = static_cast<uint8_t>(static_cast<int8_t>(max(-127, min(127, __float2int_rn(qv[w].w * q_inv)))));
+                ql_p[w] = static_cast<int32_t>(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+            }
+            const half2* qr2 = reinterpret_cast<const half2*>(
+                q_all_MH256 + (static_cast<size_t>(m) * H_loc + h) * 256 + 192);
+            qr = __half22float2(__ldg(&qr2[lane]));
+            qr.x *= scale; qr.y *= scale;
+        };
+
+        int32_t ql_p0[4], ql_p1[4];
+        float   q_sc0, q_sc1;
+        float2  qr0, qr1;
+        load_q_i8(h0, ql_p0, q_sc0, qr0);
+        load_q_i8(h1, ql_p1, q_sc1, qr1);
+
+        float co0[16], co1[16];
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) { co0[i] = 0.0f; co1[i] = 0.0f; }
+
+        const bool init_sink = (s == 0 && warp == 0 && sink_param_H != nullptr);
+        float m0 = init_sink ? sink_param_H[h0] : -1e30f;
+        float l0 = init_sink ? 1.0f : 0.0f;
+        float m1 = init_sink ? sink_param_H[h1] : -1e30f;
+        float l1 = init_sink ? 1.0f : 0.0f;
+
+        const uint8_t* kv_bytes = reinterpret_cast<const uint8_t*>(kv_pool_576);
+        const int32_t loop_end = (s == 0 && draft_kv_tail_M576 == nullptr && !do_split)
+            ? k_end : k1;
+        for (int kpos = k0 + warp; kpos < loop_end; kpos += 8) {
+            if (is_tree && kpos >= start_pos && (((tmask >> (kpos - start_pos)) & 1u) == 0u)) continue;
+            const uint8_t* row_b = kv_bytes + static_cast<size_t>(kpos) * kHybridKvI8RowBytes;
+            const uint4  qpack  = __ldg(reinterpret_cast<const uint4*>(row_b) + lane);
+            const float  row_sc = __ldg(reinterpret_cast<const float*>(row_b + 640));
+            const half2* kr2    = reinterpret_cast<const half2*>(row_b + 512);
+            const float2 kr     = __half22float2(__ldg(&kr2[lane]));
+
+            int32_t id0 = __dp4a(ql_p0[0], static_cast<int32_t>(qpack.x),
+                          __dp4a(ql_p0[1], static_cast<int32_t>(qpack.y),
+                          __dp4a(ql_p0[2], static_cast<int32_t>(qpack.z),
+                          __dp4a(ql_p0[3], static_cast<int32_t>(qpack.w), 0))));
+            int32_t id1 = __dp4a(ql_p1[0], static_cast<int32_t>(qpack.x),
+                          __dp4a(ql_p1[1], static_cast<int32_t>(qpack.y),
+                          __dp4a(ql_p1[2], static_cast<int32_t>(qpack.z),
+                          __dp4a(ql_p1[3], static_cast<int32_t>(qpack.w), 0))));
+            float dot0 = fmaf(static_cast<float>(id0) * q_sc0, row_sc, fmaf(qr0.x, kr.x, qr0.y * kr.y));
+            float dot1 = fmaf(static_cast<float>(id1) * q_sc1, row_sc, fmaf(qr1.x, kr.x, qr1.y * kr.y));
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                dot0 += __shfl_xor_sync(0xFFFFFFFFu, dot0, off);
+                dot1 += __shfl_xor_sync(0xFFFFFFFFu, dot1, off);
+            }
+            if (dot0 > m0 - 16.0f) {
+                const float nm = fmaxf(m0, dot0);
+                const float eo = __expf(m0 - nm);
+                const float ec = __expf(dot0 - nm);
+                const float es = ec * row_sc;
+                l0 = l0 * eo + ec; m0 = nm;
+                const int8_t* qb = reinterpret_cast<const int8_t*>(&qpack);
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) co0[i] = fmaf(co0[i], eo, es * static_cast<float>(qb[i]));
+            }
+            if (dot1 > m1 - 16.0f) {
+                const float nm = fmaxf(m1, dot1);
+                const float eo = __expf(m1 - nm);
+                const float ec = __expf(dot1 - nm);
+                const float es = ec * row_sc;
+                l1 = l1 * eo + ec; m1 = nm;
+                const int8_t* qb = reinterpret_cast<const int8_t*>(&qpack);
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) co1[i] = fmaf(co1[i], eo, es * static_cast<float>(qb[i]));
+            }
+        }
+        // Split 0 handles the tiny causal/tree tail [start_pos .. k_end) (<= 7 tokens!)
+        if (s == 0 && k_end > start_pos && (draft_kv_tail_M576 != nullptr || do_split)) {
+            if (draft_kv_tail_M576 == nullptr) {
+                for (int kpos = start_pos + warp; kpos < k_end; kpos += 8) {
+                    if (is_tree && (((tmask >> (kpos - start_pos)) & 1u) == 0u)) continue;
+                    const uint8_t* row_b = kv_bytes + static_cast<size_t>(kpos) * kHybridKvI8RowBytes;
+                    const uint4  qpack  = __ldg(reinterpret_cast<const uint4*>(row_b) + lane);
+                    const float  row_sc = __ldg(reinterpret_cast<const float*>(row_b + 640));
+                    const float2 kr     = __half22float2(__ldg(reinterpret_cast<const half2*>(row_b + 512) + lane));
+                    int32_t id0 = __dp4a(ql_p0[0], static_cast<int32_t>(qpack.x),
+                                  __dp4a(ql_p0[1], static_cast<int32_t>(qpack.y),
+                                  __dp4a(ql_p0[2], static_cast<int32_t>(qpack.z),
+                                  __dp4a(ql_p0[3], static_cast<int32_t>(qpack.w), 0))));
+                    int32_t id1 = __dp4a(ql_p1[0], static_cast<int32_t>(qpack.x),
+                                  __dp4a(ql_p1[1], static_cast<int32_t>(qpack.y),
+                                  __dp4a(ql_p1[2], static_cast<int32_t>(qpack.z),
+                                  __dp4a(ql_p1[3], static_cast<int32_t>(qpack.w), 0))));
+                    float dot0 = fmaf(static_cast<float>(id0) * q_sc0, row_sc, fmaf(qr0.x, kr.x, qr0.y * kr.y));
+                    float dot1 = fmaf(static_cast<float>(id1) * q_sc1, row_sc, fmaf(qr1.x, kr.x, qr1.y * kr.y));
+                    #pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        dot0 += __shfl_xor_sync(0xFFFFFFFFu, dot0, off);
+                        dot1 += __shfl_xor_sync(0xFFFFFFFFu, dot1, off);
+                    }
+                    const int8_t* qb = reinterpret_cast<const int8_t*>(&qpack);
+                    {
+                        const float nm = fmaxf(m0, dot0);
+                        const float eo = __expf(m0 - nm);
+                        const float ec = __expf(dot0 - nm);
+                        const float es = ec * row_sc;
+                        l0 = l0 * eo + ec; m0 = nm;
+                        #pragma unroll
+                        for (int i = 0; i < 16; ++i) co0[i] = fmaf(co0[i], eo, es * static_cast<float>(qb[i]));
+                    }
+                    {
+                        const float nm = fmaxf(m1, dot1);
+                        const float eo = __expf(m1 - nm);
+                        const float ec = __expf(dot1 - nm);
+                        const float es = ec * row_sc;
+                        l1 = l1 * eo + ec; m1 = nm;
+                        #pragma unroll
+                        for (int i = 0; i < 16; ++i) co1[i] = fmaf(co1[i], eo, es * static_cast<float>(qb[i]));
+                    }
+                }
+            } else {
+                const float* ql_b0 = q_lat_MH512 + (static_cast<size_t>(m) * H_loc + h0) * 512 + lane * 16;
+                const float* ql_b1 = q_lat_MH512 + (static_cast<size_t>(m) * H_loc + h1) * 512 + lane * 16;
+                for (int kpos = start_pos + warp; kpos < k_end; kpos += 8) {
+                    if (is_tree && (((tmask >> (kpos - start_pos)) & 1u) == 0u)) continue;
+                    const half* kv_row = draft_kv_tail_M576 + static_cast<size_t>(kpos - start_pos) * 576;
+                    const uint4* kv4 = reinterpret_cast<const uint4*>(kv_row);
+                    uint4 kva = __ldg(&kv4[lane * 2]);
+                    uint4 kvb = __ldg(&kv4[lane * 2 + 1]);
+                    const half2* ha = reinterpret_cast<const half2*>(&kva);
+                    const half2* hb = reinterpret_cast<const half2*>(&kvb);
+                    float kvf[16];
+                    float dot0 = 0.0f, dot1 = 0.0f;
+                    #pragma unroll
+                    for (int p = 0; p < 4; ++p) {
+                        float2 fa = __half22float2(ha[p]);
+                        kvf[p * 2] = fa.x; kvf[p * 2 + 1] = fa.y;
+                        dot0 = fmaf(ql_b0[p * 2], fa.x, fmaf(ql_b0[p * 2 + 1], fa.y, dot0));
+                        dot1 = fmaf(ql_b1[p * 2], fa.x, fmaf(ql_b1[p * 2 + 1], fa.y, dot1));
+                        float2 fb = __half22float2(hb[p]);
+                        kvf[8 + p * 2] = fb.x; kvf[8 + p * 2 + 1] = fb.y;
+                        dot0 = fmaf(ql_b0[8 + p * 2], fb.x, fmaf(ql_b0[8 + p * 2 + 1], fb.y, dot0));
+                        dot1 = fmaf(ql_b1[8 + p * 2], fb.x, fmaf(ql_b1[8 + p * 2 + 1], fb.y, dot1));
+                    }
+                    const float2 kr = __half22float2(__ldg(reinterpret_cast<const half2*>(kv_row + 512) + lane));
+                    dot0 = fmaf(qr0.x, kr.x, fmaf(qr0.y, kr.y, dot0));
+                    dot1 = fmaf(qr1.x, kr.x, fmaf(qr1.y, kr.y, dot1));
+                    #pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        dot0 += __shfl_xor_sync(0xFFFFFFFFu, dot0, off);
+                        dot1 += __shfl_xor_sync(0xFFFFFFFFu, dot1, off);
+                    }
+                    {
+                        const float nm = fmaxf(m0, dot0);
+                        const float eo = __expf(m0 - nm);
+                        const float ec = __expf(dot0 - nm);
+                        l0 = l0 * eo + ec; m0 = nm;
+                        #pragma unroll
+                        for (int i = 0; i < 16; ++i) co0[i] = fmaf(co0[i], eo, ec * kvf[i]);
+                    }
+                    {
+                        const float nm = fmaxf(m1, dot1);
+                        const float eo = __expf(m1 - nm);
+                        const float ec = __expf(dot1 - nm);
+                        l1 = l1 * eo + ec; m1 = nm;
+                        #pragma unroll
+                        for (int i = 0; i < 16; ++i) co1[i] = fmaf(co1[i], eo, ec * kvf[i]);
+                    }
+                }
+            }
+        }
+
+        reduce_and_store_head(h0, m0, l0, co0);
+        __syncthreads();
+        reduce_and_store_head(h1, m1, l1, co1);
+    } else {
+        // Exact FP16 KV pool path:
+        //   - Short context (!do_split): s=0 runs h0, s=1 runs h1 IN PARALLEL (1 head/CTA, 8*M CTAs, 0 serial loop!)
+        //   - Long context  (do_split):  each split CTA runs h0 then h1 reusing the exact same register set (0 spills!)
+        const int hh_beg = do_split ? 0 : s;
+        const int hh_end = do_split ? 2 : (s + 1);
+        for (int hh = hh_beg; hh < hh_end; ++hh) {
+            const int h = h0 + hh;
+            const float* ql_base = q_lat_MH512 + (static_cast<size_t>(m) * H_loc + h) * 512 + lane * 16;
+            float ql[16];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float4 qv = reinterpret_cast<const float4*>(ql_base)[i];
+                ql[i * 4 + 0] = qv.x; ql[i * 4 + 1] = qv.y;
+                ql[i * 4 + 2] = qv.z; ql[i * 4 + 3] = qv.w;
+            }
+            const half2* qr2 = reinterpret_cast<const half2*>(
+                q_all_MH256 + (static_cast<size_t>(m) * H_loc + h) * 256 + 192);
+            float2 qr = __half22float2(__ldg(&qr2[lane]));
+            qr.x *= scale; qr.y *= scale;
+
+            float co[16];
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) co[i] = 0.0f;
+            const bool init_sink = ((!do_split || s == 0) && warp == 0 && sink_param_H != nullptr);
+            float m_w = init_sink ? sink_param_H[h] : -1e30f;
+            float l_w = init_sink ? 1.0f : 0.0f;
+
+            const int32_t k_hi = (!do_split) ? k_end : k1;
+            for (int kpos = k0 + warp; kpos < k_hi; kpos += 8) {
+                if (is_tree && kpos >= start_pos && (((tmask >> (kpos - start_pos)) & 1u) == 0u)) continue;
+                const half* kv_row = (draft_kv_tail_M576 && kpos >= start_pos)
+                    ? (draft_kv_tail_M576 + static_cast<size_t>(kpos - start_pos) * 576)
+                    : (kv_pool_576 + static_cast<size_t>(kpos) * 576);
+                const uint4* kv4 = reinterpret_cast<const uint4*>(kv_row);
+                uint4 kva = __ldg(&kv4[lane * 2]);
+                uint4 kvb = __ldg(&kv4[lane * 2 + 1]);
+                const half2* ha = reinterpret_cast<const half2*>(&kva);
+                const half2* hb = reinterpret_cast<const half2*>(&kvb);
+                float kvf[16];
+                float dot = 0.0f;
+                #pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    float2 fa = __half22float2(ha[p]);
+                    kvf[p * 2] = fa.x; kvf[p * 2 + 1] = fa.y;
+                    dot = fmaf(ql[p * 2], fa.x, fmaf(ql[p * 2 + 1], fa.y, dot));
+                    float2 fb = __half22float2(hb[p]);
+                    kvf[8 + p * 2] = fb.x; kvf[8 + p * 2 + 1] = fb.y;
+                    dot = fmaf(ql[8 + p * 2], fb.x, fmaf(ql[8 + p * 2 + 1], fb.y, dot));
+                }
+                const float2 kr = __half22float2(__ldg(reinterpret_cast<const half2*>(kv_row + 512) + lane));
+                dot = fmaf(qr.x, kr.x, fmaf(qr.y, kr.y, dot));
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+                const float nm = fmaxf(m_w, dot);
+                const float eo = __expf(m_w - nm);
+                const float ec = __expf(dot - nm);
+                l_w = l_w * eo + ec; m_w = nm;
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) co[i] = fmaf(co[i], eo, ec * kvf[i]);
+            }
+            if (s == 0 && do_split && k_end > start_pos) {
+                for (int kpos = start_pos + warp; kpos < k_end; kpos += 8) {
+                    if (is_tree && (((tmask >> (kpos - start_pos)) & 1u) == 0u)) continue;
+                    const half* kv_row = draft_kv_tail_M576
+                        ? (draft_kv_tail_M576 + static_cast<size_t>(kpos - start_pos) * 576)
+                        : (kv_pool_576 + static_cast<size_t>(kpos) * 576);
+                    const uint4* kv4 = reinterpret_cast<const uint4*>(kv_row);
+                    uint4 kva = __ldg(&kv4[lane * 2]);
+                    uint4 kvb = __ldg(&kv4[lane * 2 + 1]);
+                    const half2* ha = reinterpret_cast<const half2*>(&kva);
+                    const half2* hb = reinterpret_cast<const half2*>(&kvb);
+                    float kvf[16];
+                    float dot = 0.0f;
+                    #pragma unroll
+                    for (int p = 0; p < 4; ++p) {
+                        float2 fa = __half22float2(ha[p]);
+                        kvf[p * 2] = fa.x; kvf[p * 2 + 1] = fa.y;
+                        dot = fmaf(ql[p * 2], fa.x, fmaf(ql[p * 2 + 1], fa.y, dot));
+                        float2 fb = __half22float2(hb[p]);
+                        kvf[8 + p * 2] = fb.x; kvf[8 + p * 2 + 1] = fb.y;
+                        dot = fmaf(ql[8 + p * 2], fb.x, fmaf(ql[8 + p * 2 + 1], fb.y, dot));
+                    }
+                    const float2 kr = __half22float2(__ldg(reinterpret_cast<const half2*>(kv_row + 512) + lane));
+                    dot = fmaf(qr.x, kr.x, fmaf(qr.y, kr.y, dot));
+                    #pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+                    const float nm = fmaxf(m_w, dot);
+                    const float eo = __expf(m_w - nm);
+                    const float ec = __expf(dot - nm);
+                    l_w = l_w * eo + ec; m_w = nm;
+                    #pragma unroll
+                    for (int i = 0; i < 16; ++i) co[i] = fmaf(co[i], eo, ec * kvf[i]);
+                }
+            }
+            reduce_and_store_head(h, m_w, l_w, co);
+            if (hh + 1 < hh_end) __syncthreads();
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128) mla_verify_step2_splitk_reduce_kernel(
+    const float* __restrict__ split_co, // [4, M, H_loc, 512]
+    const float* __restrict__ split_ml, // [4, M, H_loc, 2]
+    float* __restrict__ c_out_MH512,
+    int32_t M, int32_t H_loc,
+    const int32_t* __restrict__ d_start_pos) {
+    if (*d_start_pos < 512) return;
+    constexpr int32_t kSplits = 4;
+    const int h   = blockIdx.x;
+    const int m   = blockIdx.y;
+    const int tid = threadIdx.x; // 0..127 -> 4 contiguous dims
+
+    float ms[kSplits];
+    float ls[kSplits];
+    float g_m = -1e30f;
+    #pragma unroll
+    for (int s = 0; s < kSplits; ++s) {
+        const size_t idx = (static_cast<size_t>(s) * M + m) * H_loc + h;
+        ms[s] = __ldg(&split_ml[idx * 2 + 0]);
+        ls[s] = __ldg(&split_ml[idx * 2 + 1]);
+        g_m = fmaxf(g_m, ms[s]);
+    }
+    float ws[kSplits];
+    float g_l = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < kSplits; ++s) {
+        const float ew = (ls[s] > 0.0f) ? __expf(ms[s] - g_m) : 0.0f;
+        ws[s] = ew;
+        g_l += ls[s] * ew;
+    }
+    const float inv_l = (g_l > 1e-12f) ? (1.0f / g_l) : 0.0f;
+
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    #pragma unroll
+    for (int s = 0; s < kSplits; ++s) {
+        if (ls[s] > 0.0f) {
+            const size_t idx = (static_cast<size_t>(s) * M + m) * H_loc + h;
+            const float4 v = *reinterpret_cast<const float4*>(split_co + idx * 512 + tid * 4);
+            const float w = ws[s];
+            acc.x = fmaf(w, v.x, acc.x);
+            acc.y = fmaf(w, v.y, acc.y);
+            acc.z = fmaf(w, v.z, acc.z);
+            acc.w = fmaf(w, v.w, acc.w);
+        }
+    }
+    acc.x *= inv_l; acc.y *= inv_l; acc.z *= inv_l; acc.w *= inv_l;
+    *reinterpret_cast<float4*>(c_out_MH512 + (static_cast<size_t>(m) * H_loc + h) * 512 + tid * 4) = acc;
+}
+
 __global__ void __launch_bounds__(128) mla_verify_step3_wv_smallM_kernel(
     const int8_t* __restrict__ w_v_i8_H256x512,
     const float*  __restrict__ w_v_sc_H256,
@@ -5002,15 +5437,28 @@ void launch_sm75_mla_verify_smallM_indirect(
     const int32_t* d_tree_pos_off, const uint16_t* d_tree_mask, const uint8_t* d_use_tree,
     const int32_t* d_hot_kv_i8,
     const int8_t* linear_gate_i8_opt, const float* linear_gate_sc_opt,
-    const int8_t* x_i8_MK_opt, const float* x_sc_MG_opt, int32_t gate_K) {
+    const int8_t* x_i8_MK_opt, const float* x_sc_MG_opt, int32_t gate_K,
+    float* mla_split_co_opt, float* mla_split_ml_opt) {
     dim3 g1(512 / 8, H_loc, 1);
     mla_verify_step1_qlat_smallM_kernel<<<g1, 128, 0, stream>>>(
         q_all_MH256, w_knope_T_i8_H512x192, w_knope_T_sc_H512, q_lat_MH512_scratch, M, H_loc, scale);
-    dim3 g2(H_loc, M, 1);
-    mla_verify_step2_softmax_smallM_kernel<<<g2, 256, 0, stream>>>(
-        q_all_MH256, q_lat_MH512_scratch, kv_pool_576, draft_kv_tail_M576, sink_param_H,
-        c_out_MH512_scratch, M, H_loc, d_start_pos, 0, max_tokens, is_swa, swa_window, scale,
-        d_tree_pos_off, d_tree_mask, d_use_tree, d_hot_kv_i8);
+    if (!is_swa && H_loc == 8 && M >= 1 && M <= 8 &&
+        mla_split_co_opt != nullptr && mla_split_ml_opt != nullptr && d_start_pos != nullptr) {
+        dim3 gs(M, 4, 4);
+        mla_verify_step2_softmax_h2_splitk_kernel<<<gs, 256, 0, stream>>>(
+            q_all_MH256, q_lat_MH512_scratch, kv_pool_576, draft_kv_tail_M576, sink_param_H,
+            c_out_MH512_scratch, mla_split_co_opt, mla_split_ml_opt, M, H_loc, d_start_pos, scale,
+            d_tree_pos_off, d_tree_mask, d_use_tree, d_hot_kv_i8);
+        dim3 gr(H_loc, M, 1);
+        mla_verify_step2_splitk_reduce_kernel<<<gr, 128, 0, stream>>>(
+            mla_split_co_opt, mla_split_ml_opt, c_out_MH512_scratch, M, H_loc, d_start_pos);
+    } else {
+        dim3 g2(H_loc, M, 1);
+        mla_verify_step2_softmax_smallM_kernel<<<g2, 256, 0, stream>>>(
+            q_all_MH256, q_lat_MH512_scratch, kv_pool_576, draft_kv_tail_M576, sink_param_H,
+            c_out_MH512_scratch, M, H_loc, d_start_pos, 0, max_tokens, is_swa, swa_window, scale,
+            d_tree_pos_off, d_tree_mask, d_use_tree, d_hot_kv_i8);
+    }
     dim3 g3(256 / 4, H_loc, 1);
     if (linear_gate_i8_opt && linear_gate_sc_opt && x_i8_MK_opt && x_sc_MG_opt && gate_K > 0 && M >= 1 && M <= 3) {
         #define LMLAF(MS) mla_verify_step3_wv_lg_fused_smallM_tpl<MS><<<g3, 128, 0, stream>>>( \
