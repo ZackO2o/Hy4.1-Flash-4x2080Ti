@@ -70,32 +70,37 @@ RequestPriority parse_priority_str(const std::string& p) {
     return RequestPriority::INTERACTIVE;
 }
 
-std::shared_ptr<const CompiledJsonSchema> parse_response_format_fsm(const std::string& body,
-                                                                    const std::string& key,
-                                                                    std::string& out_sys_hint) {
+bool parse_response_format_fsm(const std::string& body,
+                               const std::string& key,
+                               bool allow_flat_schema,
+                               std::shared_ptr<const CompiledJsonSchema>& out_fsm,
+                               std::string& out_sys_hint,
+                               std::string& out_err_msg,
+                               std::string& out_err_code) {
+    out_fsm.reset();
+    out_sys_hint.clear();
+    out_err_msg.clear();
+    out_err_code.clear();
     size_t rfs = 0, rfe = 0;
-    if (!find_top_level_json_val(body, key, rfs, rfe) || rfs >= rfe || body[rfs] != '{') return nullptr;
-    std::string rf_obj = body.substr(rfs, rfe - rfs);
-    std::string rf_type = top_json_str(rf_obj, "type", "");
+    if (!find_top_level_json_val(body, key, rfs, rfe) || rfs >= rfe) return true;
+    std::string rf_raw = body.substr(rfs, rfe - rfs);
+    if (rf_raw == "null") return true;
+    std::string rf_type, schema_str;
+    if (!validate_response_format_obj(rf_raw, allow_flat_schema, rf_type, schema_str, out_err_msg, out_err_code)) {
+        return false;
+    }
     if (rf_type == "json_object") {
         out_sys_hint = "Respond with a single valid RFC-8259 JSON object only. No markdown fences.";
-        return std::make_shared<CompiledJsonSchema>();
-    }
-    if (rf_type == "vision_box_2d") {
+        out_fsm = std::make_shared<CompiledJsonSchema>();
+    } else if (rf_type == "vision_box_2d") {
         out_sys_hint = "Locate all target objects and output ONLY a valid JSON object matching "
                        "{\"boxes\":[{\"label\":\"...\",\"box_2d\":[ymin,xmin,ymax,xmax]}]} with coordinates normalized 0..1000.";
-        return std::make_shared<CompiledJsonSchema>(CompiledJsonSchema::make_vision_box_2d());
+        out_fsm = std::make_shared<CompiledJsonSchema>(CompiledJsonSchema::make_vision_box_2d());
+    } else if (rf_type == "json_schema") {
+        out_sys_hint = "Respond ONLY with a single raw JSON data object matching this JSON Schema: " + schema_str;
+        out_fsm = std::make_shared<CompiledJsonSchema>(CompiledJsonSchema::parse_from_json(schema_str));
     }
-    if (rf_type == "json_schema") {
-        size_t jss = 0, jse = 0;
-        std::string raw_schema = rf_obj;
-        if (find_top_level_json_val(rf_obj, "json_schema", jss, jse) && jss < jse) {
-            raw_schema = rf_obj.substr(jss, jse - jss);
-        }
-        out_sys_hint = "Respond ONLY with a single raw JSON data object matching this JSON Schema: " + raw_schema;
-        return std::make_shared<CompiledJsonSchema>(CompiledJsonSchema::parse_from_json(raw_schema));
-    }
-    return nullptr;
+    return true;
 }
 
 } // namespace
@@ -272,8 +277,12 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
                 br.sp.tenant_scope = top_json_str(bobj, "user", top_json_str(body, "user", ""));
                 br.sp.priority = parse_priority_str(top_json_str(bobj, "priority", "worker"));
                 br.sp.cancel_check = make_cancel_probe();
-                std::string rf_hint;
-                br.sp.json_schema_fsm = parse_response_format_fsm(bobj, "response_format", rf_hint);
+                std::string rf_hint, rf_err, rf_code;
+                if (!parse_response_format_fsm(bobj, "response_format", false, br.sp.json_schema_fsm, rf_hint, rf_err, rf_code)) {
+                    out_code = 400;
+                    out_body = make_openai_error_json(rf_err, "invalid_request_error", rf_code);
+                    return true;
+                }
                 br.uncensor_override = top_json_tristate_bool(bobj, "uncensored");
                 std::string bmod = top_json_str(bobj, "model", "Hy4.1-flash-INT4");
                 if (br.uncensor_override < 0 && bmod.find("+base") != std::string::npos) br.uncensor_override = 0;
@@ -620,12 +629,17 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
             rsp.greedy = (rsp.temperature <= 1e-5f);
             rsp.suppress_tool_tags = true;
             rsp.cancel_check = make_cancel_probe();
-            // Optional text.format JSON Schema
+            // Optional text.format JSON Schema (fail-closed HTTP 400 on missing/invalid schema!)
             {
                 size_t ts = 0, te = 0;
                 if (find_top_level_json_val(body, "text", ts, te) && ts < te && body[ts] == '{') {
-                    std::string rf_hint;
-                    rsp.json_schema_fsm = parse_response_format_fsm(body.substr(ts, te - ts), "format", rf_hint);
+                    std::string rf_hint, rf_err, rf_code;
+                    if (!parse_response_format_fsm(body.substr(ts, te - ts), "format", true,
+                                                   rsp.json_schema_fsm, rf_hint, rf_err, rf_code)) {
+                        out_code = 400;
+                        out_body = make_openai_error_json(rf_err, "invalid_request_error", rf_code);
+                        return true;
+                    }
                     if (!rf_hint.empty()) msgs.insert(msgs.begin(), {"system", rf_hint, "", "", {}});
                 }
             }

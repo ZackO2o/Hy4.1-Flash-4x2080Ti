@@ -23,21 +23,23 @@ namespace {
 
 thread_local int g_active_http_cfd = -1;
 
-// Non-blocking check whether remote HTTP peer has closed/reset its TCP socket.
+// Non-blocking check whether remote HTTP peer has genuinely reset/hung up its TCP socket.
+// Explicitly tolerates clean one-way TCP half-close (shutdown(SHUT_WR) / POLLRDHUP / recv==0)
+// used by Connection: close HTTP clients that close their write side while awaiting the response!
 bool socket_is_closed_nonblock(int fd) {
     if (fd < 0) return false;
     pollfd pfd{};
     pfd.fd = fd;
-    pfd.events = POLLIN | POLLRDHUP;
+    pfd.events = 0; // Kernel always reports POLLERR | POLLHUP | POLLNVAL without false-firing on SHUT_WR!
     int pr = poll(&pfd, 1, 0);
     if (pr < 0) return false;
-    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL | POLLRDHUP)) return true;
-    if (pfd.revents & POLLIN) {
-        char peek_b = 0;
-        ssize_t n = recv(fd, &peek_b, 1, MSG_PEEK | MSG_DONTWAIT);
-        if (n == 0) return true;
-        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return true;
-    }
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return true;
+    int so_err = 0;
+    socklen_t so_len = sizeof(so_err);
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) == 0 && so_err != 0) return true;
+    char peek_b = 0;
+    ssize_t n = recv(fd, &peek_b, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return true;
     return false;
 }
 

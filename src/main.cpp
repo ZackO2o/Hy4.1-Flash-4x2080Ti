@@ -366,7 +366,7 @@ int main(int argc, char** argv) {
                 auto uptime_s = std::chrono::duration_cast<std::chrono::seconds>(
                     std::chrono::steady_clock::now() - server_start_tp).count();
                 std::ostringstream oss;
-                oss << "{\"status\":\"ok\",\"engine\":\"HuaTeng\",\"version\":\"1.2.1\""
+                oss << "{\"status\":\"ok\",\"engine\":\"HuaTeng\",\"version\":\"1.2.2\""
                     << ",\"engram_63b\":" << (tp4.engram_loaded() ? "true" : "false")
                     << ",\"fp16_master_router\":true,\"hybrid_kv_i8\":true,\"json_schema_fsm\":true"
                     << ",\"anthropic_messages\":true,\"responses_api\":true,\"swarm_fanout\":true"
@@ -443,6 +443,7 @@ int main(int argc, char** argv) {
             struct ParsedChatReq {
                 bool valid = true;
                 std::string err_msg;
+                std::string err_code;
                 std::string req_model;
                 std::string formatted;
                 std::vector<std::string> img_urls;
@@ -537,34 +538,31 @@ int main(int argc, char** argv) {
                 std::shared_ptr<const huateng::CompiledJsonSchema> compiled_fsm;
                 {
                     size_t rfs = 0, rfe = 0;
-                    if (find_top_level_json_val(req_body, "response_format", rfs, rfe) && rfs < rfe && req_body[rfs] == '{') {
-                        std::string rf_obj = req_body.substr(rfs, rfe - rfs);
-                        std::string rf_type = top_json_str(rf_obj, "type", "");
-                        if (rf_type == "json_object") {
-                            if (!extra_sys.empty()) extra_sys += "\n";
-                            extra_sys += "Respond with a single valid RFC-8259 JSON object only. Do not include markdown code fences or explanatory prose.";
-                            compiled_fsm = std::make_shared<huateng::CompiledJsonSchema>();
-                        } else if (rf_type == "vision_box_2d") {
-                            if (!extra_sys.empty()) extra_sys += "\n";
-                            extra_sys += "Locate target objects and respond ONLY with a valid JSON object matching "
-                                         "{\"boxes\":[{\"label\":\"...\",\"box_2d\":[ymin,xmin,ymax,xmax]}]} with coordinates normalized 0..1000.";
-                            compiled_fsm = std::make_shared<huateng::CompiledJsonSchema>(huateng::CompiledJsonSchema::make_vision_box_2d());
-                        } else if (rf_type == "json_schema") {
-                            size_t jss = 0, jse = 0;
-                            std::string schema_str;
-                            if (find_top_level_json_val(rf_obj, "json_schema", jss, jse) && jss < jse) {
-                                std::string js_obj = rf_obj.substr(jss, jse - jss);
-                                size_t is = 0, ie = 0;
-                                if (find_top_level_json_val(js_obj, "schema", is, ie) && is < ie) {
-                                    schema_str = js_obj.substr(is, ie - is);
-                                } else {
-                                    schema_str = std::move(js_obj);
-                                }
+                    if (find_top_level_json_val(req_body, "response_format", rfs, rfe) && rfs < rfe) {
+                        std::string rf_raw = req_body.substr(rfs, rfe - rfs);
+                        if (rf_raw != "null") {
+                            std::string rf_type, schema_str, rf_err, rf_code;
+                            if (!validate_response_format_obj(rf_raw, false, rf_type, schema_str, rf_err, rf_code)) {
+                                pr.valid = false;
+                                pr.err_msg = std::move(rf_err);
+                                pr.err_code = std::move(rf_code);
+                                return pr;
                             }
-                            if (!extra_sys.empty()) extra_sys += "\n";
-                            extra_sys += "Respond ONLY with a single raw JSON data object (NOT the schema definition itself, no markdown code fences) whose fields match this JSON Schema: " + schema_str;
-                            compiled_fsm = std::make_shared<huateng::CompiledJsonSchema>(
-                                huateng::CompiledJsonSchema::parse_from_json(schema_str));
+                            if (rf_type == "json_object") {
+                                if (!extra_sys.empty()) extra_sys += "\n";
+                                extra_sys += "Respond with a single valid RFC-8259 JSON object only. Do not include markdown code fences or explanatory prose.";
+                                compiled_fsm = std::make_shared<huateng::CompiledJsonSchema>();
+                            } else if (rf_type == "vision_box_2d") {
+                                if (!extra_sys.empty()) extra_sys += "\n";
+                                extra_sys += "Locate target objects and respond ONLY with a valid JSON object matching "
+                                             "{\"boxes\":[{\"label\":\"...\",\"box_2d\":[ymin,xmin,ymax,xmax]}]} with coordinates normalized 0..1000.";
+                                compiled_fsm = std::make_shared<huateng::CompiledJsonSchema>(huateng::CompiledJsonSchema::make_vision_box_2d());
+                            } else if (rf_type == "json_schema") {
+                                if (!extra_sys.empty()) extra_sys += "\n";
+                                extra_sys += "Respond ONLY with a single raw JSON data object (NOT the schema definition itself, no markdown code fences) whose fields match this JSON Schema: " + schema_str;
+                                compiled_fsm = std::make_shared<huateng::CompiledJsonSchema>(
+                                    huateng::CompiledJsonSchema::parse_from_json(schema_str));
+                            }
                         }
                     }
                 }
@@ -739,7 +737,7 @@ int main(int argc, char** argv) {
                                       const huateng::OpenAIServer::StreamEmitFn& emit) {
                 ParsedChatReq pr = parse_chat_req(req_body);
                 if (!pr.valid) {
-                    (void)emit("__HT_HTTP_ERR__:400:" + make_openai_error_json(pr.err_msg, "invalid_request_error"));
+                    (void)emit("__HT_HTTP_ERR__:400:" + make_openai_error_json(pr.err_msg, "invalid_request_error", pr.err_code));
                     return;
                 }
                 const int64_t created_ts = static_cast<int64_t>(
@@ -912,22 +910,45 @@ int main(int argc, char** argv) {
                     }
 
                     pending_utf8 += tp4.tokenizer().decode_token(tok_id);
-                    // Zero-leak SSE tool-tag & drifted-markup holdback (0 latency on normal prose;
-                    // holds only proper prefixes of `<tool_call:opensource>`, `<|调用|>`, `<|DSML|`, and generic XML in no-tools mode).
-                    // Also catches drifted `<|调用|>` / `<|DSML|` emitted inside unclosed `<think:opensource>`!
+                    // Reasoning (think) region is STRICTLY strip-only: never promote think-region tool/DSML
+                    // markup into executable tool_calls, and scrub any raw tags inline without swallowing prose!
+                    if (in_think) {
+                        size_t mlen = 0;
+                        size_t cut = find_tool_tag_start(pending_utf8, &mlen, true);
+                        while (cut != std::string::npos && mlen > 0) {
+                            if (cut > 0) {
+                                if (!flush_delta(pending_utf8.substr(0, cut), true)) return false;
+                            }
+                            pending_utf8.erase(0, cut + mlen);
+                            cut = find_tool_tag_start(pending_utf8, &mlen, true);
+                        }
+                        size_t hold = tool_tag_prefix_holdback_pos(pending_utf8, true);
+                        if (hold < pending_utf8.size()) {
+                            if (hold > 0) {
+                                std::string safe_pre = pending_utf8.substr(0, hold);
+                                std::string ready = pop_complete_utf8_prefix(safe_pre);
+                                if (!ready.empty()) {
+                                    pending_utf8.erase(0, ready.size());
+                                    if (!flush_delta(ready, true)) return false;
+                                }
+                            }
+                            return true;
+                        }
+                        std::string ready = pop_complete_utf8_prefix(pending_utf8);
+                        return flush_delta(ready, true);
+                    }
+                    // Answer region: zero-leak SSE tool-tag & drifted-markup holdback (0 latency on normal prose)
                     if (pr.has_tools || pr.req_sp.suppress_tool_tags) {
-                        const bool strip_gen_xml = !in_think && pr.req_sp.suppress_tool_tags;
+                        const bool strip_gen_xml = pr.req_sp.suppress_tool_tags;
                         size_t cut = find_tool_tag_start(pending_utf8, nullptr, strip_gen_xml);
                         if (cut != std::string::npos) {
                             if (cut > 0) {
-                                const std::string pre = pending_utf8.substr(0, cut);
-                                if (!(in_think ? flush_delta(pre, true) : emit_content_with_stop(pre))) return false;
+                                if (!emit_content_with_stop(pending_utf8.substr(0, cut))) return false;
                             }
-                            if (!in_think && !stop_holdback.empty()) {
+                            if (!stop_holdback.empty()) {
                                 if (!flush_delta(stop_holdback, false)) return false;
                                 stop_holdback.clear();
                             }
-                            in_think = false;
                             in_tool_call_span = true;
                             tool_span_buf = pending_utf8.substr(cut);
                             pending_utf8.clear();
@@ -940,13 +961,13 @@ int main(int argc, char** argv) {
                                 std::string ready = pop_complete_utf8_prefix(safe_pre);
                                 if (!ready.empty()) {
                                     pending_utf8.erase(0, ready.size());
-                                    if (!in_think && trim_post_think_nl) {
+                                    if (trim_post_think_nl) {
                                         size_t p = 0;
                                         while (p < ready.size() && (ready[p] == '\n' || ready[p] == '\r')) ++p;
                                         if (p > 0) ready.erase(0, p);
                                         if (!ready.empty()) trim_post_think_nl = false;
                                     }
-                                    if (!(in_think ? flush_delta(ready, true) : emit_content_with_stop(ready))) return false;
+                                    if (!emit_content_with_stop(ready)) return false;
                                 }
                             }
                             return true;
@@ -1050,7 +1071,7 @@ int main(int argc, char** argv) {
                 &adapters, tp_map,
                 [&](const std::string& req_body) -> std::string {
                     ParsedChatReq pr = parse_chat_req(req_body);
-                    if (!pr.valid) return make_openai_error_json(pr.err_msg, "invalid_request_error");
+                    if (!pr.valid) return make_openai_error_json(pr.err_msg, "invalid_request_error", pr.err_code);
 
                     // Exact /v1/completions echo:true, logprobs:1, max_tokens:0 evaluation!
                     if (pr.echo_logprobs) {

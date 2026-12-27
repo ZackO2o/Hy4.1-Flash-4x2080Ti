@@ -10,14 +10,14 @@
 
 <br/><br/>
 
-# HuaTeng (`v1.2.1`)
+# HuaTeng (`v1.2.2`)
 
 ### **63.5B MoE + 118 GiB DDR4 Engram · 1M Context · Native Vision · Up to 504 tok/s — on 4× Modded RTX 2080 Ti 22GB**
 
 *100% Clean-Room Native C++20 & CUDA SM75 Inference Engine for `Tencent-Hunyuan/Hy4.1-flash-INT4`. Zero Python. Zero PyTorch. Zero Register Spills.*
 
 <p>
-  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.2.1"><img src="https://img.shields.io/badge/Release-v1.2.1-00e5ff?style=for-the-badge" alt="Release v1.2.1"/></a>
+  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.2.2"><img src="https://img.shields.io/badge/Release-v1.2.2-00e5ff?style=for-the-badge" alt="Release v1.2.2"/></a>
   <img src="https://img.shields.io/badge/CUDA-SM75_Turing-10d994?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA SM75"/>
   <img src="https://img.shields.io/badge/Kernel_Audit-0_Spills_|_0_Warns-3898ff?style=for-the-badge" alt="0 Spills"/>
   <img src="https://img.shields.io/badge/Spec_Verify-TVD%3D0_Lossless-a878ff?style=for-the-badge" alt="TVD=0 Lossless"/>
@@ -192,7 +192,7 @@ HuaTeng loads a **`3.94 MiB/GPU`** `safetensors` Rank-2 projection pack (`--unce
 
 ### 5. Verify Health & Query APIs
 ```bash
-# 1. Health check (returns version "1.2.1", VRAM/cache telemetry & capabilities)
+# 1. Health check (returns version "1.2.2", VRAM/cache telemetry & capabilities)
 curl -s http://127.0.0.1:8080/health | jq .
 
 # 2. OpenAI Chat Completions (streaming, thinking, tool calling, vision)

@@ -46,7 +46,14 @@ bool is_json_literal_value(const std::string& v);
 void parse_stop_sequences(const std::string& body, std::vector<std::string>& out_stops);
 bool trim_at_stop_sequences(std::string& text, const std::vector<std::string>& stops);
 std::string make_openai_error_json(const std::string& msg,
-                                   const std::string& type = "invalid_request_error");
+                                   const std::string& type = "invalid_request_error",
+                                   const std::string& code = "");
+bool validate_response_format_obj(const std::string& rf_obj,
+                                  bool allow_flat_schema,
+                                  std::string& out_type,
+                                  std::string& out_schema_str,
+                                  std::string& out_err_msg,
+                                  std::string& out_err_code);
 bool parse_hy41_tool_calls(const std::string& content_in,
                            std::string& out_clean_content,
                            std::vector<ToolCallItem>& out_calls,

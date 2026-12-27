@@ -957,8 +957,82 @@ bool trim_at_stop_sequences(std::string& text, const std::vector<std::string>& s
     return false;
 }
 
-std::string make_openai_error_json(const std::string& msg, const std::string& type) {
-    return "{\"error\":{\"message\":\"" + json_escape(msg) + "\",\"type\":\"" + json_escape(type) + "\",\"code\":null}}";
+std::string make_openai_error_json(const std::string& msg,
+                                   const std::string& type,
+                                   const std::string& code) {
+    std::string code_json = code.empty() ? "null" : ("\"" + json_escape(code) + "\"");
+    return "{\"error\":{\"message\":\"" + json_escape(msg) + "\",\"type\":\"" +
+           json_escape(type) + "\",\"code\":" + code_json + "}}";
+}
+
+bool validate_response_format_obj(const std::string& rf_obj,
+                                  bool allow_flat_schema,
+                                  std::string& out_type,
+                                  std::string& out_schema_str,
+                                  std::string& out_err_msg,
+                                  std::string& out_err_code) {
+    out_type.clear();
+    out_schema_str.clear();
+    out_err_msg.clear();
+    out_err_code.clear();
+    if (rf_obj.empty() || rf_obj.front() != '{' || !is_json_literal_value(rf_obj)) {
+        out_err_msg = "response_format must be a valid JSON object";
+        out_err_code = "invalid_parameter";
+        return false;
+    }
+    out_type = top_json_str(rf_obj, "type", "");
+    if (out_type.empty()) {
+        out_err_msg = "response_format requires a non-empty string 'type'";
+        out_err_code = "invalid_parameter";
+        return false;
+    }
+    if (out_type == "text" || out_type == "json_object" || out_type == "vision_box_2d") {
+        return true;
+    }
+    if (out_type == "json_schema") {
+        size_t jss = 0, jse = 0;
+        if (find_top_level_json_val(rf_obj, "json_schema", jss, jse) && jss < jse) {
+            if (rf_obj[jss] != '{') {
+                out_err_msg = "response_format.json_schema must be a JSON object";
+                out_err_code = "invalid_json_schema";
+                return false;
+            }
+            std::string js_obj = rf_obj.substr(jss, jse - jss);
+            size_t ss = 0, se = 0;
+            if (!find_top_level_json_val(js_obj, "schema", ss, se) || ss >= se || js_obj[ss] != '{') {
+                out_err_msg = "response_format.json_schema requires a JSON object 'schema'";
+                out_err_code = "invalid_json_schema";
+                return false;
+            }
+            std::string schema_val = js_obj.substr(ss, se - ss);
+            if (!is_json_literal_value(schema_val)) {
+                out_err_msg = "response_format.json_schema.schema must be a valid JSON object";
+                out_err_code = "invalid_json_schema";
+                return false;
+            }
+            out_schema_str = std::move(schema_val);
+            return true;
+        }
+        if (allow_flat_schema) {
+            size_t ss = 0, se = 0;
+            if (find_top_level_json_val(rf_obj, "schema", ss, se) && ss < se && rf_obj[ss] == '{') {
+                std::string schema_val = rf_obj.substr(ss, se - ss);
+                if (!is_json_literal_value(schema_val)) {
+                    out_err_msg = "format.schema must be a valid JSON object";
+                    out_err_code = "invalid_json_schema";
+                    return false;
+                }
+                out_schema_str = std::move(schema_val);
+                return true;
+            }
+        }
+        out_err_msg = "response_format type 'json_schema' requires a 'json_schema' object with a valid 'schema'";
+        out_err_code = "invalid_json_schema";
+        return false;
+    }
+    out_err_msg = "Unsupported response_format.type '" + out_type + "'";
+    out_err_code = "invalid_parameter";
+    return false;
 }
 
 namespace {
@@ -1255,7 +1329,42 @@ bool parse_hy41_tool_calls(const std::string& content_in,
 
     // -------------------------------------------------------------------------
     // Path 1: Native Hy4.1 <tool_calls:opensource> / <tool_call:opensource>
+    //         (scope-aware boundary checks protect embedded literal tags inside argument strings!)
     // -------------------------------------------------------------------------
+    auto skip_ws_idx = [](const std::string& s, size_t idx, size_t lim) -> size_t {
+        while (idx < lim && (s[idx] == ' ' || s[idx] == '\t' || s[idx] == '\n' || s[idx] == '\r')) ++idx;
+        return idx;
+    };
+    auto find_structural_tcall_end = [&](size_t from, size_t lim) -> size_t {
+        size_t scan = from;
+        while (scan < lim) {
+            size_t cand = content_in.find(kTCallE, scan);
+            if (cand == std::string::npos || cand >= lim) return std::string::npos;
+            size_t nxt = skip_ws_idx(content_in, cand + kTCallE.size(), lim);
+            if (nxt >= lim ||
+                content_in.compare(nxt, kTCallB.size(), kTCallB) == 0 ||
+                content_in.compare(nxt, kTCallsE.size(), kTCallsE) == 0) {
+                return cand;
+            }
+            scan = cand + kTCallE.size();
+        }
+        return std::string::npos;
+    };
+    auto find_structural_arg_val_end = [&](const std::string& body, size_t from) -> size_t {
+        const size_t blim = body.size();
+        size_t scan = from;
+        while (scan < blim) {
+            size_t cand = body.find(kArgVE, scan);
+            if (cand == std::string::npos) return std::string::npos;
+            size_t nxt = skip_ws_idx(body, cand + kArgVE.size(), blim);
+            if (nxt >= blim || body.compare(nxt, kArgKB.size(), kArgKB) == 0) {
+                return cand;
+            }
+            scan = cand + kArgVE.size();
+        }
+        return std::string::npos;
+    };
+
     size_t blk_start = content_in.find(kTCallsB);
     size_t search_from = 0;
     size_t blk_end = std::string::npos;
@@ -1263,8 +1372,8 @@ bool parse_hy41_tool_calls(const std::string& content_in,
     if (blk_start != std::string::npos) {
         has_native_block = true;
         search_from = blk_start + kTCallsB.size();
-        size_t ce = content_in.find(kTCallsE, search_from);
-        if (ce != std::string::npos) {
+        size_t ce = content_in.rfind(kTCallsE);
+        if (ce != std::string::npos && ce >= search_from) {
             blk_end = ce + kTCallsE.size();
         } else {
             blk_end = content_in.size();
@@ -1295,7 +1404,7 @@ bool parse_hy41_tool_calls(const std::string& content_in,
             size_t cs = content_in.find(kTCallB, pos);
             if (cs == std::string::npos || cs >= blk_end) break;
             size_t body_s = cs + kTCallB.size();
-            size_t ce = content_in.find(kTCallE, body_s);
+            size_t ce = find_structural_tcall_end(body_s, blk_end);
             if (ce == std::string::npos || ce > blk_end) {
                 // Unclosed <tool_call:opensource> -> truncated! Do NOT emit half-cut command.
                 if (out_truncated) *out_truncated = true;
@@ -1341,7 +1450,7 @@ bool parse_hy41_tool_calls(const std::string& content_in,
                 std::string k = body.substr(ks + kArgKB.size(), ke - (ks + kArgKB.size()));
                 size_t vs = body.find(kArgVB, ke + kArgKE.size());
                 if (vs == std::string::npos) { call_truncated = true; break; }
-                size_t ve = body.find(kArgVE, vs + kArgVB.size());
+                size_t ve = find_structural_arg_val_end(body, vs + kArgVB.size());
                 if (ve == std::string::npos) { call_truncated = true; break; }
                 std::string v = body.substr(vs + kArgVB.size(), ve - (vs + kArgVB.size()));
                 if (!first_arg) args << ",";
@@ -1586,31 +1695,11 @@ void split_hy41_thinking(const std::string& raw, bool enable_thinking,
         size_t first_non_nl = out_content.find_first_not_of("\r\n");
         if (first_non_nl != std::string::npos) out_content = out_content.substr(first_non_nl);
     } else if (enable_thinking) {
-        // If the model emitted a real native OR drifted tool call without closing </think:opensource> first
-        // (ignoring literal prompt-template placeholders like "{function-name}"), split right before
-        // the real tool call so parse_hy41_tool_calls can emit structured tool_calls cleanly!
-        size_t real_tc_pos = std::string::npos;
-        size_t scan = 0;
-        while (scan < s.size()) {
-            size_t rel = find_tool_tag_start(s.substr(scan), nullptr, false);
-            if (rel == std::string::npos) break;
-            size_t p = scan + rel;
-            const size_t check_end = std::min(s.size(), p + 64);
-            if (s.find("{function-name}", p) < check_end || s.find("{arg-key", p) < check_end) {
-                scan = p + 12;
-                continue;
-            }
-            real_tc_pos = p;
-            break;
-        }
-        if (real_tc_pos != std::string::npos) {
-            out_reasoning = s.substr(0, real_tc_pos);
-            out_content = s.substr(real_tc_pos);
-        } else {
-            // Still thinking when max_tokens/EOS was hit
-            out_reasoning = s;
-            out_content.clear();
-        }
+        // Reasoning (think) region is STRICTLY strip-only: unclosed thinking when max_tokens/EOS hits
+        // stays in `out_reasoning` (never promoted to executable tool_calls!), and internal tool/DSML
+        // tags are sanitized out below while keeping all thinking prose intact!
+        out_reasoning = s;
+        out_content.clear();
     } else {
         // Strip stray unclosed opening/closing think tags in no_think mode
         out_content = s;

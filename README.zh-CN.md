@@ -10,14 +10,14 @@
 
 <br/><br/>
 
-# HuaTeng (`v1.2.1`)
+# HuaTeng (`v1.2.2`)
 
 ### **4 张 2018 年魔改 2080 Ti 22GB，硬刚 63.5B 满血多模态 MoE + 1M 上下文 + 峰值 504 tok/s！**
 
 *100% 原创纯血 C++20 / CUDA SM75 推理引擎，专为 `Tencent-Hunyuan/Hy4.1-flash-INT4` 从零打造。零 Python、零 PyTorch、零寄存器溢出、无损精度（TVD = 0）。*
 
 <p>
-  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.2.1"><img src="https://img.shields.io/badge/正式发行-v1.2.1-00e5ff?style=for-the-badge" alt="Release v1.2.1"/></a>
+  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.2.2"><img src="https://img.shields.io/badge/正式发行-v1.2.2-00e5ff?style=for-the-badge" alt="Release v1.2.2"/></a>
   <img src="https://img.shields.io/badge/CUDA-SM75_图灵架构-10d994?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA SM75"/>
   <img src="https://img.shields.io/badge/内核审计-0_Spills_|_0_警告-3898ff?style=for-the-badge" alt="0 Spills"/>
   <img src="https://img.shields.io/badge/投机校验-TVD%3D0_数学无损-a878ff?style=for-the-badge" alt="TVD=0 Lossless"/>
@@ -194,7 +194,7 @@ HuaTeng 通过 **`3.94 MiB/GPU`** 的 `safetensors` Rank-2 投影包实现**零�
 
 ### 5. 健康检查与 API 调用
 ```bash
-# 1. 健康检查（返回 version: "1.2.1" 与全量运行遥测）
+# 1. 健康检查（返回 version: "1.2.2" 与全量运行遥测）
 curl -s http://127.0.0.1:8080/health | jq .
 
 # 2. OpenAI 兼容对话接口（支持流式、视觉、工具调用、思考模式与 JSON Schema）
