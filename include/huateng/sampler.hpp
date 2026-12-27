@@ -105,11 +105,15 @@ public:
             const int32_t p1 = prev_toks[n_prev - 1];
             // '<' (27) + 'functions' (47807) -> blocks `<functions.pwsh>`
             if (p1 == 27 && tid == 47807) return true;
+            // '<|' (113735) + '调用' (5663) -> blocks `<|调用|>`
+            if (p1 == 113735 && tid == 5663) return true;
             if (n_prev >= 2) {
                 const int32_t p2 = prev_toks[n_prev - 2];
                 // '<' (27) + 'tool' (23441) + '_call' (48304) -> blocks `<tool_call>` / `<tool_calls>`
                 // '<' (27) + 'function' (6703) + '_call' (48304) -> blocks `<function_calls>`
                 if (p2 == 27 && (p1 == 23441 || p1 == 6703) && tid == 48304) return true;
+                // '<' (27) + ('|' 91 / ' |' 368 / '｜' 32243) + '调用' (5663) -> blocks `< |调用` / `<｜调用`
+                if (p2 == 27 && (p1 == 91 || p1 == 368 || p1 == 32243) && tid == 5663) return true;
             }
         }
         return false;

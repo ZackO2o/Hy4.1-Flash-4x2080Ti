@@ -40,6 +40,7 @@ int32_t TokenSampler::sample(std::vector<float>& logits,
             }
             if (is_suppressed_special_token(47807, true, params.enable_thinking, hptr, hsz) && 47807 < V) logits[47807] = -1e9f;
             if (is_suppressed_special_token(48304, true, params.enable_thinking, hptr, hsz) && 48304 < V) logits[48304] = -1e9f;
+            if (is_suppressed_special_token(5663, true, params.enable_thinking, hptr, hsz) && 5663 < V) logits[5663] = -1e9f;
         }
     }
 

@@ -539,12 +539,14 @@ Status Hy41Tp4Runner::generate_multimodal(const std::string& prompt,
     const int32_t D = cfg_.hidden_size;
     // Chunk size <= 512 strictly preserves the 528-slot SWA ring invariant even for multi-image / high-res inputs!
     constexpr int32_t kMmChunk = 512;
-    std::vector<float> logits(eff_sp.greedy ? 0 : cfg_.vocab_size);
+    const bool need_full_mm_first_logits = (!eff_sp.greedy || eff_sp.suppress_tool_tags || !eff_sp.enable_thinking);
+    std::vector<float> logits(need_full_mm_first_logits ? cfg_.vocab_size : 0);
 
     auto pf0 = std::chrono::steady_clock::now();
     int32_t vis_consumed = 0;
     for (int32_t j = 0; j < mm_start_off; ++j) if (mm_ids[j] == kImgTok) ++vis_consumed;
     for (int32_t off = mm_start_off; off < M; off += kMmChunk) {
+        touch_progress();
         const int32_t cm = std::min(kMmChunk, M - off);
         const bool is_last_chunk = (off + cm == M);
         int32_t vis_in_chunk = 0;
@@ -650,7 +652,7 @@ Status Hy41Tp4Runner::generate_multimodal(const std::string& prompt,
                     const float* last_st = pf.streams_M4D + static_cast<size_t>(cm - 1) * 4 * D;
                     cuda_ops::launch_hc_head_collapse(last_st, d_hc_head_fn_[r], d_hc_head_base_[r], d_hc_head_scale_[r], dec.hidden_fp32, D, cfg_.hc_eps, stream);
                     cuda_ops::launch_rmsnorm_fp32_to_fp16(dec.hidden_fp32, d_final_norm_[r], dec.normed_fp16, D, cfg_.rms_norm_eps, stream);
-                    if (eff_sp.greedy) {
+                    if (!need_full_mm_first_logits) {
                         cuda_ops::launch_sm75_headscreen_0ulp_smallM(
                             d_lm_head_i4_[r], d_lm_head_i4_s_[r], d_lm_head_fp16_[r],
                             dec.normed_fp16, dec.local_logits, spec_[r].moe_ws,
@@ -683,28 +685,90 @@ Status Hy41Tp4Runner::generate_multimodal(const std::string& prompt,
     record_solo_tokens(0, mm_ids.data(), M);
 
     TokenSampler sampler(eff_sp.seed);
+    std::vector<int32_t> generated;
     std::vector<int32_t> history = mm_ids;
-    int32_t next_tok = eff_sp.greedy ? h_step_->next_token_out : sampler.sample(logits, history, eff_sp);
+    int32_t next_tok = need_full_mm_first_logits
+        ? sampler.sample(logits, generated, eff_sp)
+        : h_step_->next_token_out;
     // Exact official 3D M-RoPE decode rope_delta: KV writes linearly at M, M+1... while RoPE continues smoothly at cur_pos, cur_pos+1...!
     h_step_->rope_delta = M - cur_pos;
     int32_t pos = M;
-    std::vector<int32_t> generated;
     bool hit_eos = false;
     bool hit_loop = false;
     bool stream_canceled = false;
+    // Full thinking-budget, phase-scoped loop guard, and soft </think:opensource> recovery parity with solo/batch!
+    bool in_thinking = eff_sp.enable_thinking;
+    int32_t think_toks = 0;
+    size_t phase_tok_start = 0;
+    const int32_t think_budget = tp4_detail::compute_think_budget(eff_sp.max_new_tokens, eff_sp.max_thinking_tokens);
+    const bool need_filtered_decode = (!eff_sp.greedy || eff_sp.suppress_tool_tags || !eff_sp.enable_thinking);
+    auto step_next_mm_tok = [&](int32_t cur_t) -> int32_t {
+        if (!need_filtered_decode) {
+            return run_single_token(cur_t, pos++, true, !use_uva_kv_, false, adapters, active_adapters, nullptr);
+        }
+        return run_single_token_top64(cur_t, pos++, sampler, generated, eff_sp);
+    };
+
     auto t0 = std::chrono::steady_clock::now();
-    for (int32_t s = 0; !stream_canceled && s < eff_sp.max_new_tokens; ++s) {
-        if (next_tok == cfg_.eos_token_id) { hit_eos = true; break; }
+    for (int32_t s = 0; !stream_canceled && static_cast<int32_t>(generated.size()) < eff_sp.max_new_tokens; ++s) {
+        touch_progress();
+        if (eff_sp.cancel_check && eff_sp.cancel_check()) { stream_canceled = true; break; }
+        // If model hits EOS while still inside <think:opensource> with remaining budget (e.g. vision_tools_thinking
+        // forgetting </think:opensource>), cleanly close thinking so it still emits the structured answer/tool call!
+        if (next_tok == cfg_.eos_token_id) {
+            if (in_thinking && !think_end_toks_.empty() &&
+                static_cast<int32_t>(generated.size()) + static_cast<int32_t>(think_end_toks_.size()) + 16 < eff_sp.max_new_tokens) {
+                in_thinking = false;
+                phase_tok_start = generated.size();
+                thinking_forced_closes_telemetry_.fetch_add(1, std::memory_order_relaxed);
+                for (int32_t et : think_end_toks_) {
+                    generated.push_back(et);
+                    history.push_back(et);
+                    if (on_token && !on_token(et)) { stream_canceled = true; break; }
+                    next_tok = step_next_mm_tok(et);
+                }
+                if (stream_canceled) break;
+                continue;
+            }
+            hit_eos = true;
+            break;
+        }
         generated.push_back(next_tok);
         history.push_back(next_tok);
         if (on_token && !on_token(next_tok)) { stream_canceled = true; break; }
-        if (eff_sp.loop_guard && detect_repetition_loop(generated)) { hit_loop = true; break; }
-        if (s + 1 < eff_sp.max_new_tokens) {
-            if (eff_sp.greedy) {
-                next_tok = run_single_token(next_tok, pos++, true, !use_uva_kv_, false, adapters, active_adapters, nullptr);
-            } else {
-                next_tok = run_single_token_top64(next_tok, pos++, sampler, history, eff_sp);
+        if (in_thinking) {
+            ++think_toks;
+            if (!think_end_toks_.empty() && generated.size() >= think_end_toks_.size() &&
+                std::equal(think_end_toks_.begin(), think_end_toks_.end(), generated.end() - think_end_toks_.size())) {
+                in_thinking = false;
+                phase_tok_start = generated.size();
             }
+        }
+        const bool loop_now = eff_sp.loop_guard && detect_repetition_loop(generated, in_thinking, phase_tok_start);
+        if (in_thinking && (think_toks >= think_budget || loop_now) && !think_end_toks_.empty()) {
+            in_thinking = false;
+            phase_tok_start = generated.size();
+            thinking_forced_closes_telemetry_.fetch_add(1, std::memory_order_relaxed);
+            if (loop_now) loop_breaks_telemetry_.fetch_add(1, std::memory_order_relaxed);
+            int32_t cur = next_tok;
+            for (int32_t et : think_end_toks_) {
+                if (static_cast<int32_t>(generated.size()) >= eff_sp.max_new_tokens) break;
+                (void)step_next_mm_tok(cur);
+                generated.push_back(et);
+                history.push_back(et);
+                if (on_token && !on_token(et)) { stream_canceled = true; break; }
+                cur = et;
+            }
+            if (stream_canceled || static_cast<int32_t>(generated.size()) >= eff_sp.max_new_tokens) break;
+            next_tok = step_next_mm_tok(cur);
+            continue;
+        } else if (!in_thinking && loop_now) {
+            loop_breaks_telemetry_.fetch_add(1, std::memory_order_relaxed);
+            hit_loop = true;
+            break;
+        }
+        if (static_cast<int32_t>(generated.size()) < eff_sp.max_new_tokens) {
+            next_tok = step_next_mm_tok(next_tok);
         }
     }
     // Persist multimodal fingerprint prefix keys + generated tokens so Turn 2+ reuses KV with 0 cross-image bleed!

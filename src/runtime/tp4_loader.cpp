@@ -2333,6 +2333,7 @@ bool Hy41Tp4Runner::restore_tier3_prefix(const std::vector<int32_t>& ids,
 
 void Hy41Tp4Runner::trim_uva_pool_if_grown() {
     if (!kv_caches_[0] || kv_caches_[0]->max_uva_seq_len() <= kInitUvaSeqLen) return;
+    touch_progress();
     const int32_t prev_k = kv_caches_[0]->max_uva_seq_len() / 1024;
     for (int r = 0; r < kRanks; ++r) {
         cudaSetDevice(r);
@@ -2349,6 +2350,7 @@ void Hy41Tp4Runner::trim_uva_pool_if_grown() {
         });
     }
     for (auto& th : t_ths) th.join();
+    touch_progress();
     for (int r = 0; r < kRanks; ++r) {
         if (!tsts[r]) {
             std::fprintf(stderr, "[HuaTeng SSD-TRIM] Rank %d trim warn: %s\n", r, tsts[r].message.c_str());

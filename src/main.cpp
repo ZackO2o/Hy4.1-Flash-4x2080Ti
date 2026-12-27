@@ -366,7 +366,7 @@ int main(int argc, char** argv) {
                 auto uptime_s = std::chrono::duration_cast<std::chrono::seconds>(
                     std::chrono::steady_clock::now() - server_start_tp).count();
                 std::ostringstream oss;
-                oss << "{\"status\":\"ok\",\"engine\":\"HuaTeng\",\"version\":\"1.1.1\""
+                oss << "{\"status\":\"ok\",\"engine\":\"HuaTeng\",\"version\":\"1.2.0\""
                     << ",\"engram_63b\":" << (tp4.engram_loaded() ? "true" : "false")
                     << ",\"fp16_master_router\":true,\"hybrid_kv_i8\":true,\"json_schema_fsm\":true"
                     << ",\"anthropic_messages\":true,\"responses_api\":true,\"swarm_fanout\":true"
@@ -399,11 +399,13 @@ int main(int argc, char** argv) {
             };
 
             // Independent GPU Stall Watchdog Thread (HUATENG_WATCHDOG_SECS, default 120s; 0 disables)
+            // Tracks active_since_s so idle-to-active transitions NEVER false-fire after >120s of idleness!
             std::atomic<bool> wd_stop{false};
             int64_t wd_secs = 120;
-            if (const char* wenv = std::getenv("HUATENG_WATCHDOG_SECS")) wd_secs = std::atoll(wenv);
+            if (const char* wenv = std::getenv("HUATENG_WATCHDOG_SECS")) wd_secs = std::atol(wenv);
             tp4.touch_progress();
             std::thread wd_thread([&]() {
+                int64_t active_since_s = 0;
                 while (!wd_stop.load(std::memory_order_relaxed)) {
                     for (int s = 0; s < 5 && !wd_stop.load(std::memory_order_relaxed); ++s) {
                         std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -412,13 +414,16 @@ int main(int argc, char** argv) {
                     if (tp4.active_batch_slots() > 0) {
                         int64_t now_s = std::chrono::duration_cast<std::chrono::seconds>(
                             std::chrono::steady_clock::now().time_since_epoch()).count();
-                        int64_t last_s = tp4.last_progress_unix();
-                        if (last_s > 0 && (now_s - last_s) >= wd_secs) {
+                        if (active_since_s == 0) active_since_s = now_s;
+                        int64_t ref_s = std::max(tp4.last_progress_unix(), active_since_s);
+                        if (ref_s > 0 && (now_s - ref_s) >= wd_secs) {
                             std::fprintf(stderr, "[HUATENG STALL WATCHDOG] No GPU progress for %lld s while active -> exiting(3) for systemd restart!\n",
-                                         static_cast<long long>(now_s - last_s));
+                                         static_cast<long long>(now_s - ref_s));
                             std::fflush(stderr);
                             _exit(3);
                         }
+                    } else {
+                        active_since_s = 0;
                     }
                 }
             });
@@ -869,6 +874,10 @@ int main(int argc, char** argv) {
                         trim_post_think_nl = true;
                         return true;
                     }
+                    // Never leak raw `:opensource` tool-protocol markers inside streaming `reasoning_content`.
+                    if (in_think && huateng::TokenSampler::is_native_tool_token(tok_id)) {
+                        return true;
+                    }
                     if ((pr.has_tools || pr.req_sp.suppress_tool_tags) && !in_think && !in_tool_call_span &&
                         ((kToolCallsTokId >= 0 && tok_id == kToolCallsTokId) ||
                          (kToolCallTokId >= 0 && tok_id == kToolCallTokId))) {
@@ -904,18 +913,21 @@ int main(int argc, char** argv) {
 
                     pending_utf8 += tp4.tokenizer().decode_token(tok_id);
                     // Zero-leak SSE tool-tag & drifted-markup holdback (0 latency on normal prose;
-                    // holds only proper prefixes of `<tool_call:opensource>`, `<|调用|>`, `<|DSML|`, and generic XML in no-tools mode)
-                    if ((pr.has_tools || pr.req_sp.suppress_tool_tags) && !in_think) {
-                        const bool strip_gen_xml = pr.req_sp.suppress_tool_tags;
+                    // holds only proper prefixes of `<tool_call:opensource>`, `<|调用|>`, `<|DSML|`, and generic XML in no-tools mode).
+                    // Also catches drifted `<|调用|>` / `<|DSML|` emitted inside unclosed `<think:opensource>`!
+                    if (pr.has_tools || pr.req_sp.suppress_tool_tags) {
+                        const bool strip_gen_xml = !in_think && pr.req_sp.suppress_tool_tags;
                         size_t cut = find_tool_tag_start(pending_utf8, nullptr, strip_gen_xml);
                         if (cut != std::string::npos) {
                             if (cut > 0) {
-                                if (!emit_content_with_stop(pending_utf8.substr(0, cut))) return false;
+                                const std::string pre = pending_utf8.substr(0, cut);
+                                if (!(in_think ? flush_delta(pre, true) : emit_content_with_stop(pre))) return false;
                             }
-                            if (!stop_holdback.empty()) {
+                            if (!in_think && !stop_holdback.empty()) {
                                 if (!flush_delta(stop_holdback, false)) return false;
                                 stop_holdback.clear();
                             }
+                            in_think = false;
                             in_tool_call_span = true;
                             tool_span_buf = pending_utf8.substr(cut);
                             pending_utf8.clear();
@@ -928,13 +940,13 @@ int main(int argc, char** argv) {
                                 std::string ready = pop_complete_utf8_prefix(safe_pre);
                                 if (!ready.empty()) {
                                     pending_utf8.erase(0, ready.size());
-                                    if (trim_post_think_nl) {
+                                    if (!in_think && trim_post_think_nl) {
                                         size_t p = 0;
                                         while (p < ready.size() && (ready[p] == '\n' || ready[p] == '\r')) ++p;
                                         if (p > 0) ready.erase(0, p);
                                         if (!ready.empty()) trim_post_think_nl = false;
                                     }
-                                    if (!emit_content_with_stop(ready)) return false;
+                                    if (!(in_think ? flush_delta(ready, true) : emit_content_with_stop(ready))) return false;
                                 }
                             }
                             return true;

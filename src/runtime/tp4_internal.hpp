@@ -20,7 +20,7 @@ inline int32_t compute_think_budget(int32_t max_new_tokens, int32_t max_thinking
             : (max_new_tokens <= 4096)
                 ? std::max<int32_t>(384, (max_new_tokens * 58) / 100)
                 : (max_new_tokens <= 16384)
-                    ? std::max<int32_t>(2400, (max_new_tokens * 42) / 100)
+                    ? std::max<int32_t>(2048, (max_new_tokens * 30) / 100)
                     : std::min<int32_t>(6144, max_new_tokens / 3);
     return std::min<int32_t>(32768, std::max<int32_t>(8, max_new_tokens - reserve_ans));
 }

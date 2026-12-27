@@ -10,14 +10,14 @@
 
 <br/><br/>
 
-# HuaTeng (`v1.1.1`)
+# HuaTeng (`v1.2.0`)
 
 ### **63.5B MoE + 118 GiB DDR4 Engram · 1M Context · Native Vision · Up to 504 tok/s — on 4× Modded RTX 2080 Ti 22GB**
 
 *100% Clean-Room Native C++20 & CUDA SM75 Inference Engine for `Tencent-Hunyuan/Hy4.1-flash-INT4`. Zero Python. Zero PyTorch. Zero Register Spills.*
 
 <p>
-  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.1.1"><img src="https://img.shields.io/badge/Release-v1.1.1-00e5ff?style=for-the-badge" alt="Release v1.1.1"/></a>
+  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.2.0"><img src="https://img.shields.io/badge/Release-v1.2.0-00e5ff?style=for-the-badge" alt="Release v1.2.0"/></a>
   <img src="https://img.shields.io/badge/CUDA-SM75_Turing-10d994?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA SM75"/>
   <img src="https://img.shields.io/badge/Kernel_Audit-0_Spills_|_0_Warns-3898ff?style=for-the-badge" alt="0 Spills"/>
   <img src="https://img.shields.io/badge/Spec_Verify-TVD%3D0_Lossless-a878ff?style=for-the-badge" alt="TVD=0 Lossless"/>

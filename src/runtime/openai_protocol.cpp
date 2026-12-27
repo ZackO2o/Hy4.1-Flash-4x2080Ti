@@ -390,17 +390,152 @@ ToolParamTypes extract_tool_param_types(const std::vector<std::string>& tool_def
 
 namespace {
 
+enum class DriftedTagKind : uint8_t {
+    NONE = 0,
+    CALL_OPEN = 1,   // <|调用|>, <｜调用｜>, < | 调用 | >, < ｜ 调用 ｜ >, etc.
+    DSML_OPEN = 2,   // <|DSML|..., <｜DSML｜..., < | DSML |..., <dsml:...
+    DSML_CLOSE = 3,  // </|DSML|..., </｜DSML｜..., </ | DSML |..., </dsml:...
+};
+
+inline bool match_pipe_at(const std::string& s, size_t i, size_t& adv) {
+    if (i < s.size() && s[i] == '|') { adv = 1; return true; }
+    if (i + 3 <= s.size() && s.compare(i, 3, "\xef\xbd\x9c") == 0) { adv = 3; return true; }
+    return false;
+}
+
+inline bool is_pipe_partial_at_end(const std::string& s, size_t i) {
+    const size_t rem = s.size() - i;
+    if (rem == 1 && static_cast<unsigned char>(s[i]) == 0xEF) return true;
+    if (rem == 2 && static_cast<unsigned char>(s[i]) == 0xEF &&
+        static_cast<unsigned char>(s[i + 1]) == 0xBD) return true;
+    return false;
+}
+
+inline bool eq_ci_ascii(const std::string& s, size_t pos, const char* lit, size_t len) {
+    if (pos + len > s.size()) return false;
+    for (size_t k = 0; k < len; ++k) {
+        unsigned char a = static_cast<unsigned char>(s[pos + k]);
+        unsigned char b = static_cast<unsigned char>(lit[k]);
+        if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
+// Universal deterministic matcher for ALL spacing / halfwidth-pipe `|` / fullwidth-pipe `｜`
+// variants of `<|调用|>`, `<|DSML|`, `</|DSML|`, `<dsml:`, `</dsml:`.
+bool match_drifted_tag_at(const std::string& s, size_t pos, size_t& out_len, DriftedTagKind& out_kind) {
+    out_len = 0;
+    out_kind = DriftedTagKind::NONE;
+    const size_t n = s.size();
+    if (pos >= n || s[pos] != '<') return false;
+    size_t i = pos + 1;
+    bool is_close = false;
+    if (i < n && s[i] == '/') { is_close = true; ++i; }
+
+    // <dsml: / </dsml:
+    if (eq_ci_ascii(s, i, "dsml:", 5)) {
+        out_len = (i + 5) - pos;
+        out_kind = is_close ? DriftedTagKind::DSML_CLOSE : DriftedTagKind::DSML_OPEN;
+        return true;
+    }
+
+    // Optional 0..3 spaces + pipe (`|` or `｜`) + optional 0..3 spaces
+    for (int sp = 0; sp < 3 && i < n && (s[i] == ' ' || s[i] == '\t'); ++sp) ++i;
+    size_t padv = 0;
+    if (!match_pipe_at(s, i, padv)) return false;
+    i += padv;
+    for (int sp = 0; sp < 3 && i < n && (s[i] == ' ' || s[i] == '\t'); ++sp) ++i;
+
+    // Keyword 1: `调用` (6 UTF-8 bytes) -> optional spaces + closing pipe + optional spaces + `>`
+    if (!is_close && i + 6 <= n && s.compare(i, 6, "\xe8\xb0\x83\xe7\x94\xa8") == 0) {
+        i += 6;
+        for (int sp = 0; sp < 3 && i < n && (s[i] == ' ' || s[i] == '\t'); ++sp) ++i;
+        size_t padv2 = 0;
+        if (!match_pipe_at(s, i, padv2)) return false;
+        i += padv2;
+        for (int sp = 0; sp < 3 && i < n && (s[i] == ' ' || s[i] == '\t'); ++sp) ++i;
+        if (i >= n || s[i] != '>') return false;
+        ++i;
+        out_len = i - pos;
+        out_kind = DriftedTagKind::CALL_OPEN;
+        return true;
+    }
+
+    // Keyword 2: `DSML` (case-insensitive) -> optional spaces + closing pipe (`|` or `｜`)
+    if (eq_ci_ascii(s, i, "dsml", 4)) {
+        i += 4;
+        for (int sp = 0; sp < 3 && i < n && (s[i] == ' ' || s[i] == '\t'); ++sp) ++i;
+        size_t padv2 = 0;
+        if (!match_pipe_at(s, i, padv2)) return false;
+        i += padv2;
+        out_len = i - pos;
+        out_kind = is_close ? DriftedTagKind::DSML_CLOSE : DriftedTagKind::DSML_OPEN;
+        return true;
+    }
+
+    return false;
+}
+
+// Exact proper-prefix predicate for SSE streaming holdback: returns true iff `s[pos..end)`
+// can still extend into ANY drifted `<|调用|>` or `<|DSML|` marker (0 latency on normal prose!).
+bool is_drifted_tag_prefix_at(const std::string& s, size_t pos) {
+    const size_t n = s.size();
+    if (pos >= n || s[pos] != '<') return false;
+    size_t i = pos + 1;
+    if (i == n) return true;
+    bool is_close = false;
+    if (s[i] == '/') { is_close = true; ++i; if (i == n) return true; }
+
+    // Prefix of `dsml:`
+    {
+        const size_t rem = n - i;
+        if (rem < 5 && eq_ci_ascii(s, i, "dsml:", rem)) return true;
+    }
+
+    for (int sp = 0; sp < 3 && i < n && (s[i] == ' ' || s[i] == '\t'); ++sp) ++i;
+    if (i == n) return true;
+    if (is_pipe_partial_at_end(s, i)) return true;
+    size_t padv = 0;
+    if (!match_pipe_at(s, i, padv)) return false;
+    i += padv;
+    if (i == n) return true;
+    for (int sp = 0; sp < 3 && i < n && (s[i] == ' ' || s[i] == '\t'); ++sp) ++i;
+    if (i == n) return true;
+
+    const size_t rem = n - i;
+    // Proper prefix of `调用` (6 UTF-8 bytes) or full `调用` awaiting closing pipe / `>`
+    if (!is_close) {
+        static const char kCallUtf8[] = "\xe8\xb0\x83\xe7\x94\xa8";
+        if (rem < 6) {
+            if (s.compare(i, rem, kCallUtf8, rem) == 0) return true;
+        } else if (s.compare(i, 6, kCallUtf8, 6) == 0) {
+            size_t j = i + 6;
+            for (int sp = 0; sp < 3 && j < n && (s[j] == ' ' || s[j] == '\t'); ++sp) ++j;
+            if (j == n || is_pipe_partial_at_end(s, j)) return true;
+            size_t padv2 = 0;
+            if (match_pipe_at(s, j, padv2)) {
+                j += padv2;
+                for (int sp = 0; sp < 3 && j < n && (s[j] == ' ' || s[j] == '\t'); ++sp) ++j;
+                if (j == n) return true;
+            }
+        }
+    }
+    // Proper prefix of `DSML` or full `DSML` awaiting closing pipe
+    if (rem < 4) {
+        if (eq_ci_ascii(s, i, "dsml", rem)) return true;
+    } else if (eq_ci_ascii(s, i, "dsml", 4)) {
+        size_t j = i + 4;
+        for (int sp = 0; sp < 3 && j < n && (s[j] == ' ' || s[j] == '\t'); ++sp) ++j;
+        if (j == n || is_pipe_partial_at_end(s, j)) return true;
+    }
+    return false;
+}
+
 static const char* const kToolOpenMarkers[] = {
     "<tool_calls:opensource>",
     "<tool_call:opensource>",
-    "<|调用|>",
-    "<｜调用｜>",
-    "< | 调用 | >",
-    "<|DSML|",
-    "<｜DSML｜",
-    "< | DSML |",
-    "< ｜DSML｜",
-    "<dsml:",
 };
 
 static const char* const kGenericXmlToolMarkers[] = {
@@ -429,6 +564,17 @@ size_t find_tool_tag_start(const std::string& s, size_t* out_match_len, bool inc
     if (include_generic_xml) {
         scan(kGenericXmlToolMarkers, sizeof(kGenericXmlToolMarkers) / sizeof(kGenericXmlToolMarkers[0]));
     }
+    // Universal scan for ALL drifted `<|调用|>` / `<|DSML|` / `</|DSML|` / `<dsml:` variants
+    for (size_t pos = s.find('<'); pos != std::string::npos; pos = s.find('<', pos + 1)) {
+        if (best != std::string::npos && pos >= best) break;
+        size_t mlen = 0;
+        DriftedTagKind kind = DriftedTagKind::NONE;
+        if (match_drifted_tag_at(s, pos, mlen, kind)) {
+            best = pos;
+            best_len = mlen;
+            break;
+        }
+    }
     if (out_match_len) *out_match_len = best_len;
     return best;
 }
@@ -437,7 +583,7 @@ size_t find_tool_tag_start(const std::string& s, size_t* out_match_len, bool inc
 // (or `s.size()` if no tail prefix matches), enabling zero-leak SSE holdback with 0 latency on normal prose.
 size_t tool_tag_prefix_holdback_pos(const std::string& s, bool include_generic_xml) {
     if (s.empty()) return 0;
-    constexpr size_t kMaxMarkerLen = 24;
+    constexpr size_t kMaxMarkerLen = 36;
     const size_t scan_from = (s.size() > kMaxMarkerLen) ? (s.size() - kMaxMarkerLen) : 0;
     for (size_t i = scan_from; i < s.size(); ++i) {
         if (s[i] != '<') continue;
@@ -455,6 +601,9 @@ size_t tool_tag_prefix_holdback_pos(const std::string& s, bool include_generic_x
                     return i;
                 }
             }
+        }
+        if (is_drifted_tag_prefix_at(s, i)) {
+            return i;
         }
     }
     return s.size();
@@ -888,6 +1037,185 @@ bool parse_json_tool_call_obj(const std::string& json_obj,
     return true;
 }
 
+// Unescape a potentially sloppy JSON string body (preserves raw Windows backslashes like \Users, \Scripts).
+std::string unescape_lenient_json_str_body(const std::string& inner) {
+    std::string out;
+    out.reserve(inner.size());
+    const size_t n = inner.size();
+    for (size_t i = 0; i < n; ++i) {
+        if (inner[i] == '\\' && i + 1 < n) {
+            char nx = inner[i + 1];
+            if (nx == '"')      { out.push_back('"'); ++i; continue; }
+            if (nx == '\\')     { out.push_back('\\'); ++i; continue; }
+            if (nx == '/')      { out.push_back('/'); ++i; continue; }
+            if (nx == 'n')      { out.push_back('\n'); ++i; continue; }
+            if (nx == 'r')      { out.push_back('\r'); ++i; continue; }
+            if (nx == 't')      { out.push_back('\t'); ++i; continue; }
+            if (nx == 'b')      { out.push_back('\b'); ++i; continue; }
+            if (nx == 'f')      { out.push_back('\f'); ++i; continue; }
+            if (nx == 'u') {
+                uint32_t cp = 0;
+                if (parse_hex4(inner, i + 2, cp)) {
+                    i += 5;
+                    if (cp >= 0xD800 && cp <= 0xDBFF && i + 6 < n &&
+                        inner[i + 1] == '\\' && inner[i + 2] == 'u') {
+                        uint32_t lo = 0;
+                        if (parse_hex4(inner, i + 3, lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                            cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                            i += 6;
+                        }
+                    }
+                    append_utf8_cp(out, cp);
+                    continue;
+                }
+            }
+            // Keep unrecognized raw backslash verbatim (e.g., Windows paths `C:\Users\...`, `.venv\Scripts\...`)
+            out.push_back('\\');
+            continue;
+        }
+        out.push_back(inner[i]);
+    }
+    return out;
+}
+
+// Resilient declared-schema JSON repair fallback for drifted `<|调用|>{...}` tool calls whose string values
+// contain unescaped PowerShell/shell quotes or raw Windows backslashes (strictly whitelisted by declared tools!).
+bool repair_drifted_json_tool_call_obj(const std::string& slice,
+                                       const ToolParamTypes* param_types,
+                                       uint64_t seq_id,
+                                       huateng::ToolCallItem& out_item) {
+    if (!param_types || param_types->empty() || slice.size() < 8 || slice.front() != '{') return false;
+    size_t last_brace = slice.rfind('}');
+    if (last_brace == std::string::npos || last_brace < 2) return false;
+    std::string raw = slice.substr(0, last_brace + 1);
+
+    // 1. Locate exact declared `"name":"<tool>"` (matches only whitelisted declared tools!)
+    std::string fn_name;
+    size_t name_key_pos = std::string::npos;
+    for (const auto& kv : *param_types) {
+        const std::string& cand = kv.first;
+        size_t p = 0;
+        while ((p = raw.find("\"name\"", p)) != std::string::npos) {
+            size_t q = p + 6;
+            while (q < raw.size() && (raw[q] == ' ' || raw[q] == '\t' || raw[q] == '\n' || raw[q] == '\r')) ++q;
+            if (q < raw.size() && raw[q] == ':') {
+                ++q;
+                while (q < raw.size() && (raw[q] == ' ' || raw[q] == '\t' || raw[q] == '\n' || raw[q] == '\r')) ++q;
+                std::string quoted = "\"" + cand + "\"";
+                if (q + quoted.size() <= raw.size() && raw.compare(q, quoted.size(), quoted) == 0) {
+                    // Prefer last occurrence (outer `"name"` field after `"arguments":{...}`)
+                    fn_name = cand;
+                    name_key_pos = p;
+                }
+            }
+            p += 6;
+        }
+    }
+    if (fn_name.empty()) return false;
+
+    // 2. Locate `"arguments"` object body `{ ... }`
+    size_t arg_key = raw.find("\"arguments\"");
+    if (arg_key == std::string::npos) {
+        out_item.id = "call_ht_" + std::to_string(seq_id);
+        out_item.name = std::move(fn_name);
+        out_item.arguments_json = "{}";
+        return true;
+    }
+    size_t ao = arg_key + 11;
+    while (ao < raw.size() && (raw[ao] == ' ' || raw[ao] == '\t' || raw[ao] == '\n' || raw[ao] == '\r')) ++ao;
+    if (ao >= raw.size() || raw[ao] != ':') return false;
+    ++ao;
+    while (ao < raw.size() && (raw[ao] == ' ' || raw[ao] == '\t' || raw[ao] == '\n' || raw[ao] == '\r')) ++ao;
+    if (ao >= raw.size() || raw[ao] != '{') return false;
+    size_t body_start = ao + 1;
+
+    // Find closing `}` of `"arguments"` object (before `,"name"` if name follows, or inner `}` before outer `}`)
+    size_t body_end = std::string::npos;
+    if (name_key_pos > body_start) {
+        size_t comma_before_name = raw.rfind(',', name_key_pos);
+        if (comma_before_name != std::string::npos && comma_before_name > body_start) {
+            body_end = raw.rfind('}', comma_before_name);
+        }
+    } else {
+        size_t outer_end = raw.rfind('}');
+        if (outer_end != std::string::npos && outer_end > body_start) {
+            body_end = raw.rfind('}', outer_end - 1);
+        }
+    }
+    if (body_end == std::string::npos || body_end < body_start) return false;
+    std::string abody = raw.substr(body_start, body_end - body_start);
+
+    // 3. Locate every declared parameter key anchor (`"<param>":`) inside `abody`
+    const auto& pmap = param_types->at(fn_name);
+    struct KeyAnchor {
+        size_t key_pos;
+        size_t val_start;
+        std::string name;
+        std::string type;
+    };
+    std::vector<KeyAnchor> anchors;
+    for (const auto& pk : pmap) {
+        const std::string pat = "\"" + pk.first + "\"";
+        size_t p = 0;
+        while ((p = abody.find(pat, p)) != std::string::npos) {
+            size_t q = p + pat.size();
+            while (q < abody.size() && (abody[q] == ' ' || abody[q] == '\t' || abody[q] == '\n' || abody[q] == '\r')) ++q;
+            if (q < abody.size() && abody[q] == ':') {
+                // Must sit at start of object OR immediately after `,` (skipping whitespace)
+                size_t prev = p;
+                while (prev > 0 && (abody[prev - 1] == ' ' || abody[prev - 1] == '\t' || abody[prev - 1] == '\n' || abody[prev - 1] == '\r')) --prev;
+                if (prev == 0 || abody[prev - 1] == ',') {
+                    anchors.push_back({p, q + 1, pk.first, pk.second});
+                    break;
+                }
+            }
+            p += pat.size();
+        }
+    }
+    if (anchors.empty()) {
+        if (trim_ascii_ws(abody).empty()) {
+            out_item.id = "call_ht_" + std::to_string(seq_id);
+            out_item.name = std::move(fn_name);
+            out_item.arguments_json = "{}";
+            return true;
+        }
+        return false;
+    }
+    std::sort(anchors.begin(), anchors.end(), [](const KeyAnchor& a, const KeyAnchor& b) {
+        return a.key_pos < b.key_pos;
+    });
+
+    // 4. Slice each parameter value between consecutive anchors & emit strict RFC-8259 JSON
+    std::ostringstream oss;
+    oss << "{";
+    for (size_t idx = 0; idx < anchors.size(); ++idx) {
+        size_t vs = anchors[idx].val_start;
+        size_t ve = (idx + 1 < anchors.size()) ? anchors[idx + 1].key_pos : abody.size();
+        while (ve > vs && (abody[ve - 1] == ' ' || abody[ve - 1] == '\t' || abody[ve - 1] == '\n' || abody[ve - 1] == '\r')) --ve;
+        if (idx + 1 < anchors.size() && ve > vs && abody[ve - 1] == ',') --ve;
+        std::string raw_val = trim_ascii_ws(abody.substr(vs, ve - vs));
+
+        if (idx > 0) oss << ",";
+        oss << "\"" << json_escape(anchors[idx].name) << "\":";
+        const bool looks_quoted = (raw_val.size() >= 2 && raw_val.front() == '"' && raw_val.back() == '"');
+        if (anchors[idx].type == "string" || looks_quoted) {
+            std::string inner = looks_quoted ? raw_val.substr(1, raw_val.size() - 2) : raw_val;
+            std::string clean = unescape_lenient_json_str_body(inner);
+            oss << "\"" << json_escape(clean) << "\"";
+        } else {
+            write_typed_arg_json(oss, raw_val, anchors[idx].type, false);
+        }
+    }
+    oss << "}";
+    std::string rebuilt = oss.str();
+    if (!is_json_literal_value(rebuilt)) return false;
+
+    out_item.id = "call_ht_" + std::to_string(seq_id);
+    out_item.name = std::move(fn_name);
+    out_item.arguments_json = std::move(rebuilt);
+    return true;
+}
+
 // Extract attribute value like name="foo" inside an XML-like opening tag slice.
 std::string extract_xml_attr(const std::string& tag, const std::string& attr_name) {
     std::string needle = attr_name + "=\"";
@@ -1054,21 +1382,22 @@ bool parse_hy41_tool_calls(const std::string& content_in,
     if (!allow_fallback_formats || !param_types || param_types->empty()) return false;
 
     // -------------------------------------------------------------------------
-    // Path 2: Drifted `<|调用|>` / `<｜调用｜>` / `< | 调用 | >` + JSON object
-    //         (e.g. `< | 调用 | >{"arguments":{...},"name":"pwsh"} < | DSML | ...`)
+    // Path 2: Drifted `<|调用|>` / `<｜调用｜>` / `< | 调用 | >` / `< ｜ 调用 ｜ >` + JSON object
+    //         (supports both strict RFC-8259 JSON and resilient declared-schema repair for unescaped shell quotes!)
     // -------------------------------------------------------------------------
     {
-        static const char* const kCallMarkers[] = {"<|调用|>", "<｜调用｜>", "< | 调用 | >"};
         size_t first_hit = std::string::npos;
         size_t pos = 0;
         while (pos < content_in.size()) {
             size_t hit = std::string::npos;
             size_t mlen = 0;
-            for (const char* m : kCallMarkers) {
-                size_t p = content_in.find(m, pos);
-                if (p != std::string::npos && (hit == std::string::npos || p < hit)) {
-                    hit = p;
-                    mlen = std::strlen(m);
+            for (size_t scan = content_in.find('<', pos); scan != std::string::npos; scan = content_in.find('<', scan + 1)) {
+                DriftedTagKind kind = DriftedTagKind::NONE;
+                size_t kl = 0;
+                if (match_drifted_tag_at(content_in, scan, kl, kind) && kind == DriftedTagKind::CALL_OPEN) {
+                    hit = scan;
+                    mlen = kl;
+                    break;
                 }
             }
             if (hit == std::string::npos) break;
@@ -1081,16 +1410,37 @@ bool parse_hy41_tool_calls(const std::string& content_in,
             }
             size_t j_end = j;
             skip_json_val(content_in, j_end);
-            if (j_end <= j + 1 || content_in[j_end - 1] != '}') {
-                if (out_truncated) *out_truncated = true;
-                break;
+            bool parsed_one = false;
+            if (j_end > j + 1 && content_in[j_end - 1] == '}') {
+                std::string obj = content_in.substr(j, j_end - j);
+                huateng::ToolCallItem tci;
+                if (parse_json_tool_call_obj(obj, param_types, tc_seq.fetch_add(1), tci)) {
+                    out_calls.push_back(std::move(tci));
+                    parsed_one = true;
+                    pos = j_end;
+                }
             }
-            std::string obj = content_in.substr(j, j_end - j);
-            huateng::ToolCallItem tci;
-            if (parse_json_tool_call_obj(obj, param_types, tc_seq.fetch_add(1), tci)) {
-                out_calls.push_back(std::move(tci));
+            if (!parsed_one) {
+                // Resilient declared-schema repair: slice up to next drifted tag (`<|DSML|`, `<|调用|>`) or end
+                size_t slice_end = content_in.size();
+                for (size_t scan = content_in.find('<', j + 1); scan != std::string::npos; scan = content_in.find('<', scan + 1)) {
+                    DriftedTagKind nk = DriftedTagKind::NONE;
+                    size_t nkl = 0;
+                    if (match_drifted_tag_at(content_in, scan, nkl, nk)) {
+                        slice_end = scan;
+                        break;
+                    }
+                }
+                std::string cand_slice = content_in.substr(j, slice_end - j);
+                huateng::ToolCallItem tci;
+                if (repair_drifted_json_tool_call_obj(cand_slice, param_types, tc_seq.fetch_add(1), tci)) {
+                    out_calls.push_back(std::move(tci));
+                    pos = slice_end;
+                } else {
+                    if (out_truncated) *out_truncated = true;
+                    break;
+                }
             }
-            pos = j_end;
         }
         if (!out_calls.empty()) {
             out_clean_content = content_in.substr(0, first_hit);
@@ -1105,37 +1455,40 @@ bool parse_hy41_tool_calls(const std::string& content_in,
     // Path 3: Drifted `<|DSML|invoke name="...">...<|DSML|parameter name="...">...</|DSML|invoke>`
     // -------------------------------------------------------------------------
     {
-        static const char* const kDsmlInvB[] = {"<|DSML|invoke", "<｜DSML｜invoke", "< | DSML | invoke"};
-        static const char* const kDsmlInvE[] = {"</|DSML|invoke>", "</｜DSML｜invoke>", "</ | DSML | invoke>"};
-        static const char* const kDsmlParB[] = {"<|DSML|parameter", "<｜DSML｜parameter", "< | DSML | parameter"};
-        static const char* const kDsmlParE[] = {"</|DSML|parameter>", "</｜DSML｜parameter>", "</ | DSML | parameter>"};
-        auto find_any = [](const std::string& s, const char* const* arr, size_t cnt, size_t from, size_t& out_len) -> size_t {
-            size_t best = std::string::npos;
-            out_len = 0;
-            for (size_t i = 0; i < cnt; ++i) {
-                size_t p = s.find(arr[i], from);
-                if (p != std::string::npos && (best == std::string::npos || p < best)) {
-                    best = p;
-                    out_len = std::strlen(arr[i]);
+        auto find_dsml_tag = [](const std::string& s, bool want_close, const char* kw, size_t from, size_t& out_end) -> size_t {
+            const size_t kw_len = std::strlen(kw);
+            for (size_t scan = s.find('<', from); scan != std::string::npos; scan = s.find('<', scan + 1)) {
+                DriftedTagKind k = DriftedTagKind::NONE;
+                size_t ml = 0;
+                if (!match_drifted_tag_at(s, scan, ml, k)) continue;
+                if (want_close && k != DriftedTagKind::DSML_CLOSE) continue;
+                if (!want_close && k != DriftedTagKind::DSML_OPEN) continue;
+                size_t p = scan + ml;
+                while (p < s.size() && (s[p] == ' ' || s[p] == '\t')) ++p;
+                if (p + kw_len <= s.size() && s.compare(p, kw_len, kw) == 0) {
+                    out_end = p + kw_len;
+                    return scan;
                 }
             }
-            return best;
+            return std::string::npos;
         };
 
         size_t first_hit = std::string::npos;
         size_t pos = 0;
         while (pos < content_in.size()) {
-            size_t mlen = 0;
-            size_t is = find_any(content_in, kDsmlInvB, 3, pos, mlen);
+            size_t tag_after = 0;
+            size_t is = find_dsml_tag(content_in, false, "invoke", pos, tag_after);
             if (is == std::string::npos) break;
             if (first_hit == std::string::npos) first_hit = is;
-            size_t gt = content_in.find('>', is + mlen);
+            size_t gt = content_in.find('>', tag_after);
             if (gt == std::string::npos) { if (out_truncated) *out_truncated = true; break; }
             std::string open_tag = content_in.substr(is, gt - is + 1);
             std::string fn_name = extract_xml_attr(open_tag, "name");
-            size_t elen = 0;
-            size_t ie = find_any(content_in, kDsmlInvE, 3, gt + 1, elen);
+            size_t close_after = 0;
+            size_t ie = find_dsml_tag(content_in, true, "invoke", gt + 1, close_after);
             if (ie == std::string::npos) { if (out_truncated) *out_truncated = true; break; }
+            size_t ie_gt = content_in.find('>', close_after);
+            if (ie_gt == std::string::npos) { if (out_truncated) *out_truncated = true; break; }
             std::string body = content_in.substr(gt + 1, ie - (gt + 1));
 
             if (is_declared_tool(param_types, fn_name)) {
@@ -1145,17 +1498,19 @@ bool parse_hy41_tool_calls(const std::string& content_in,
                 bool par_trunc = false;
                 size_t pp = 0;
                 while (pp < body.size()) {
-                    size_t plen = 0;
-                    size_t ps = find_any(body, kDsmlParB, 3, pp, plen);
+                    size_t pafter = 0;
+                    size_t ps = find_dsml_tag(body, false, "parameter", pp, pafter);
                     if (ps == std::string::npos) break;
-                    size_t pgt = body.find('>', ps + plen);
+                    size_t pgt = body.find('>', pafter);
                     if (pgt == std::string::npos) { par_trunc = true; break; }
                     std::string ptag = body.substr(ps, pgt - ps + 1);
                     std::string pname = extract_xml_attr(ptag, "name");
                     bool is_str_attr = (extract_xml_attr(ptag, "string") == "true");
-                    size_t pelen = 0;
-                    size_t pe = find_any(body, kDsmlParE, 3, pgt + 1, pelen);
+                    size_t peafter = 0;
+                    size_t pe = find_dsml_tag(body, true, "parameter", pgt + 1, peafter);
                     if (pe == std::string::npos) { par_trunc = true; break; }
+                    size_t pe_gt = body.find('>', peafter);
+                    if (pe_gt == std::string::npos) { par_trunc = true; break; }
                     std::string pval = body.substr(pgt + 1, pe - (pgt + 1));
                     if (!pname.empty()) {
                         if (!first_arg) args << ",";
@@ -1163,7 +1518,7 @@ bool parse_hy41_tool_calls(const std::string& content_in,
                         args << "\"" << json_escape(pname) << "\":";
                         write_typed_arg_json(args, pval, lookup_param_type(param_types, fn_name, pname), is_str_attr);
                     }
-                    pp = pe + pelen;
+                    pp = pe_gt + 1;
                 }
                 args << "}";
                 if (par_trunc) {
@@ -1176,16 +1531,14 @@ bool parse_hy41_tool_calls(const std::string& content_in,
                     out_calls.push_back(std::move(tci));
                 }
             }
-            pos = ie + elen;
+            pos = ie_gt + 1;
         }
         if (!out_calls.empty()) {
             size_t cut = first_hit;
             // Also strip optional outer `<|DSML|function_calls>` wrapper if immediately preceding
-            static const char* const kDsmlWrap[] = {"<|DSML|function_calls>", "<｜DSML｜function_calls>", "< | DSML | function_calls>"};
-            for (const char* w : kDsmlWrap) {
-                size_t wp = content_in.rfind(w, first_hit);
-                if (wp != std::string::npos && wp < cut) cut = wp;
-            }
+            size_t wrap_after = 0;
+            size_t wp = find_dsml_tag(content_in, false, "function_calls", 0, wrap_after);
+            if (wp != std::string::npos && wp < cut) cut = wp;
             out_clean_content = content_in.substr(0, cut);
             while (!out_clean_content.empty() && (out_clean_content.back() == '\n' || out_clean_content.back() == '\r' || out_clean_content.back() == ' ')) {
                 out_clean_content.pop_back();
@@ -1233,12 +1586,52 @@ void split_hy41_thinking(const std::string& raw, bool enable_thinking,
         size_t first_non_nl = out_content.find_first_not_of("\r\n");
         if (first_non_nl != std::string::npos) out_content = out_content.substr(first_non_nl);
     } else if (enable_thinking) {
-        // Still thinking when max_tokens was hit
-        out_reasoning = s;
-        out_content.clear();
+        // If the model emitted a real native OR drifted tool call without closing </think:opensource> first
+        // (ignoring literal prompt-template placeholders like "{function-name}"), split right before
+        // the real tool call so parse_hy41_tool_calls can emit structured tool_calls cleanly!
+        size_t real_tc_pos = std::string::npos;
+        size_t scan = 0;
+        while (scan < s.size()) {
+            size_t rel = find_tool_tag_start(s.substr(scan), nullptr, false);
+            if (rel == std::string::npos) break;
+            size_t p = scan + rel;
+            const size_t check_end = std::min(s.size(), p + 64);
+            if (s.find("{function-name}", p) < check_end || s.find("{arg-key", p) < check_end) {
+                scan = p + 12;
+                continue;
+            }
+            real_tc_pos = p;
+            break;
+        }
+        if (real_tc_pos != std::string::npos) {
+            out_reasoning = s.substr(0, real_tc_pos);
+            out_content = s.substr(real_tc_pos);
+        } else {
+            // Still thinking when max_tokens/EOS was hit
+            out_reasoning = s;
+            out_content.clear();
+        }
     } else {
         // Strip stray unclosed opening/closing think tags in no_think mode
         out_content = s;
+    }
+    // Sanitize internal `:opensource` tool-protocol markers out of reasoning_content so template
+    // self-quotes during CoT never trigger downstream DSML/raw-tag leakage alarms!
+    if (!out_reasoning.empty()) {
+        static const char* const kInternalTags[] = {
+            "<tool_calls:opensource>", "</tool_calls:opensource>",
+            "<tool_call:opensource>",  "</tool_call:opensource>",
+            "<arg_key:opensource>",    "</arg_key:opensource>",
+            "<arg_value:opensource>",  "</arg_value:opensource>",
+            "<tool_response:opensource>", "</tool_response:opensource>",
+        };
+        for (const char* tag : kInternalTags) {
+            const size_t tlen = std::strlen(tag);
+            size_t p = 0;
+            while ((p = out_reasoning.find(tag, p)) != std::string::npos) {
+                out_reasoning.erase(p, tlen);
+            }
+        }
     }
     if (!enable_thinking) {
         auto erase_all = [&](std::string& dst, const std::string& tok) {
@@ -1464,17 +1857,15 @@ std::string strip_hy41_tool_blocks(const std::string& content_in, bool include_g
         "</arg_key:opensource>", "</arg_value:opensource>",
     };
     for (const char* sc : kStrayClosers) erase_literal(sc);
-    // Truncate any drifted DSML, mixed-width spacing, generic `<functions.`, or <|调用|> tail markup
-    static const char* const kDriftTails[] = {
-        "<|DSML|", "<｜DSML｜", "< | DSML |", "< ｜DSML｜",
-        "</|DSML|", "</｜DSML｜", "</ | DSML |", "</ ｜DSML｜",
-        "<dsml:", "</dsml:",
-        "<|调用|>", "<｜调用｜>", "< | 调用 | >",
-    };
+    // Truncate any drifted DSML, mixed-width spacing, generic `<functions.`, or `<|调用|>` tail markup
     size_t cut = std::string::npos;
-    for (const char* dt : kDriftTails) {
-        size_t p = out.find(dt);
-        if (p != std::string::npos && (cut == std::string::npos || p < cut)) cut = p;
+    for (size_t pos = out.find('<'); pos != std::string::npos; pos = out.find('<', pos + 1)) {
+        DriftedTagKind dk = DriftedTagKind::NONE;
+        size_t dlen = 0;
+        if (match_drifted_tag_at(out, pos, dlen, dk)) {
+            cut = pos;
+            break;
+        }
     }
     if (include_generic_xml) {
         size_t p = out.find("<functions.");
