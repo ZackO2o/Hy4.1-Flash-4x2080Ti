@@ -395,7 +395,41 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_top512_kernel(
     if (tid == 0) { s_lo = s_min_sh[0]; s_hi = s_max_sh[0]; }
     __syncthreads();
 
-    for (int it = 0; it < 18; ++it) {
+    // 1-Pass 256-Bin SMEM Histogram Bracket: narrows [s_lo, s_hi] by 256x in a single scan,
+    // replacing 8 binary search passes (2x fewer global scans over 240K groups at 1M context!).
+    const float span = s_hi - s_lo;
+    if (span > 1e-6f) {
+        s_cnt_sh[tid] = 0;
+        __syncthreads();
+        const float inv_span = 255.0f / span;
+        for (int g = sink_g + tid; g < local_start; g += 256) {
+            float v = dsa_eff_score(scores, g, sink_g);
+            int bin = static_cast<int>((v - s_lo) * inv_span);
+            if (bin < 0) bin = 0;
+            if (bin > 255) bin = 255;
+            atomicAdd(&s_cnt_sh[bin], 1);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int32_t acc = 0;
+            int target_bin = 0;
+            for (int b = 255; b >= 0; --b) {
+                acc += s_cnt_sh[b];
+                if (acc >= want_mid) {
+                    target_bin = b;
+                    break;
+                }
+            }
+            const float step = span / 255.0f;
+            float nlo = s_lo + static_cast<float>(target_bin) * step;
+            float nhi = (target_bin < 255) ? (nlo + step) : s_hi;
+            s_lo = nlo;
+            s_hi = nhi;
+        }
+        __syncthreads();
+    }
+
+    for (int it = 0; it < 10; ++it) {
         float mid = 0.5f * (s_lo + s_hi);
         int32_t cnt = 0;
         for (int g = sink_g + tid; g < local_start; g += 256) {
@@ -534,7 +568,41 @@ __global__ void __launch_bounds__(256) dsa_prefill_select_hist_kernel(
     if (tid == 0) { s_lo = s_min_sh[0]; s_hi = s_max_sh[0]; }
     __syncthreads();
 
-    for (int it = 0; it < 18; ++it) {
+    // 1-Pass 256-Bin SMEM Histogram Bracket: narrows [s_lo, s_hi] by 256x in a single scan,
+    // replacing 8 binary search passes (2x fewer global scans over 240K groups at 1M context!).
+    const float span = s_hi - s_lo;
+    if (span > 1e-6f) {
+        s_cnt_sh[tid] = 0;
+        __syncthreads();
+        const float inv_span = 255.0f / span;
+        for (int g = sink_g + tid; g < local_start; g += 256) {
+            float v = dsa_eff_score(scores, g, sink_g);
+            int bin = static_cast<int>((v - s_lo) * inv_span);
+            if (bin < 0) bin = 0;
+            if (bin > 255) bin = 255;
+            atomicAdd(&s_cnt_sh[bin], 1);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int32_t acc = 0;
+            int target_bin = 0;
+            for (int b = 255; b >= 0; --b) {
+                acc += s_cnt_sh[b];
+                if (acc >= want_mid_g) {
+                    target_bin = b;
+                    break;
+                }
+            }
+            const float step = span / 255.0f;
+            float nlo = s_lo + static_cast<float>(target_bin) * step;
+            float nhi = (target_bin < 255) ? (nlo + step) : s_hi;
+            s_lo = nlo;
+            s_hi = nhi;
+        }
+        __syncthreads();
+    }
+
+    for (int it = 0; it < 10; ++it) {
         float mid = 0.5f * (s_lo + s_hi);
         int32_t cnt = 0;
         for (int g = sink_g + tid; g < local_start; g += 256) {
@@ -1065,7 +1133,8 @@ int32_t launch_dsa_prefill_gather_kv(
     const float* d_cpu_group_gate_opt,
     void* d_hot_vram_i8_dst_opt,
     int32_t hot_target_len,
-    int32_t* d_out_hot_sel_toks_opt) {
+    int32_t* d_out_hot_sel_toks_opt,
+    bool full_12_probes) {
     const int32_t hist_groups = min(max_groups, chunk_pos >> 2);
     const int32_t rem_tail = chunk_pos - (hist_groups << 2);
     const int32_t sink_g = 16;   // first 64 sink tokens
@@ -1095,12 +1164,19 @@ int32_t launch_dsa_prefill_gather_kv(
         for (int32_t k = 0; k < n_probes; ++k) if (probe_idx[k] == idx) return;
         if (n_probes < 12) probe_idx[n_probes++] = idx;
     };
-    const int32_t tail_offs[8] = {1, 3, 6, 10, 15, 22, 32, 44};
-    for (int32_t t = 0; t < 8; ++t) {
-        if (M >= tail_offs[t]) push_unique(M - tail_offs[t]);
-    }
-    for (int32_t b = 0; b < 4; ++b) {
-        push_unique((M > 1) ? ((b * (M - 1)) / 3) : 0);
+    if (full_12_probes) {
+        const int32_t tail_offs[8] = {1, 3, 6, 10, 15, 22, 32, 44};
+        for (int32_t t = 0; t < 8; ++t) {
+            if (M >= tail_offs[t]) push_unique(M - tail_offs[t]);
+        }
+        for (int32_t b = 0; b < 4; ++b) {
+            push_unique((M > 1) ? ((b * (M - 1)) / 3) : 0);
+        }
+    } else {
+        // Intermediate document-ingestion chunks (>2 chunks before query): 4 spaced probes (3x faster TC sweep!)
+        for (int32_t b = 0; b < 4; ++b) {
+            push_unique((M > 1) ? ((b * (M - 1)) / 3) : 0);
+        }
     }
     for (int32_t p = 0; p < n_probes; ++p) {
         const int32_t m_idx = probe_idx[p];
@@ -1116,13 +1192,13 @@ int32_t launch_dsa_prefill_gather_kv(
             q_buf, hw_buf, q_probes_f16 + static_cast<size_t>(p) * 2048, hw_probes_n + p * 16);
     }
 
-    // Single-Pass 12-Probe SM75 Tensor Core Indexer (1x PCIe read vs 12x!)
+    // Single-Pass P-Probe SM75 Tensor Core Indexer (1x PCIe read!)
     dsa_indexer_score_probes_1pass_tc_kernel<<<(hist_groups + 31) / 32, 128, 0, stream>>>(
         q_probes_f16, hw_probes_n, indexer_k_uva, sc_buf, n_probes, hist_groups);
 
-    // Multi-Scale Window-Integral + Flanking Ambient + CPU Noise/Anchor Gate (<0.03 ms!)
+    // Multi-Scale Window-Integral + Flanking Ambient + CPU Noise/Anchor Gate on final query chunks!
     const float* score_for_sel = sc_buf;
-    if (hist_groups <= 262144) {
+    if (full_12_probes && hist_groups <= 262144) {
         dsa_window_flank_score_kernel<<<(hist_groups + 255) / 256, 256, 0, stream>>>(
             sc_buf, d_cpu_group_gate_opt, eff_sc_buf, hist_groups, sink_g);
         score_for_sel = eff_sc_buf;

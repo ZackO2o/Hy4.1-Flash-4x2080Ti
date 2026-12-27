@@ -366,7 +366,7 @@ int main(int argc, char** argv) {
                 auto uptime_s = std::chrono::duration_cast<std::chrono::seconds>(
                     std::chrono::steady_clock::now() - server_start_tp).count();
                 std::ostringstream oss;
-                oss << "{\"status\":\"ok\",\"engine\":\"HuaTeng\",\"version\":\"1.0.1\""
+                oss << "{\"status\":\"ok\",\"engine\":\"HuaTeng\",\"version\":\"1.1.0\""
                     << ",\"engram_63b\":" << (tp4.engram_loaded() ? "true" : "false")
                     << ",\"fp16_master_router\":true,\"hybrid_kv_i8\":true,\"json_schema_fsm\":true"
                     << ",\"anthropic_messages\":true,\"responses_api\":true,\"swarm_fanout\":true"
@@ -714,11 +714,12 @@ int main(int argc, char** argv) {
                 pr.eff_unc = tp4.resolve_uncensor(pr.req_unc);
                 pr.sel = huateng::AdapterManager::parse_model_spec(pr.req_model);
                 pr.formatted = huateng::TokenSampler::format_hy41_messages(msgs, pr.enable_thinking, tool_defs);
-                // Avoid double BPE tokenization on medium (32 KB..2.5 MB) prompts; for small (<32 KB)
-                // OR very large (>=2.5 MB, potentially >1M tokens!) prompts, check exact token count
-                // BEFORE emitting any HTTP 200 SSE headers so >1M prompts strictly return HTTP 400!
+                // Avoid double BPE tokenization on ALL prompts: for small (<32 KB) OR very large (>=2.5 MB,
+                // potentially >1M tokens!), encode ONCE, enforce exact >1M HTTP 400 rejection BEFORE SSE headers,
+                // and forward `pre_encoded_ids` directly into the engine so 1M prompts are NEVER encoded twice!
                 if (pr.formatted.size() < 32768 || pr.formatted.size() >= 2500000ULL) {
-                    pr.prompt_toks = static_cast<int32_t>(tp4.tokenizer().encode(pr.formatted, false).size());
+                    pr.req_sp.pre_encoded_ids = tp4.tokenizer().encode(pr.formatted, false);
+                    pr.prompt_toks = static_cast<int32_t>(pr.req_sp.pre_encoded_ids.size());
                     if (pr.prompt_toks >= tp4.max_context_tokens() - 2) {
                         pr.valid = false;
                         pr.err_msg = "Prompt length (" + std::to_string(pr.prompt_toks) +

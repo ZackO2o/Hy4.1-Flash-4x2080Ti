@@ -10,14 +10,14 @@
 
 <br/><br/>
 
-# HuaTeng (`v1.0.1`)
+# HuaTeng (`v1.1.0`)
 
 ### **4 张 2018 年魔改 2080 Ti 22GB，硬刚 63.5B 满血多模态 MoE + 1M 上下文 + 峰值 504 tok/s！**
 
 *100% 原创纯血 C++20 / CUDA SM75 推理引擎，专为 `Tencent-Hunyuan/Hy4.1-flash-INT4` 从零打造。零 Python、零 PyTorch、零寄存器溢出、无损精度（TVD = 0）。*
 
 <p>
-  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.0.1"><img src="https://img.shields.io/badge/正式发行-v1.0.1-00e5ff?style=for-the-badge" alt="Release v1.0.1"/></a>
+  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.1.0"><img src="https://img.shields.io/badge/正式发行-v1.1.0-00e5ff?style=for-the-badge" alt="Release v1.1.0"/></a>
   <img src="https://img.shields.io/badge/CUDA-SM75_图灵架构-10d994?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA SM75"/>
   <img src="https://img.shields.io/badge/内核审计-0_Spills_|_0_警告-3898ff?style=for-the-badge" alt="0 Spills"/>
   <img src="https://img.shields.io/badge/投机校验-TVD%3D0_数学无损-a878ff?style=for-the-badge" alt="TVD=0 Lossless"/>
@@ -70,7 +70,8 @@
 | **12.5K UVA Prefill** | **`4,988 tok/s`** | 峰值吞吐，NUMA 绑定零拷贝 |
 | **26K 三针大海捞针（`pt=26,081`）** | **`4,910 tok/s`** Prefill · **`98.0 tok/s`** Decode | **3/3 精确命中** · Tier-3 内存热恢复仅 **`441 ms`** |
 | **52K 跨引用三针（`pt=52,080`）** | **`~4,900 tok/s`** Prefill | **3/3 精确命中** · Tier-3 热恢复 **`475 ms`** |
-| **1M RULER（`960,112` tokens）** | **3/3 全中（`304.2 s`）** | 24.9K / 35.3K / 99.4K / 132K 全 **5/5** · Tier-2 UVA + 12/12 DSA 稀疏索引 |
+| **142.5K 三针 RULER（`pt=142,577`）** | **`4,983.9 tok/s`** Prefill · **`87.6 tok/s`** Decode | **3/3 全中** · NVLink 主从 DSA 广播 + 异步 Engram（较 v1.0 **提速 +23%**） |
+| **1.04M 三针 RULER（`pt=1,042,578`）** | **`4,016.8 tok/s`** Prefill（`302.15 s` 端到端） | **3/3 全中** · 4 线程并行 UVA + 跨 PCIe 流量减半 + 256-Bin 直方图选优 |
 | **错峰 C=4（1.5K 提示词，150ms 间隔）** | **`401 ms` TTFT** · **`2,185 ms` 总耗时** | 独立 `sched_thread_` 消除 HTTP 线程劫持（**提速 7.7×**） |
 | **8 并发突发（C=8）** | **`311 – 331 tok/s`** 聚合 | 单用户约 **`39 – 41 tok/s`** |
 | **16 并发突发（C=16）** | **`348 – 432 tok/s`** 聚合 | 单用户约 **`22 – 27 tok/s`** · 跨 PCIe 触发 Group-128 INT8 2× 压缩通信 |

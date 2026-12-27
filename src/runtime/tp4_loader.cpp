@@ -917,6 +917,8 @@ Status Tp4PrefillScratch::allocate(int32_t gpu_id, int32_t m_max) {
     if (!ev_comp1)    cudaEventCreateWithFlags(&ev_comp1, cudaEventDisableTiming);
     if (!ev_ar0)      cudaEventCreateWithFlags(&ev_ar0, cudaEventDisableTiming);
     if (!ev_ar1)      cudaEventCreateWithFlags(&ev_ar1, cudaEventDisableTiming);
+    if (!ev_dsa_rdy)  cudaEventCreateWithFlags(&ev_dsa_rdy, cudaEventDisableTiming);
+    if (!ev_dsa_done) cudaEventCreateWithFlags(&ev_dsa_done, cudaEventDisableTiming);
     return Status::OK();
 }
 
@@ -927,6 +929,8 @@ void Tp4PrefillScratch::free_all(int32_t gpu_id) {
     if (ev_comp1)    { cudaEventDestroy(ev_comp1);     ev_comp1 = nullptr; }
     if (ev_ar0)      { cudaEventDestroy(ev_ar0);       ev_ar0 = nullptr; }
     if (ev_ar1)      { cudaEventDestroy(ev_ar1);       ev_ar1 = nullptr; }
+    if (ev_dsa_rdy)  { cudaEventDestroy(ev_dsa_rdy);   ev_dsa_rdy = nullptr; }
+    if (ev_dsa_done) { cudaEventDestroy(ev_dsa_done);  ev_dsa_done = nullptr; }
     auto fr = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
     fr(d_tok_ids); fr(d_mm_pos); fr(streams_M4D); fr(h_post_M4); fr(normed_MD); fr(x_i8_MD); fr(x_scales_M);
     fr(branch_out_MD); fr(q_a_fp32); q_a_fp16 = nullptr; fr(kv_a_fp32); fr(q_buf); fr(q_lat);
@@ -2336,10 +2340,18 @@ void Hy41Tp4Runner::trim_uva_pool_if_grown() {
     }
     evict_batch_graphs(0);
     evict_verify_graphs(0);
+    std::array<Status, kRanks> tsts;
+    std::vector<std::thread> t_ths;
+    t_ths.reserve(kRanks);
     for (int r = 0; r < kRanks; ++r) {
-        Status tst = kv_caches_[r]->trim_uva_pool(cfg_, r, kInitUvaSeqLen);
-        if (!tst) {
-            std::fprintf(stderr, "[HuaTeng SSD-TRIM] Rank %d trim warn: %s\n", r, tst.message.c_str());
+        t_ths.emplace_back([&, r]() {
+            tsts[r] = kv_caches_[r]->trim_uva_pool(cfg_, r, kInitUvaSeqLen);
+        });
+    }
+    for (auto& th : t_ths) th.join();
+    for (int r = 0; r < kRanks; ++r) {
+        if (!tsts[r]) {
+            std::fprintf(stderr, "[HuaTeng SSD-TRIM] Rank %d trim warn: %s\n", r, tsts[r].message.c_str());
         }
     }
     std::printf("[HuaTeng SSD-TRIM] Reclaimed Tier-2 UVA pool: %dK -> %dK tokens (pinned DDR4 + GPU MMU freed)\n",

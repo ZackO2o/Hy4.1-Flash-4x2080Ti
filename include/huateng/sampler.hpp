@@ -60,6 +60,8 @@ struct SamplingParams {
     bool allow_prefix_pin = false;
     // OpenAI Predicted Outputs (`"prediction": {"type":"content","content":"..."}`)
     std::string prediction_text;
+    // Optional pre-encoded prompt token IDs (avoids double BPE tokenization on 1M prompts!)
+    std::vector<int32_t> pre_encoded_ids;
 };
 
 class TokenSampler {
@@ -87,6 +89,10 @@ public:
     //     and BPE pseudo-XML tool openings (`<tool_call`, `<function_calls`, `<functions.`) without touching HTML/SVG/C++.
     //   - When enable_thinking=false: masks stray `<think:opensource>` (120029) and `</think:opensource>` (120030)
     //     so suppressed tool-tag fallbacks never bounce into repeated `</think:opensource>` loops.
+    static inline bool is_native_tool_token(int32_t tid) {
+        return (tid >= 120033 && tid <= 120038) || (tid >= 120040 && tid <= 120043);
+    }
+
     static inline bool is_suppressed_special_token(int32_t tid,
                                                    bool suppress_tools,
                                                    bool enable_thinking,
@@ -94,7 +100,7 @@ public:
                                                    size_t n_prev) {
         if (!enable_thinking && (tid == 120029 || tid == 120030)) return true;
         if (!suppress_tools) return false;
-        if ((tid >= 120033 && tid <= 120038) || (tid >= 120040 && tid <= 120043)) return true;
+        if (is_native_tool_token(tid)) return true;
         if (prev_toks && n_prev >= 1) {
             const int32_t p1 = prev_toks[n_prev - 1];
             // '<' (27) + 'functions' (47807) -> blocks `<functions.pwsh>`

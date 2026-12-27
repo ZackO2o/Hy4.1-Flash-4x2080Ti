@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <thread>
 #include <unistd.h>
 
@@ -1011,6 +1012,8 @@ void Hy41Tp4Runner::verify_block_tp4(const std::vector<int32_t>& block_tokens, i
                 np = 1;
             }
             if (TokenSampler::is_suppressed_special_token(best_i, suppress_tools, enable_think, prev2, np)) {
+                const bool avoid_eos = (suppress_tools && TokenSampler::is_native_tool_token(best_i) &&
+                                        (!history_opt || history_opt->size() < 64));
                 float fb_v = -1e30f;
                 int32_t fb_i = best_i;
                 for (int r = 0; r < kRanks; ++r) {
@@ -1018,6 +1021,7 @@ void Hy41Tp4Runner::verify_block_tp4(const std::vector<int32_t>& block_tokens, i
                         const int32_t tid = h_spec_state_->top64_idx[r][m][j];
                         const float val = h_spec_state_->top64_val[r][m][j];
                         if (tid >= 0 && std::isfinite(val) && val > fb_v &&
+                            !(avoid_eos && tid == cfg_.eos_token_id) &&
                             !TokenSampler::is_suppressed_special_token(tid, suppress_tools, enable_think, prev2, np)) {
                             fb_v = val;
                             fb_i = tid;
@@ -1700,6 +1704,8 @@ void Hy41Tp4Runner::verify_tree_tp4(const SpecTree& tree, int32_t start_pos,
                 np = 1;
             }
             if (TokenSampler::is_suppressed_special_token(best_i, suppress_tools, enable_think, prev2, np)) {
+                const bool avoid_eos = (suppress_tools && TokenSampler::is_native_tool_token(best_i) &&
+                                        (!history_opt || history_opt->size() < 64));
                 float fb_v = -1e30f;
                 int32_t fb_i = best_i;
                 for (int r = 0; r < kRanks; ++r) {
@@ -1707,6 +1713,7 @@ void Hy41Tp4Runner::verify_tree_tp4(const SpecTree& tree, int32_t start_pos,
                         const int32_t tid = h_spec_state_->top64_idx[r][m][j];
                         const float val = h_spec_state_->top64_val[r][m][j];
                         if (tid >= 0 && std::isfinite(val) && val > fb_v &&
+                            !(avoid_eos && tid == cfg_.eos_token_id) &&
                             !TokenSampler::is_suppressed_special_token(tid, suppress_tools, enable_think, prev2, np)) {
                             fb_v = val;
                             fb_i = tid;
@@ -2245,7 +2252,9 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
     const bool eff_unc = resolve_uncensor(uncensor_override);
     set_uncensor_runtime_flag(eff_unc);
 
-    auto ids = tokenizer_.encode(prompt, false);
+    std::vector<int32_t> ids = !sp.pre_encoded_ids.empty()
+        ? sp.pre_encoded_ids
+        : tokenizer_.encode(prompt, false);
     if (ids.empty()) return Status::Error("Empty tokenized prompt");
 
     // Tier-1 VRAM (<= 8K, 0 overhead) + Lazy Tier-2 NUMA Pinned Host UVA (8K -> 1M, 0 extra VRAM).
@@ -2344,14 +2353,25 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
             evict_batch_graphs(0);
             evict_verify_graphs(0);
         }
+        ensure_salience_mapped_buffers();
+        // Overlap CPU salience scan with 4-thread parallel NUMA Pinned UVA allocation (3-4x faster 1M setup!)
+        auto sal_fut = std::async(std::launch::async, [&]() {
+            return analyze_prompt_salience_cpu(ids, tokenizer_, 262144);
+        });
+        std::array<Status, kRanks> usts;
+        std::vector<std::thread> u_ths;
+        u_ths.reserve(kRanks);
         for (int r = 0; r < kRanks; ++r) {
-            Status ust = kv_caches_[r]->ensure_uva_pool(cfg_, r, target_uva);
-            if (!ust) return ust;
+            u_ths.emplace_back([&, r]() {
+                usts[r] = kv_caches_[r]->ensure_uva_pool(cfg_, r, target_uva);
+            });
+        }
+        for (auto& th : u_ths) th.join();
+        last_salience_prof_ = sal_fut.get();
+        for (int r = 0; r < kRanks; ++r) {
+            if (!usts[r]) return usts[r];
         }
         use_uva_kv_ = true;
-        // Zero-VRAM CPU O(L) Salience + Sustained-Noise + Whole-Symbol Anchor Pre-Scanner!
-        ensure_salience_mapped_buffers();
-        last_salience_prof_ = analyze_prompt_salience_cpu(ids, tokenizer_, 262144);
         if (h_cpu_salience_gate_ && !last_salience_prof_.group_gate.empty()) {
             cpu_salience_groups_ = static_cast<int32_t>(std::min<size_t>(262144, last_salience_prof_.group_gate.size()));
             std::memcpy(h_cpu_salience_gate_, last_salience_prof_.group_gate.data(),

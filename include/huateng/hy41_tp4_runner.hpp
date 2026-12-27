@@ -247,8 +247,10 @@ struct Tp4PrefillScratch {
     cudaStream_t comm_stream = nullptr;
     cudaEvent_t  ev_comp0 = nullptr;
     cudaEvent_t  ev_comp1 = nullptr;
-    cudaEvent_t  ev_ar0   = nullptr;
-    cudaEvent_t  ev_ar1   = nullptr;
+    cudaEvent_t  ev_ar0      = nullptr;
+    cudaEvent_t  ev_ar1      = nullptr;
+    cudaEvent_t  ev_dsa_rdy  = nullptr;
+    cudaEvent_t  ev_dsa_done = nullptr;
 
     Status allocate(int32_t gpu_id, int32_t m_max);
     void free_all(int32_t gpu_id);

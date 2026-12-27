@@ -146,8 +146,23 @@ int32_t TokenSampler::sample_top256_coupled_gumbel(
     if (params.suppress_tool_tags || !params.enable_thinking) {
         const int32_t* hptr = history.empty() ? nullptr : history.data();
         const size_t hsz = history.size();
+        // If top-1 before suppression was a native tool call while still early (<64 tok), also suppress
+        // premature EOS (120025) on this step so the model doesn't stop mid-sentence after ":".
+        bool raw_top_was_tool = false;
+        if (params.suppress_tool_tags && hsz < 64) {
+            float mx_v = -1e30f;
+            int32_t mx_id = -1;
+            for (int32_t i = 0; i < count; ++i) {
+                if (cands[i].second >= 0 && std::isfinite(cands[i].first) && cands[i].first > mx_v) {
+                    mx_v = cands[i].first;
+                    mx_id = cands[i].second;
+                }
+            }
+            raw_top_was_tool = is_native_tool_token(mx_id);
+        }
         for (int32_t i = 0; i < count; ++i) {
-            if (is_suppressed_special_token(cands[i].second, params.suppress_tool_tags, params.enable_thinking, hptr, hsz)) {
+            if (is_suppressed_special_token(cands[i].second, params.suppress_tool_tags, params.enable_thinking, hptr, hsz) ||
+                (raw_top_was_tool && cands[i].second == 120025)) {
                 cands[i].first = -1e30f;
             }
         }
