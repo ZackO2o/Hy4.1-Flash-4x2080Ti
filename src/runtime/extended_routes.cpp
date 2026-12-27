@@ -451,8 +451,8 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
                                    parse_hy41_tool_calls(content_str, clean_content, parsed_calls,
                                                          &tool_param_types, &tc_truncated, true);
             if (has_calls) content_str = clean_content;
-            else if (tc_truncated || tool_defs.empty() || find_tool_tag_start(content_str) != std::string::npos) {
-                content_str = strip_hy41_tool_blocks(content_str);
+            else if (tc_truncated || tool_defs.empty() || find_tool_tag_start(content_str, nullptr, tool_defs.empty()) != std::string::npos) {
+                content_str = strip_hy41_tool_blocks(content_str, tool_defs.empty());
             }
 
             const std::string msg_id = "msg_ht_" + std::to_string(req_id_seq.fetch_add(1, std::memory_order_relaxed));
@@ -645,7 +645,7 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
             }
             std::string reasoning_str, content_str;
             split_hy41_thinking(reply, false, reasoning_str, content_str);
-            content_str = strip_hy41_tool_blocks(content_str);
+            content_str = strip_hy41_tool_blocks(content_str, true);
 
             const int64_t now_ts = std::chrono::duration_cast<std::chrono::seconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count();

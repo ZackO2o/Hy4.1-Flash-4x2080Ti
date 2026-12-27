@@ -403,17 +403,31 @@ static const char* const kToolOpenMarkers[] = {
     "<dsml:",
 };
 
+static const char* const kGenericXmlToolMarkers[] = {
+    "<tool_call>",
+    "<tool_calls>",
+    "<function_calls>",
+    "<functions.",
+};
+
 } // namespace
 
-size_t find_tool_tag_start(const std::string& s, size_t* out_match_len) {
+size_t find_tool_tag_start(const std::string& s, size_t* out_match_len, bool include_generic_xml) {
     size_t best = std::string::npos;
     size_t best_len = 0;
-    for (const char* m : kToolOpenMarkers) {
-        size_t pos = s.find(m);
-        if (pos != std::string::npos && (best == std::string::npos || pos < best)) {
-            best = pos;
-            best_len = std::strlen(m);
+    auto scan = [&](const char* const* arr, size_t n) {
+        for (size_t k = 0; k < n; ++k) {
+            const char* m = arr[k];
+            size_t pos = s.find(m);
+            if (pos != std::string::npos && (best == std::string::npos || pos < best)) {
+                best = pos;
+                best_len = std::strlen(m);
+            }
         }
+    };
+    scan(kToolOpenMarkers, sizeof(kToolOpenMarkers) / sizeof(kToolOpenMarkers[0]));
+    if (include_generic_xml) {
+        scan(kGenericXmlToolMarkers, sizeof(kGenericXmlToolMarkers) / sizeof(kGenericXmlToolMarkers[0]));
     }
     if (out_match_len) *out_match_len = best_len;
     return best;
@@ -421,7 +435,7 @@ size_t find_tool_tag_start(const std::string& s, size_t* out_match_len) {
 
 // Returns earliest tail offset in `s` that is a proper prefix of any tool-call opening marker
 // (or `s.size()` if no tail prefix matches), enabling zero-leak SSE holdback with 0 latency on normal prose.
-size_t tool_tag_prefix_holdback_pos(const std::string& s) {
+size_t tool_tag_prefix_holdback_pos(const std::string& s, bool include_generic_xml) {
     if (s.empty()) return 0;
     constexpr size_t kMaxMarkerLen = 24;
     const size_t scan_from = (s.size() > kMaxMarkerLen) ? (s.size() - kMaxMarkerLen) : 0;
@@ -432,6 +446,14 @@ size_t tool_tag_prefix_holdback_pos(const std::string& s) {
             const size_t mlen = std::strlen(m);
             if (rem < mlen && s.compare(i, rem, m, rem) == 0) {
                 return i;
+            }
+        }
+        if (include_generic_xml) {
+            for (const char* m : kGenericXmlToolMarkers) {
+                const size_t mlen = std::strlen(m);
+                if (rem < mlen && s.compare(i, rem, m, rem) == 0) {
+                    return i;
+                }
             }
         }
     }
@@ -1215,8 +1237,16 @@ void split_hy41_thinking(const std::string& raw, bool enable_thinking,
         out_reasoning = s;
         out_content.clear();
     } else {
-        // Strip stray unclosed opening tag in no_think mode
+        // Strip stray unclosed opening/closing think tags in no_think mode
         out_content = s;
+    }
+    if (!enable_thinking) {
+        auto erase_all = [&](std::string& dst, const std::string& tok) {
+            size_t p = 0;
+            while ((p = dst.find(tok, p)) != std::string::npos) dst.erase(p, tok.size());
+        };
+        erase_all(out_content, kThinkB);
+        erase_all(out_content, kThinkE);
     }
 }
 
@@ -1396,8 +1426,8 @@ bool load_image_from_url_or_path(const std::string& url, std::vector<float>& out
 }
 
 
-std::string strip_hy41_tool_blocks(const std::string& content_in) {
-    // Zero-leak tool-call & drifted-markup suppressor (cleans native, stray arg, and DSML/调用 tails).
+std::string strip_hy41_tool_blocks(const std::string& content_in, bool include_generic_xml) {
+    // Zero-leak tool-call & drifted-markup suppressor (cleans native, stray arg, generic XML, and DSML/调用 tails).
     std::string out = content_in;
     auto erase_pair = [&](const std::string& open_t, const std::string& close_t) {
         while (true) {
@@ -1420,12 +1450,21 @@ std::string strip_hy41_tool_blocks(const std::string& content_in) {
     erase_pair("<tool_call:opensource>", "</tool_call:opensource>");
     erase_pair("<arg_key:opensource>", "</arg_key:opensource>");
     erase_pair("<arg_value:opensource>", "</arg_value:opensource>");
+    if (include_generic_xml) {
+        erase_pair("<tool_calls>", "</tool_calls>");
+        erase_pair("<tool_call>", "</tool_call>");
+        erase_pair("<function_calls>", "</function_calls>");
+        static const char* const kGenClosers[] = {
+            "</tool_calls>", "</tool_call>", "</function_calls>",
+        };
+        for (const char* sc : kGenClosers) erase_literal(sc);
+    }
     static const char* const kStrayClosers[] = {
         "</tool_calls:opensource>", "</tool_call:opensource>",
         "</arg_key:opensource>", "</arg_value:opensource>",
     };
     for (const char* sc : kStrayClosers) erase_literal(sc);
-    // Truncate any drifted DSML, mixed-width spacing, or <|调用|> tail markup
+    // Truncate any drifted DSML, mixed-width spacing, generic `<functions.`, or <|调用|> tail markup
     static const char* const kDriftTails[] = {
         "<|DSML|", "<｜DSML｜", "< | DSML |", "< ｜DSML｜",
         "</|DSML|", "</｜DSML｜", "</ | DSML |", "</ ｜DSML｜",
@@ -1435,6 +1474,10 @@ std::string strip_hy41_tool_blocks(const std::string& content_in) {
     size_t cut = std::string::npos;
     for (const char* dt : kDriftTails) {
         size_t p = out.find(dt);
+        if (p != std::string::npos && (cut == std::string::npos || p < cut)) cut = p;
+    }
+    if (include_generic_xml) {
+        size_t p = out.find("<functions.");
         if (p != std::string::npos && (cut == std::string::npos || p < cut)) cut = p;
     }
     if (cut != std::string::npos) out.erase(cut);

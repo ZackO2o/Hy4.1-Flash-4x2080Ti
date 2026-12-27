@@ -82,6 +82,33 @@ public:
         const SamplingParams& params,
         int32_t abs_pos);
 
+    // O(1) logit-level special-tag suppressor:
+    //   - When suppress_tool_tags=true: masks Hy4.1 native tool special tokens (120033..120038, 120040..120043)
+    //     and BPE pseudo-XML tool openings (`<tool_call`, `<function_calls`, `<functions.`) without touching HTML/SVG/C++.
+    //   - When enable_thinking=false: masks stray `<think:opensource>` (120029) and `</think:opensource>` (120030)
+    //     so suppressed tool-tag fallbacks never bounce into repeated `</think:opensource>` loops.
+    static inline bool is_suppressed_special_token(int32_t tid,
+                                                   bool suppress_tools,
+                                                   bool enable_thinking,
+                                                   const int32_t* prev_toks,
+                                                   size_t n_prev) {
+        if (!enable_thinking && (tid == 120029 || tid == 120030)) return true;
+        if (!suppress_tools) return false;
+        if ((tid >= 120033 && tid <= 120038) || (tid >= 120040 && tid <= 120043)) return true;
+        if (prev_toks && n_prev >= 1) {
+            const int32_t p1 = prev_toks[n_prev - 1];
+            // '<' (27) + 'functions' (47807) -> blocks `<functions.pwsh>`
+            if (p1 == 27 && tid == 47807) return true;
+            if (n_prev >= 2) {
+                const int32_t p2 = prev_toks[n_prev - 2];
+                // '<' (27) + 'tool' (23441) + '_call' (48304) -> blocks `<tool_call>` / `<tool_calls>`
+                // '<' (27) + 'function' (6703) + '_call' (48304) -> blocks `<function_calls>`
+                if (p2 == 27 && (p1 == 23441 || p1 == 6703) && tid == 48304) return true;
+            }
+        }
+        return false;
+    }
+
     // Formats single-turn user/system messages into Hy4.1-flash chat prompt template
     static std::string format_hy41_chat(const std::string& system_prompt,
                                         const std::string& user_message,

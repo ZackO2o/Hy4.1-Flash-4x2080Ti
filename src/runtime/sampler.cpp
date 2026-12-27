@@ -26,6 +26,23 @@ int32_t TokenSampler::sample(std::vector<float>& logits,
         }
     }
 
+    // 1b. Zero-leak logit-level special-tag suppression (no-tools + no-think)
+    if (params.suppress_tool_tags || !params.enable_thinking) {
+        const int32_t* hptr = history.empty() ? nullptr : history.data();
+        const size_t hsz = history.size();
+        if (!params.enable_thinking) {
+            if (120029 < V) logits[120029] = -1e9f;
+            if (120030 < V) logits[120030] = -1e9f;
+        }
+        if (params.suppress_tool_tags) {
+            for (int32_t id = 120033; id <= 120043 && id < V; ++id) {
+                if (id != 120039) logits[id] = -1e9f;
+            }
+            if (is_suppressed_special_token(47807, true, params.enable_thinking, hptr, hsz) && 47807 < V) logits[47807] = -1e9f;
+            if (is_suppressed_special_token(48304, true, params.enable_thinking, hptr, hsz) && 48304 < V) logits[48304] = -1e9f;
+        }
+    }
+
     // 2. Greedy fast path
     if (params.greedy || params.temperature <= 1e-5f) {
         int32_t best = 0;
@@ -121,6 +138,17 @@ int32_t TokenSampler::sample_top256_coupled_gumbel(
                     else                       cands[i].first *= params.repetition_penalty;
                     break;
                 }
+            }
+        }
+    }
+
+    // 1b. Zero-leak logit-level special-tag suppression (no-tools + no-think)
+    if (params.suppress_tool_tags || !params.enable_thinking) {
+        const int32_t* hptr = history.empty() ? nullptr : history.data();
+        const size_t hsz = history.size();
+        for (int32_t i = 0; i < count; ++i) {
+            if (is_suppressed_special_token(cands[i].second, params.suppress_tool_tags, params.enable_thinking, hptr, hsz)) {
+                cands[i].first = -1e30f;
             }
         }
     }

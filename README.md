@@ -10,14 +10,14 @@
 
 <br/><br/>
 
-# HuaTeng (`v1.0.0`)
+# HuaTeng (`v1.0.1`)
 
 ### **63.5B MoE + 118 GiB DDR4 Engram · 1M Context · Native Vision · Up to 504 tok/s — on 4× Modded RTX 2080 Ti 22GB**
 
 *100% Clean-Room Native C++20 & CUDA SM75 Inference Engine for `Tencent-Hunyuan/Hy4.1-flash-INT4`. Zero Python. Zero PyTorch. Zero Register Spills.*
 
 <p>
-  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/Release-v1.0.0-00e5ff?style=for-the-badge" alt="Release v1.0.0"/></a>
+  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.0.1"><img src="https://img.shields.io/badge/Release-v1.0.1-00e5ff?style=for-the-badge" alt="Release v1.0.1"/></a>
   <img src="https://img.shields.io/badge/CUDA-SM75_Turing-10d994?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA SM75"/>
   <img src="https://img.shields.io/badge/Kernel_Audit-0_Spills_|_0_Warns-3898ff?style=for-the-badge" alt="0 Spills"/>
   <img src="https://img.shields.io/badge/Spec_Verify-TVD%3D0_Lossless-a878ff?style=for-the-badge" alt="TVD=0 Lossless"/>
@@ -68,7 +68,7 @@ Everyone told you **2018 Turing GPUs are obsolete** for frontier MoE models with
 | **12.5K UVA Prefill** | **`4,988 tok/s`** | Peak sustained W4A8 + NUMA UVA throughput |
 | **26K 3-Needle Multi-Pos (`pt=26,081`)** | **`4,910 tok/s`** prefill · **`98.0 tok/s`** decode | **3 / 3 Exact** · `441 ms` warm Tier-3 DDR4 restore |
 | **52K 3-Needle Cross-Ref (`pt=52,080`)** | **`~4,900 tok/s`** prefill | **3 / 3 Exact** · `475 ms` warm Tier-3 restore |
-| **1M Context (`1,048,576` tokens)** | **Supported Natively** | Tier-2 NUMA UVA + 12/12 DSA Indexer + Eviction-Bloom |
+| **1M RULER (`960,112` tokens)** | **3 / 3 Exact (`304.2 s`)** | Plus 24.9K / 35.3K / 99.4K / 132K all **5 / 5** · Tier-2 UVA + 12/12 DSA Indexer |
 | **Staggered C=4 (1.5K prompt, 150ms)** | **`401 ms` TTFT** · **`2,185 ms` wall** | Dedicated `sched_thread_` (`7.7×` wall-time reduction) |
 | **Concurrent C=8 Burst** | **`311 – 331 tok/s`** aggregate | `~39 – 41 tok/s` per active user |
 | **Concurrent C=16 Burst** | **`348 – 432 tok/s`** aggregate | `~22 – 27 tok/s` per user · `M >= 16` 2× INT8 PCIe AR |
@@ -78,10 +78,9 @@ Everyone told you **2018 Turing GPUs are obsolete** for frontier MoE models with
 | Suite | Scenarios Verified | Result |
 | :--- | :--- | :---: |
 | **Long-Context Retrieval** | 26K & 52K 3-Needle cross-reference (`SHARD_774`, `2400ms`, `INC-2026-99312`) | **PASS (3/3 Exact)** |
-| **Agentic Tool Calling** | Windows PowerShell Chinese-path SSE, Linux 2-turn debug loop, parallel multi-tool JSON, `tool_choice=none` | **PASS (0% Tag Leak)** |
-| **Browser & Multi-Agent** | 2-step SSE browser automation + 6-agent concurrent mixed workload burst | **PASS** |
-| **Executable Code Gen** | Python algorithms (`fib`, `Collatz`, `LRUCache`) + compiled C++20 (`g++ -std=c++20 -O2`) | **PASS** |
-| **Multimodal Vision** | 2×2 spatial grid, multi-image diff, `vision_box_2d` grounding (`[250,250,750,750]`) | **PASS (0-px Error)** |
+| **Agentic Tool Calling & No-Tools Guard** | Tool matrix **18 / 18** + No-Tools / `tools=[]` / SSE / `tool_choice=none` **6 / 6** logit-level guard | **PASS (0% Tag Leak)** |
+| **Hallucination & Refusal Alignment** | Default & High **12 / 12 = 100%** across all 3 internal IDs (`default`, `+base`, `+uncensored`) | **PASS (100%)** |
+| **Multimodal Vision** | 9 / 9 suite (color, shape, CN/EN OCR, count, layout, multi-image, stream, vision+tool+think, 0-px box) | **PASS (9 / 9)** |
 | **Long Structured SVG** | `high pelican` 8192-token budget (`base` `12.5 KB` & `uncensored` `11.6 KB`) | **PASS (100% Valid XML)** |
 | **Cluster Thermal & VRAM** | Post-stress free VRAM `322 / 426 / 426 / 426 MiB` · Temps `72/70/59/50 °C` · `watchdog_faults=0` | **PASS** |
 

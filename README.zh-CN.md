@@ -10,14 +10,14 @@
 
 <br/><br/>
 
-# HuaTeng (`v1.0.0`)
+# HuaTeng (`v1.0.1`)
 
 ### **4 张 2018 年魔改 2080 Ti 22GB，硬刚 63.5B 满血多模态 MoE + 1M 上下文 + 峰值 504 tok/s！**
 
 *100% 原创纯血 C++20 / CUDA SM75 推理引擎，专为 `Tencent-Hunyuan/Hy4.1-flash-INT4` 从零打造。零 Python、零 PyTorch、零寄存器溢出、无损精度（TVD = 0）。*
 
 <p>
-  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/正式发行-v1.0.0-00e5ff?style=for-the-badge" alt="Release v1.0.0"/></a>
+  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.0.1"><img src="https://img.shields.io/badge/正式发行-v1.0.1-00e5ff?style=for-the-badge" alt="Release v1.0.1"/></a>
   <img src="https://img.shields.io/badge/CUDA-SM75_图灵架构-10d994?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA SM75"/>
   <img src="https://img.shields.io/badge/内核审计-0_Spills_|_0_警告-3898ff?style=for-the-badge" alt="0 Spills"/>
   <img src="https://img.shields.io/badge/投机校验-TVD%3D0_数学无损-a878ff?style=for-the-badge" alt="TVD=0 Lossless"/>
@@ -70,7 +70,7 @@
 | **12.5K UVA Prefill** | **`4,988 tok/s`** | 峰值吞吐，NUMA 绑定零拷贝 |
 | **26K 三针大海捞针（`pt=26,081`）** | **`4,910 tok/s`** Prefill · **`98.0 tok/s`** Decode | **3/3 精确命中** · Tier-3 内存热恢复仅 **`441 ms`** |
 | **52K 跨引用三针（`pt=52,080`）** | **`~4,900 tok/s`** Prefill | **3/3 精确命中** · Tier-3 热恢复 **`475 ms`** |
-| **1M 超长上下文（`1,048,576`）** | **原生对齐支持** | Tier-2 NUMA UVA + 12/12 DSA 稀疏索引 + Eviction-Bloom |
+| **1M RULER（`960,112` tokens）** | **3/3 全中（`304.2 s`）** | 24.9K / 35.3K / 99.4K / 132K 全 **5/5** · Tier-2 UVA + 12/12 DSA 稀疏索引 |
 | **错峰 C=4（1.5K 提示词，150ms 间隔）** | **`401 ms` TTFT** · **`2,185 ms` 总耗时** | 独立 `sched_thread_` 消除 HTTP 线程劫持（**提速 7.7×**） |
 | **8 并发突发（C=8）** | **`311 – 331 tok/s`** 聚合 | 单用户约 **`39 – 41 tok/s`** |
 | **16 并发突发（C=16）** | **`348 – 432 tok/s`** 聚合 | 单用户约 **`22 – 27 tok/s`** · 跨 PCIe 触发 Group-128 INT8 2× 压缩通信 |
@@ -80,10 +80,9 @@
 | 验收维度 | 覆盖场景 | 实测结论 |
 | :--- | :--- | :---: |
 | **超长上下文大海捞针** | 26K 与 52K 三针多位置跨引用（`SHARD_774`、`2400ms`、`INC-2026-99312`） | **PASS（3/3 零失误）** |
-| **工具调用与命令调试** | Windows PowerShell 中文路径 SSE、Linux 双轮排错闭环、并行多工具强类型 JSON、`tool_choice=none` | **PASS（0 标签泄漏）** |
-| **浏览器 Agent & 多智能体** | 2 步 SSE 浏览器操作闭环 + 6-Agent 混合并发压力突发 | **PASS** |
-| **可执行代码生成** | Python 算法（`fib`、`Collatz`、`LRUCache`）+ C++20 现场编译通过（`g++ -std=c++20 -O2`） | **PASS** |
-| **视觉多模态理解与定位** | 2×2 空间九宫格、多图对比、`vision_box_2d` 坐标框定位（`[250,250,750,750]`） | **PASS（0 像素误差）** |
+| **工具调用与无工具防泄漏** | 工具矩阵 **18/18** + 无工具/`tools=[]`/SSE/`tool_choice=none` **6/6** Logit 级原生屏蔽 | **PASS（0 标签泄漏）** |
+| **拒答与幻觉控制（三口径）** | 默认 / `+base` / `+uncensored` 两档全 **12/12 = 100%**（零编造化学式/事实） | **PASS（100%）** |
+| **视觉多模态理解与定位** | **9/9 全过**（颜色/形状/中英 OCR/计数/布局/多图/流式/视觉+工具+思考，`0` 像素误差） | **PASS（9/9）** |
 | **超长复杂 SVG 生成** | `high pelican` 8192 预算测试（基础版 `12.5 KB` / 无审查版 `11.6 KB`） | **PASS（100% 合法 XML，`stop` 完结）** |
 | **压测后显存与热稳定性** | 剩余显存 `322 / 426 / 426 / 426 MiB` · 温度 `72/70/59/50 °C` · `watchdog_faults=0` | **PASS** |
 

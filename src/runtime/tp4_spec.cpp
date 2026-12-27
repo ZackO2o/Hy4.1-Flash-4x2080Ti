@@ -962,7 +962,7 @@ void Hy41Tp4Runner::verify_block_tp4(const std::vector<int32_t>& block_tokens, i
     out_target_tokens.resize(M);
     if (use_top256_coupled) {
         std::vector<int32_t> local_hist;
-        if (history_opt && sp_opt->repetition_penalty > 1.0001f) {
+        if (history_opt && (sp_opt->repetition_penalty > 1.0001f || sp_opt->suppress_tool_tags)) {
             size_t h_sz = history_opt->size();
             size_t h_beg = (h_sz > 128) ? (h_sz - 128) : 0;
             local_hist.assign(history_opt->begin() + h_beg, history_opt->end());
@@ -984,6 +984,9 @@ void Hy41Tp4Runner::verify_block_tp4(const std::vector<int32_t>& block_tokens, i
         return;
     }
 
+    const bool suppress_tools = (sp_opt != nullptr && sp_opt->suppress_tool_tags);
+    const bool enable_think   = (sp_opt == nullptr || sp_opt->enable_thinking);
+    const bool check_suppress = (suppress_tools || !enable_think);
     for (int m = 0; m < M; ++m) {
         float best_v = -1e30f;
         int32_t best_i = 0;
@@ -992,6 +995,36 @@ void Hy41Tp4Runner::verify_block_tp4(const std::vector<int32_t>& block_tokens, i
             if (v > best_v) {
                 best_v = v;
                 best_i = h_spec_max_idx_[r * cuda_ops::HT_SPEC_MAX_M + m];
+            }
+        }
+        if (check_suppress) {
+            int32_t prev2[2] = {-1, -1};
+            size_t np = 0;
+            if (m >= 1) {
+                prev2[0] = block_tokens[m - 1]; prev2[1] = block_tokens[m]; np = 2;
+            } else if (history_opt && history_opt->size() >= 2) {
+                prev2[0] = (*history_opt)[history_opt->size() - 2];
+                prev2[1] = block_tokens[0];
+                np = 2;
+            } else {
+                prev2[0] = block_tokens[0];
+                np = 1;
+            }
+            if (TokenSampler::is_suppressed_special_token(best_i, suppress_tools, enable_think, prev2, np)) {
+                float fb_v = -1e30f;
+                int32_t fb_i = best_i;
+                for (int r = 0; r < kRanks; ++r) {
+                    for (int j = 0; j < 64; ++j) {
+                        const int32_t tid = h_spec_state_->top64_idx[r][m][j];
+                        const float val = h_spec_state_->top64_val[r][m][j];
+                        if (tid >= 0 && std::isfinite(val) && val > fb_v &&
+                            !TokenSampler::is_suppressed_special_token(tid, suppress_tools, enable_think, prev2, np)) {
+                            fb_v = val;
+                            fb_i = tid;
+                        }
+                    }
+                }
+                best_i = fb_i;
             }
         }
         out_target_tokens[m] = best_i;
@@ -1612,7 +1645,7 @@ void Hy41Tp4Runner::verify_tree_tp4(const SpecTree& tree, int32_t start_pos,
     out_target_tokens.resize(M);
     if (use_top256_coupled) {
         std::vector<int32_t> base_hist;
-        if (history_opt && sp_opt->repetition_penalty > 1.0001f) {
+        if (history_opt && (sp_opt->repetition_penalty > 1.0001f || sp_opt->suppress_tool_tags)) {
             size_t h_sz = history_opt->size();
             size_t h_beg = (h_sz > 128) ? (h_sz - 128) : 0;
             base_hist.assign(history_opt->begin() + h_beg, history_opt->end());
@@ -1640,6 +1673,9 @@ void Hy41Tp4Runner::verify_tree_tp4(const SpecTree& tree, int32_t start_pos,
         return;
     }
 
+    const bool suppress_tools = (sp_opt != nullptr && sp_opt->suppress_tool_tags);
+    const bool enable_think   = (sp_opt == nullptr || sp_opt->enable_thinking);
+    const bool check_suppress = (suppress_tools || !enable_think);
     for (int m = 0; m < M; ++m) {
         float best_v = -1e30f;
         int32_t best_i = 0;
@@ -1648,6 +1684,36 @@ void Hy41Tp4Runner::verify_tree_tp4(const SpecTree& tree, int32_t start_pos,
             if (v > best_v) {
                 best_v = v;
                 best_i = h_spec_max_idx_[r * cuda_ops::HT_SPEC_MAX_M + m];
+            }
+        }
+        if (check_suppress) {
+            int32_t prev2[2] = {-1, -1};
+            size_t np = 0;
+            if (m >= 1 && tree.parent[m] >= 0) {
+                prev2[0] = tree.toks[tree.parent[m]]; prev2[1] = tree.toks[m]; np = 2;
+            } else if (history_opt && history_opt->size() >= 2) {
+                prev2[0] = (*history_opt)[history_opt->size() - 2];
+                prev2[1] = tree.toks[0];
+                np = 2;
+            } else {
+                prev2[0] = tree.toks[0];
+                np = 1;
+            }
+            if (TokenSampler::is_suppressed_special_token(best_i, suppress_tools, enable_think, prev2, np)) {
+                float fb_v = -1e30f;
+                int32_t fb_i = best_i;
+                for (int r = 0; r < kRanks; ++r) {
+                    for (int j = 0; j < 64; ++j) {
+                        const int32_t tid = h_spec_state_->top64_idx[r][m][j];
+                        const float val = h_spec_state_->top64_val[r][m][j];
+                        if (tid >= 0 && std::isfinite(val) && val > fb_v &&
+                            !TokenSampler::is_suppressed_special_token(tid, suppress_tools, enable_think, prev2, np)) {
+                            fb_v = val;
+                            fb_i = tid;
+                        }
+                    }
+                }
+                best_i = fb_i;
             }
         }
         out_target_tokens[m] = best_i;
@@ -2339,7 +2405,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
 
     TokenSampler sampler(eff_sp.seed);
     const bool has_json_fsm = (eff_sp.json_schema_fsm != nullptr);
-    const bool need_full_first_logits = (!eff_sp.greedy || has_json_fsm);
+    const bool need_full_first_logits = (!eff_sp.greedy || has_json_fsm || eff_sp.suppress_tool_tags || !eff_sp.enable_thinking);
     std::vector<float> logits(need_full_first_logits ? cfg_.vocab_size : 0);
     std::vector<int32_t> history = ids;
     int32_t pos = matched_prefix;
@@ -2377,6 +2443,12 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
         first_top256 = cached_last_top256_;
         if (eff_sp.greedy) {
             next_tok = cached_last_next_tok_;
+            if (TokenSampler::is_suppressed_special_token(next_tok, eff_sp.suppress_tool_tags, eff_sp.enable_thinking, nullptr, 0) &&
+                !first_top256.empty()) {
+                static const std::vector<int32_t> kEmptyHist;
+                next_tok = TokenSampler::sample_top256_coupled_gumbel(
+                    first_top256.data(), static_cast<int32_t>(first_top256.size()), kEmptyHist, eff_sp, pos - 1);
+            }
         } else {
             next_tok = TokenSampler::sample_top256_coupled_gumbel(
                 first_top256.data(), static_cast<int32_t>(first_top256.size()), history, eff_sp, pos - 1);
@@ -2449,6 +2521,10 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
             cached_last_top256_ = first_top256;
         }
     } else if (!exact_prompt_hit && eff_sp.greedy) {
+        if (!short_suffix_prefilled && !logits.empty()) {
+            static const std::vector<int32_t> kEmptyHist;
+            next_tok = sampler.sample(logits, kEmptyHist, eff_sp);
+        }
         cached_last_top256_.clear();
         cached_last_next_tok_ = next_tok;
     }
@@ -2484,8 +2560,8 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
         prefix_tokens_saved_telemetry_.fetch_add(static_cast<uint64_t>(reported_cached_toks), std::memory_order_relaxed);
     }
 
-    // Thinking Budget & Loop Guard state: proportional answer reserve so long-output high-effort
-    // tasks (SVGs, full code files, proofs) never starve with only 256 tokens left!
+    // Thinking Budget & Loop Guard state: balanced answer reserve so both 4K SVG/code
+    // tasks (`pelican high 4096`) and 8K deep reasoning tasks (`Collatz 8192`) finish cleanly!
     bool in_thinking = eff_sp.enable_thinking;
     int32_t think_toks = 0;
     size_t phase_tok_start = 0;
@@ -2700,7 +2776,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                 for (int32_t t : inject) block_inj.push_back(t);
                 std::vector<int32_t> inj_out;
                 verify_block_tp4(block_inj, pos, spec_temp, eff_sp.seed, inj_out,
-                                 eff_sp.greedy ? nullptr : &eff_sp, &generated);
+                                 &eff_sp, &generated);
                 for (int32_t t : inject) {
                     if (static_cast<int32_t>(generated.size()) >= eff_sp.max_new_tokens) break;
                     generated.push_back(t);
@@ -2818,7 +2894,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                 const bool was_vgraph_hot = (M_tree_pre >= 1 && M_tree_pre <= 16 && verify_graphs_captured_[M_tree_pre]);
                 auto v0 = std::chrono::steady_clock::now();
                 verify_tree_tp4(tree, pos, spec_temp, eff_sp.seed, target_tokens,
-                                eff_sp.greedy ? nullptr : &eff_sp, &generated);
+                                &eff_sp, &generated);
                 auto v1 = std::chrono::steady_clock::now();
                 const double verify_ms = std::chrono::duration<double, std::milli>(v1 - v0).count();
                 verify_ms_sum += verify_ms;
@@ -2908,7 +2984,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                 verify_block_tc_tp4(block, pos, spec_temp, eff_sp.seed, target_tokens);
             } else {
                 verify_block_tp4(block, pos, spec_temp, eff_sp.seed, target_tokens,
-                                 eff_sp.greedy ? nullptr : &eff_sp, &generated);
+                                 &eff_sp, &generated);
             }
             auto v1 = std::chrono::steady_clock::now();
             const double verify_ms = std::chrono::duration<double, std::milli>(v1 - v0).count();

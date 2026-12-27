@@ -36,8 +36,8 @@ bool        contains_hy41_image_special_token(const std::string& text);
 // OpenAI Chat / Tools / Stop / Thinking / Error protocol helpers
 void parse_tools_array(const std::string& body, std::vector<std::string>& out_tool_defs);
 ToolParamTypes extract_tool_param_types(const std::vector<std::string>& tool_defs);
-size_t find_tool_tag_start(const std::string& s, size_t* out_match_len = nullptr);
-size_t tool_tag_prefix_holdback_pos(const std::string& s);
+size_t find_tool_tag_start(const std::string& s, size_t* out_match_len = nullptr, bool include_generic_xml = false);
+size_t tool_tag_prefix_holdback_pos(const std::string& s, bool include_generic_xml = false);
 void parse_chat_messages(const std::string& body,
                          std::vector<ChatMessage>& out_msgs,
                          std::vector<std::string>& out_img_urls,
@@ -53,7 +53,7 @@ bool parse_hy41_tool_calls(const std::string& content_in,
                            const ToolParamTypes* param_types = nullptr,
                            bool* out_truncated = nullptr,
                            bool allow_fallback_formats = true);
-std::string strip_hy41_tool_blocks(const std::string& content_in);
+std::string strip_hy41_tool_blocks(const std::string& content_in, bool include_generic_xml = false);
 std::string serialize_tool_calls_json(const std::vector<ToolCallItem>& calls, bool with_index);
 void split_hy41_thinking(const std::string& raw, bool enable_thinking,
                          std::string& out_reasoning, std::string& out_content);

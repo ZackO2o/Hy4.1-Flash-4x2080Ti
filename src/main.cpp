@@ -366,7 +366,7 @@ int main(int argc, char** argv) {
                 auto uptime_s = std::chrono::duration_cast<std::chrono::seconds>(
                     std::chrono::steady_clock::now() - server_start_tp).count();
                 std::ostringstream oss;
-                oss << "{\"status\":\"ok\",\"engine\":\"HuaTeng\",\"version\":\"1.0.0\""
+                oss << "{\"status\":\"ok\",\"engine\":\"HuaTeng\",\"version\":\"1.0.1\""
                     << ",\"engram_63b\":" << (tp4.engram_loaded() ? "true" : "false")
                     << ",\"fp16_master_router\":true,\"hybrid_kv_i8\":true,\"json_schema_fsm\":true"
                     << ",\"anthropic_messages\":true,\"responses_api\":true,\"swarm_fanout\":true"
@@ -891,7 +891,10 @@ int main(int argc, char** argv) {
                         // Exit tool suppression cleanly once closing tag arrives so subsequent prose/quotes aren't swallowed!
                         if (!pr.has_tools &&
                             (tool_span_buf.find("</tool_calls:opensource>") != std::string::npos ||
-                             tool_span_buf.find("</tool_call:opensource>") != std::string::npos)) {
+                             tool_span_buf.find("</tool_call:opensource>") != std::string::npos ||
+                             tool_span_buf.find("</tool_calls>") != std::string::npos ||
+                             tool_span_buf.find("</tool_call>") != std::string::npos ||
+                             tool_span_buf.find("</function_calls>") != std::string::npos)) {
                             in_tool_call_span = false;
                             tool_span_buf.clear();
                         }
@@ -900,9 +903,10 @@ int main(int argc, char** argv) {
 
                     pending_utf8 += tp4.tokenizer().decode_token(tok_id);
                     // Zero-leak SSE tool-tag & drifted-markup holdback (0 latency on normal prose;
-                    // holds only proper prefixes of `<tool_call:opensource>`, `<|调用|>`, `<|DSML|`, etc.)!
+                    // holds only proper prefixes of `<tool_call:opensource>`, `<|调用|>`, `<|DSML|`, and generic XML in no-tools mode)
                     if ((pr.has_tools || pr.req_sp.suppress_tool_tags) && !in_think) {
-                        size_t cut = find_tool_tag_start(pending_utf8);
+                        const bool strip_gen_xml = pr.req_sp.suppress_tool_tags;
+                        size_t cut = find_tool_tag_start(pending_utf8, nullptr, strip_gen_xml);
                         if (cut != std::string::npos) {
                             if (cut > 0) {
                                 if (!emit_content_with_stop(pending_utf8.substr(0, cut))) return false;
@@ -916,7 +920,7 @@ int main(int argc, char** argv) {
                             pending_utf8.clear();
                             return true;
                         }
-                        size_t hold = tool_tag_prefix_holdback_pos(pending_utf8);
+                        size_t hold = tool_tag_prefix_holdback_pos(pending_utf8, strip_gen_xml);
                         if (hold < pending_utf8.size()) {
                             if (hold > 0) {
                                 std::string safe_pre = pending_utf8.substr(0, hold);
@@ -989,7 +993,7 @@ int main(int argc, char** argv) {
                 // If a tool call was truncated/malformed during streaming, strip broken markup
                 // (never leak raw XML/DSML tags) and only emit clean prose if present!
                 if (pr.has_tools && in_tool_call_span && !has_parsed_calls && !hit_stop_seq) {
-                    std::string fallback = strip_hy41_tool_blocks(tool_span_buf);
+                    std::string fallback = strip_hy41_tool_blocks(tool_span_buf, pr.req_sp.suppress_tool_tags);
                     if (!fallback.empty()) (void)flush_delta(fallback, false);
                 }
                 if (has_parsed_calls) {
@@ -1137,8 +1141,8 @@ int main(int argc, char** argv) {
                                                                         &pr.tool_param_types, &tc_truncated, true);
                     if (has_parsed_calls) content_str = clean_content;
                     else if (tc_truncated || pr.req_sp.suppress_tool_tags ||
-                             find_tool_tag_start(content_str) != std::string::npos) {
-                        content_str = strip_hy41_tool_blocks(content_str);
+                             find_tool_tag_start(content_str, nullptr, pr.req_sp.suppress_tool_tags) != std::string::npos) {
+                        content_str = strip_hy41_tool_blocks(content_str, pr.req_sp.suppress_tool_tags);
                     }
                     const char* fin_reason = has_parsed_calls ? "tool_calls"
                                            : (outcome.hit_loop ? "loop_detected"
