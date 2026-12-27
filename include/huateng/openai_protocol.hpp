@@ -1,0 +1,73 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "huateng/sampler.hpp"
+
+namespace huateng {
+namespace protocol {
+
+// Schema-aware tool parameter type registry: tool_name -> { arg_name -> json_schema_type }
+using ToolParamTypes = std::unordered_map<std::string, std::unordered_map<std::string, std::string>>;
+
+// UTF-8 & RFC-8259 JSON utilities
+std::string sanitize_utf8(const std::string& s);
+std::string pop_complete_utf8_prefix(std::string& buf);
+std::string json_escape(const std::string& raw);
+std::string parse_json_str_at(const std::string& s, size_t& pos);
+void skip_json_val(const std::string& s, size_t& pos);
+bool find_top_level_json_val(const std::string& body, const std::string& key,
+                             size_t& out_start, size_t& out_end);
+
+// Typed top-level JSON field extractors
+std::string top_json_str(const std::string& body, const std::string& key, const std::string& def);
+int32_t     top_json_int(const std::string& body, const std::string& key, int32_t def);
+bool        top_json_u64(const std::string& body, const std::string& key, uint64_t& out);
+float       top_json_float(const std::string& body, const std::string& key, float def);
+int32_t     top_json_tristate_bool(const std::string& body, const std::string& key);
+bool        top_json_bool(const std::string& body, const std::string& key, bool def);
+bool        parse_top_json_pos_int_or_null(const std::string& body, const std::string& key,
+                                           bool& out_present_non_null, int32_t& out_val);
+bool        contains_hy41_image_special_token(const std::string& text);
+
+// OpenAI Chat / Tools / Stop / Thinking / Error protocol helpers
+void parse_tools_array(const std::string& body, std::vector<std::string>& out_tool_defs);
+ToolParamTypes extract_tool_param_types(const std::vector<std::string>& tool_defs);
+size_t find_tool_tag_start(const std::string& s, size_t* out_match_len = nullptr);
+size_t tool_tag_prefix_holdback_pos(const std::string& s);
+void parse_chat_messages(const std::string& body,
+                         std::vector<ChatMessage>& out_msgs,
+                         std::vector<std::string>& out_img_urls,
+                         bool* out_has_injected_img_tok = nullptr);
+bool is_json_literal_value(const std::string& v);
+void parse_stop_sequences(const std::string& body, std::vector<std::string>& out_stops);
+bool trim_at_stop_sequences(std::string& text, const std::vector<std::string>& stops);
+std::string make_openai_error_json(const std::string& msg,
+                                   const std::string& type = "invalid_request_error");
+bool parse_hy41_tool_calls(const std::string& content_in,
+                           std::string& out_clean_content,
+                           std::vector<ToolCallItem>& out_calls,
+                           const ToolParamTypes* param_types = nullptr,
+                           bool* out_truncated = nullptr,
+                           bool allow_fallback_formats = true);
+std::string strip_hy41_tool_blocks(const std::string& content_in);
+std::string serialize_tool_calls_json(const std::vector<ToolCallItem>& calls, bool with_index);
+void split_hy41_thinking(const std::string& raw, bool enable_thinking,
+                         std::string& out_reasoning, std::string& out_content);
+void parse_anthropic_request(const std::string& body,
+                             std::vector<ChatMessage>& out_msgs,
+                             std::vector<std::string>& out_tool_defs,
+                             std::vector<std::string>& out_img_urls);
+
+// Multimodal Base64 / PPM / Sandboxed PIL Image decoder (SSRF-safe)
+std::vector<uint8_t> decode_base64(const std::string& in);
+bool parse_ppm_bytes(const uint8_t* data, size_t len,
+                     std::vector<float>& out_rgb, int32_t& out_h, int32_t& out_w);
+bool load_image_from_url_or_path(const std::string& url,
+                                 std::vector<float>& out_rgb, int32_t& out_h, int32_t& out_w);
+
+} // namespace protocol
+} // namespace huateng

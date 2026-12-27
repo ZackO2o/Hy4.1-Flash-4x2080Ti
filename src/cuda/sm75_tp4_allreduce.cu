@@ -1,0 +1,3135 @@
+#include "huateng/tp4_comm.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
+namespace huateng {
+
+namespace {
+
+inline void ht_set_numa_membind(int node) {
+#ifdef __linux__
+    // MPOL_DEFAULT=0, MPOL_BIND=2 (pure Linux syscall, zero libnuma dependency!)
+    if (node < 0) {
+        syscall(SYS_set_mempolicy, 0, nullptr, 0UL);
+    } else {
+        unsigned long mask = (1UL << node);
+        syscall(SYS_set_mempolicy, 2, &mask, 64UL);
+    }
+#else
+    (void)node;
+#endif
+}
+
+// Hardware SM75 system-scope acquire load & release store (zero PCIe fence storm!)
+__device__ __forceinline__ uint32_t ld_acquire_sys_u32(const uint32_t* addr) {
+    uint32_t val;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(val) : "l"(addr) : "memory");
+    return val;
+}
+
+__device__ __forceinline__ void st_release_sys_u32(uint32_t* addr, uint32_t val) {
+    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(addr), "r"(val) : "memory");
+}
+
+__device__ __forceinline__ void wait_sys_epoch(const uint32_t* flag, uint32_t target) {
+    while (ld_acquire_sys_u32(flag) < target) {
+        // Ultra-tight 16ns spin via nanosleep (SM70+) minimizes barrier wakeup overshoot
+        asm volatile("nanosleep.u32 16;");
+    }
+}
+
+__device__ __forceinline__ uint32_t next_epoch(uint32_t* d_epoch, uint32_t* s_ep) {
+    if (threadIdx.x == 0) {
+        uint32_t ep = (*d_epoch) + 1u;
+        *d_epoch = ep;
+        *s_ep = ep;
+    }
+    __syncthreads();
+    return *s_ep;
+}
+
+// -----------------------------------------------------------------------------
+// Hierarchical 2+2 NVLink + Zero-Copy Pinned-IPC AllReduce Kernel (1 block, 256 threads)
+//   - Vectorized float4 (128-bit) NVLink & pinned-IPC transfers
+//   - Device-resident monotonic epoch -> 100% STATIC CUDA GRAPH CAPTURABLE!
+//   - Stage 1: GPU 1/3 -> NVLink scratch; GPU 0/2 sums (leader + follower) -> sock{0,1}_sum
+//   - Stage 2: GPU 0/2 exchange sock{0,1}_sum across UPI pinned RAM -> final sum -> NVLink scratch
+//   - Stage 3: GPU 1/3 pull final sum directly from GPU 0/2 over 51.56 GB/s NVLink!
+// -----------------------------------------------------------------------------
+__global__ void tp4_hier_allreduce_fp32_kernel(
+    int32_t rank,
+    float* __restrict__ d_buf,
+    float* __restrict__ d_my_scratch,
+    float* __restrict__ d_nvlink_peer_scratch,
+    Tp4CommChannel* __restrict__ my_ch,
+    Tp4CommChannel* __restrict__ peer_ch,
+    uint32_t* __restrict__ d_epoch,
+    int32_t n_elems) {
+    __shared__ uint32_t s_ep;
+    const uint32_t epoch = next_epoch(d_epoch, &s_ep);
+    const int tid = threadIdx.x;
+    const bool is_socket_leader = (rank == 0 || rank == 2);
+    const int peer_rank = rank ^ 1;
+    const int other_leader = (rank == 0) ? 2 : 0;
+
+    const int n4 = n_elems >> 2;
+    const bool dbuf = (n_elems <= (HT_AR_MAX_ELEMS >> 1));
+    const int32_t slot_off4 = dbuf ? static_cast<int32_t>((epoch & 1u) * (HT_AR_MAX_ELEMS >> 3)) : 0;
+    auto* buf4      = reinterpret_cast<float4*>(d_buf);
+    auto* my_scr4   = reinterpret_cast<float4*>(d_my_scratch) + slot_off4;
+    auto* peer_scr4 = reinterpret_cast<float4*>(d_nvlink_peer_scratch) + slot_off4;
+
+    if (!is_socket_leader) {
+        // Followers (GPU 1 & GPU 3): publish partial sum into NVLink scratch
+        for (int i = tid; i < n4; i += blockDim.x) {
+            my_scr4[i] = buf4[i];
+        }
+        __syncthreads();
+        if (tid == 0) {
+            st_release_sys_u32(&my_ch->arrive_stage1[rank], epoch);
+            wait_sys_epoch(&my_ch->arrive_stage3[peer_rank], epoch);
+        }
+        __syncthreads();
+        // Pull final sum directly from leader over 51.56 GB/s NVLink
+        for (int i = tid; i < n4; i += blockDim.x) {
+            buf4[i] = peer_scr4[i];
+        }
+        if (!dbuf) {
+            __syncthreads();
+            if (tid == 0) {
+                st_release_sys_u32(&my_ch->arrive_stage3[rank], epoch);
+            }
+        }
+    } else {
+        // Leaders (GPU 0 & GPU 2): wait for intra-socket follower on LOCAL NUMA!
+        if (tid == 0) {
+            wait_sys_epoch(&my_ch->arrive_stage1[peer_rank], epoch);
+        }
+        __syncthreads();
+
+        // /G5: Posted PCIe Write into PEER NUMA, read/poll 100% on LOCAL NUMA!
+        auto* peer_dst4 = reinterpret_cast<float4*>(peer_ch->sock0_sum) + slot_off4;
+        auto* my_src4   = reinterpret_cast<float4*>(my_ch->sock0_sum) + slot_off4;
+
+        for (int i = tid; i < n4; i += blockDim.x) {
+            float4 a = buf4[i];
+            float4 b = peer_scr4[i];
+            float4 s = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+            buf4[i] = s;
+            peer_dst4[i] = s;
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            st_release_sys_u32(&peer_ch->arrive_stage2[rank], epoch);
+            wait_sys_epoch(&my_ch->arrive_stage2[other_leader], epoch);
+        }
+        __syncthreads();
+
+        for (int i = tid; i < n4; i += blockDim.x) {
+            float4 a = buf4[i];
+            float4 b = my_src4[i];
+            float4 tot = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+            buf4[i] = tot;
+            my_scr4[i] = tot;
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            st_release_sys_u32(&my_ch->arrive_stage3[rank], epoch);
+            if (!dbuf) {
+                wait_sys_epoch(&my_ch->arrive_stage3[peer_rank], epoch);
+            }
+        }
+    }
+}
+
+__global__ void tp4_broadcast_rank0_kernel(
+    int32_t rank, float* __restrict__ d_buf, Tp4CommChannel* __restrict__ ch,
+    uint32_t* __restrict__ d_epoch, int32_t n_elems) {
+    __shared__ uint32_t s_ep;
+    const uint32_t epoch = next_epoch(d_epoch, &s_ep);
+    const int tid = threadIdx.x;
+    const int n4 = n_elems >> 2;
+    auto* buf4 = reinterpret_cast<float4*>(d_buf);
+    auto* ch4  = reinterpret_cast<float4*>(ch->sock0_sum);
+
+    if (rank == 0) {
+        for (int i = tid; i < n4; i += blockDim.x) ch4[i] = buf4[i];
+        __syncthreads();
+        if (tid == 0) {
+            st_release_sys_u32(&ch->arrive_stage1[0], epoch);
+            for (int r = 1; r < 4; ++r) wait_sys_epoch(&ch->arrive_stage2[r], epoch);
+        }
+    } else {
+        if (tid == 0) wait_sys_epoch(&ch->arrive_stage1[0], epoch);
+        __syncthreads();
+        for (int i = tid; i < n4; i += blockDim.x) buf4[i] = ch4[i];
+        __syncthreads();
+        if (tid == 0) st_release_sys_u32(&ch->arrive_stage2[rank], epoch);
+    }
+}
+
+__global__ void tp4_distributed_argmax_kernel(
+    int32_t rank,
+    const float* __restrict__ d_local_logits,
+    int32_t local_vocab,
+    int32_t vocab_offset,
+    Tp4CommChannel* __restrict__ ch,
+    uint32_t* __restrict__ d_epoch,
+    int32_t* __restrict__ d_global_best_id) {
+    __shared__ uint32_t s_ep;
+    const uint32_t epoch = next_epoch(d_epoch, &s_ep);
+    __shared__ float s_val[256];
+    __shared__ int32_t s_idx[256];
+    const int tid = threadIdx.x;
+
+    float best_v = -1e30f;
+    int32_t best_i = vocab_offset;
+    for (int i = tid; i < local_vocab; i += blockDim.x) {
+        float v = d_local_logits[i];
+        if (v > best_v) { best_v = v; best_i = i + vocab_offset; }
+    }
+    s_val[tid] = best_v;
+    s_idx[tid] = best_i;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride && s_val[tid + stride] > s_val[tid]) {
+            s_val[tid] = s_val[tid + stride];
+            s_idx[tid] = s_idx[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        ch->rank_max_val[rank] = s_val[0];
+        ch->rank_max_idx[rank] = s_idx[0];
+        st_release_sys_u32(&ch->argmax_stage1[rank], epoch);
+        for (int r = 0; r < 4; ++r) wait_sys_epoch(&ch->argmax_stage1[r], epoch);
+
+        float gv = ch->rank_max_val[0];
+        int32_t gi = ch->rank_max_idx[0];
+        for (int r = 1; r < 4; ++r) {
+            if (ch->rank_max_val[r] > gv) {
+                gv = ch->rank_max_val[r];
+                gi = ch->rank_max_idx[r];
+            }
+        }
+        *d_global_best_id = gi;
+        st_release_sys_u32(&ch->argmax_stage2[rank], epoch);
+        for (int r = 0; r < 4; ++r) wait_sys_epoch(&ch->argmax_stage2[r], epoch);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// SPLIT-HALF 2-CHANNEL FP16 PREFILL ALLREDUCE (32 CTAs, saturates NVLink + DUAL PCIe 0<->2 & 1<->3!)
+//   Stage 1 (NVLink Reduce-Scatter, 51.56 GB/s):
+//     Rank 0/2 sum [0 .. N/2) from peer -> write to sock{0,1}_half[0 .. N/2)
+//     Rank 1/3 sum [N/2 .. N) from peer -> write to sock{0,1}_half[N/2 .. N)
+//   Stage 2 (DUAL-LINK Cross-Socket Exchange: 0<->2 AND 1<->3 IN PARALLEL!):
+//     Rank 0/2 sum sock0[0..N/2) + sock1[0..N/2) -> publish into d_my_half[0..N/2) & d_buf_fp32[0..N/2)
+//     Rank 1/3 sum sock0[N/2..N) + sock1[N/2..N) -> publish into d_my_half[N/2..N) & d_buf_fp32[N/2..N)
+//   Stage 3 (NVLink AllGather, 51.56 GB/s):
+//     Rank 0/2 pull [N/2..N) from peer -> d_buf_fp32[N/2..N)
+//     Rank 1/3 pull [0..N/2) from peer -> d_buf_fp32[0..N/2)
+// -----------------------------------------------------------------------------
+__global__ void pf_ar_stage0_pack_half_kernel(
+    const float* __restrict__ d_buf_fp32, half* __restrict__ d_my_half, int32_t n_elems) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int n8 = n_elems >> 3; // 8 floats -> 1 uint4 (8 halfs, 16-byte coalesced!)
+    const float4* src = reinterpret_cast<const float4*>(d_buf_fp32);
+    uint4* dst = reinterpret_cast<uint4*>(d_my_half);
+    for (int i = idx; i < n8; i += gridDim.x * blockDim.x) {
+        float4 a = src[i * 2];
+        float4 b = src[i * 2 + 1];
+        uint4 p;
+        auto* h2 = reinterpret_cast<half2*>(&p);
+        h2[0] = __floats2half2_rn(a.x, a.y);
+        h2[1] = __floats2half2_rn(a.z, a.w);
+        h2[2] = __floats2half2_rn(b.x, b.y);
+        h2[3] = __floats2half2_rn(b.z, b.w);
+        dst[i] = p;
+    }
+}
+
+__global__ void pf_ar_signal_wait_kernel(
+    uint32_t* __restrict__ flags, int32_t my_slot, int32_t wait_slot, uint32_t epoch) {
+    if (threadIdx.x == 0) {
+        st_release_sys_u32(&flags[my_slot], epoch);
+        wait_sys_epoch(&flags[wait_slot], epoch);
+    }
+}
+
+// Pure-VRAM NVLink 1-Barrier Push Flag (0 PCIe polls, ~0.8 us!)
+__global__ void pf_nv_signal_wait_kernel(
+    uint32_t* __restrict__ my_vram_flag, uint32_t* __restrict__ peer_vram_flag, uint32_t epoch) {
+    if (threadIdx.x == 0) {
+        st_release_sys_u32(peer_vram_flag, epoch);
+        wait_sys_epoch(my_vram_flag, epoch);
+    }
+}
+
+// Group-128 INT8 Zero-Redundant-Read Stage 1 (NVLink Reduce-Scatter -> Local FP32 + PCIe INT8!)
+//   1 warp = 128 elements -> writes exact FP32 sum to LOCAL d_buf_fp32 (0 PCIe read-back in Stage 2!)
+//   AND writes 128B coalesced INT8 + 1 half scale to pinned cross-socket buffer (2.95x LESS PCIe traffic!)
+__global__ void __launch_bounds__(256) pf_ar_stage1_nvlink_rs_g128i8_kernel(
+    const half* __restrict__ d_my_half, const half* __restrict__ d_peer_half,
+    float* __restrict__ d_buf_fp32,
+    int8_t* __restrict__ h_my_sock_i8, half* __restrict__ h_my_sock_sc,
+    int32_t off_elem, int32_t count_elem) {
+    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int total_warps = (gridDim.x * blockDim.x) >> 5;
+    const int num_g = count_elem >> 7;
+    const int g0_base = off_elem >> 7;
+
+    for (int g = warp_id; g < num_g; g += total_warps) {
+        const int base = off_elem + (g << 7);
+        uint2 ua = reinterpret_cast<const uint2*>(d_my_half + base)[lane];
+        uint2 ub = reinterpret_cast<const uint2*>(d_peer_half + base)[lane];
+        float2 fa0 = __half22float2(*reinterpret_cast<const half2*>(&ua.x));
+        float2 fa1 = __half22float2(*reinterpret_cast<const half2*>(&ua.y));
+        float2 fb0 = __half22float2(*reinterpret_cast<const half2*>(&ub.x));
+        float2 fb1 = __half22float2(*reinterpret_cast<const half2*>(&ub.y));
+        float4 s = make_float4(fa0.x + fb0.x, fa0.y + fb0.y, fa1.x + fb1.x, fa1.y + fb1.y);
+        // Keep exact local socket sum in LOCAL VRAM (eliminates 6.3 MB PCIe read-back in Stage 2!)
+        reinterpret_cast<float4*>(d_buf_fp32 + base)[lane] = s;
+
+        float mx = fmaxf(fmaxf(fabsf(s.x), fabsf(s.y)), fmaxf(fabsf(s.z), fabsf(s.w)));
+        mx = fmaxf(mx, 1e-8f);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
+        float sc = mx / 127.0f;
+        float inv = 1.0f / sc;
+        if (lane == 0) h_my_sock_sc[g0_base + g] = __float2half(sc);
+
+        int q0 = max(-127, min(127, __float2int_rn(s.x * inv)));
+        int q1 = max(-127, min(127, __float2int_rn(s.y * inv)));
+        int q2 = max(-127, min(127, __float2int_rn(s.z * inv)));
+        int q3 = max(-127, min(127, __float2int_rn(s.w * inv)));
+        uint32_t pk = (static_cast<uint32_t>(q0 & 0xFF)) |
+                      (static_cast<uint32_t>(q1 & 0xFF) << 8) |
+                      (static_cast<uint32_t>(q2 & 0xFF) << 16) |
+                      (static_cast<uint32_t>(q3 & 0xFF) << 24);
+        reinterpret_cast<uint32_t*>(h_my_sock_i8 + base)[lane] = pk;
+    }
+}
+
+// Group-128 INT8 Zero-Redundant-Read Stage 2 (Reads ONLY other socket's INT8 over PCIe!)
+__global__ void __launch_bounds__(256) pf_ar_stage2_xsock_sum_g128i8_kernel(
+    const int8_t* __restrict__ h_other_sock_i8, const half* __restrict__ h_other_sock_sc,
+    half* __restrict__ d_my_half, float* __restrict__ d_buf_fp32,
+    int32_t off_elem, int32_t count_elem) {
+    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int total_warps = (gridDim.x * blockDim.x) >> 5;
+    const int num_g = count_elem >> 7;
+    const int g0_base = off_elem >> 7;
+
+    for (int g = warp_id; g < num_g; g += total_warps) {
+        const int base = off_elem + (g << 7);
+        float sc = (lane == 0) ? __half2float(h_other_sock_sc[g0_base + g]) : 0.0f;
+        sc = __shfl_sync(0xFFFFFFFFu, sc, 0);
+
+        uint32_t pk = reinterpret_cast<const uint32_t*>(h_other_sock_i8 + base)[lane];
+        float4 loc = reinterpret_cast<const float4*>(d_buf_fp32 + base)[lane];
+        int8_t b0 = static_cast<int8_t>(pk & 0xFF);
+        int8_t b1 = static_cast<int8_t>((pk >> 8) & 0xFF);
+        int8_t b2 = static_cast<int8_t>((pk >> 16) & 0xFF);
+        int8_t b3 = static_cast<int8_t>((pk >> 24) & 0xFF);
+        float4 tot = make_float4(
+            fmaf(static_cast<float>(b0), sc, loc.x),
+            fmaf(static_cast<float>(b1), sc, loc.y),
+            fmaf(static_cast<float>(b2), sc, loc.z),
+            fmaf(static_cast<float>(b3), sc, loc.w));
+        reinterpret_cast<float4*>(d_buf_fp32 + base)[lane] = tot;
+
+        half2 h0 = __floats2half2_rn(tot.x, tot.y);
+        half2 h1 = __floats2half2_rn(tot.z, tot.w);
+        uint2 out;
+        out.x = *reinterpret_cast<const uint32_t*>(&h0);
+        out.y = *reinterpret_cast<const uint32_t*>(&h1);
+        reinterpret_cast<uint2*>(d_my_half + base)[lane] = out;
+    }
+}
+
+__global__ void pf_ar_stage1_nvlink_rs_kernel(
+    const half* __restrict__ d_my_half, const half* __restrict__ d_peer_half,
+    float* __restrict__ d_buf_fp32, half* __restrict__ h_my_sock_half,
+    int32_t off_elem, int32_t count_elem) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int n4 = count_elem >> 2;
+    const uint2* a4 = reinterpret_cast<const uint2*>(d_my_half + off_elem);
+    const uint2* b4 = reinterpret_cast<const uint2*>(d_peer_half + off_elem);
+    float4* loc4 = reinterpret_cast<float4*>(d_buf_fp32 + off_elem);
+    uint2* dst4 = reinterpret_cast<uint2*>(h_my_sock_half + off_elem);
+    for (int i = idx; i < n4; i += gridDim.x * blockDim.x) {
+        uint2 ua = a4[i], ub = b4[i];
+        float2 fa0 = __half22float2(*reinterpret_cast<const half2*>(&ua.x));
+        float2 fa1 = __half22float2(*reinterpret_cast<const half2*>(&ua.y));
+        float2 fb0 = __half22float2(*reinterpret_cast<const half2*>(&ub.x));
+        float2 fb1 = __half22float2(*reinterpret_cast<const half2*>(&ub.y));
+        float4 s = make_float4(fa0.x + fb0.x, fa0.y + fb0.y, fa1.x + fb1.x, fa1.y + fb1.y);
+        loc4[i] = s;
+        half2 s0 = __floats2half2_rn(s.x, s.y), s1 = __floats2half2_rn(s.z, s.w);
+        uint2 out;
+        out.x = *reinterpret_cast<const uint32_t*>(&s0);
+        out.y = *reinterpret_cast<const uint32_t*>(&s1);
+        dst4[i] = out;
+    }
+}
+
+__global__ void pf_ar_stage2_xsock_sum_kernel(
+    const half* __restrict__ h_other_sock,
+    half* __restrict__ d_my_half, float* __restrict__ d_buf_fp32,
+    int32_t off_elem, int32_t count_elem) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int n4 = count_elem >> 2;
+    const uint2* b4 = reinterpret_cast<const uint2*>(h_other_sock + off_elem);
+    uint2* dh4 = reinterpret_cast<uint2*>(d_my_half + off_elem);
+    float4* df4 = reinterpret_cast<float4*>(d_buf_fp32 + off_elem);
+    for (int i = idx; i < n4; i += gridDim.x * blockDim.x) {
+        float4 loc = df4[i];
+        uint2 ub = b4[i];
+        float2 fb0 = __half22float2(*reinterpret_cast<const half2*>(&ub.x));
+        float2 fb1 = __half22float2(*reinterpret_cast<const half2*>(&ub.y));
+        float4 tot = make_float4(loc.x + fb0.x, loc.y + fb0.y, loc.z + fb1.x, loc.w + fb1.y);
+        df4[i] = tot;
+        half2 h0 = __floats2half2_rn(tot.x, tot.y);
+        half2 h1 = __floats2half2_rn(tot.z, tot.w);
+        uint2 out;
+        out.x = *reinterpret_cast<const uint32_t*>(&h0);
+        out.y = *reinterpret_cast<const uint32_t*>(&h1);
+        dh4[i] = out;
+    }
+}
+
+// Pure-FP16 Zero-Stage0 Group-128 INT8 Cross-Socket AllReduce Kernels (2.57x less HBM!)
+__global__ void __launch_bounds__(256) pf_ar_stage1_nvlink_rs_g128i8_fp16_kernel(
+    const half* __restrict__ d_my_half, const half* __restrict__ d_peer_half,
+    half* __restrict__ d_loc_half, int8_t* __restrict__ h_my_sock_i8, half* __restrict__ h_my_sock_sc,
+    int32_t off_elem, int32_t count_elem) {
+    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int total_warps = (gridDim.x * blockDim.x) >> 5;
+    const int num_g   = count_elem >> 7;
+    const int g0_base = off_elem >> 7;
+
+    for (int g = warp_id; g < num_g; g += total_warps) {
+        const int base = off_elem + (g << 7);
+        uint2 ua = reinterpret_cast<const uint2*>(d_my_half + base)[lane];
+        uint2 ub = reinterpret_cast<const uint2*>(d_peer_half + base)[lane];
+        float2 fa0 = __half22float2(*reinterpret_cast<const half2*>(&ua.x));
+        float2 fa1 = __half22float2(*reinterpret_cast<const half2*>(&ua.y));
+        float2 fb0 = __half22float2(*reinterpret_cast<const half2*>(&ub.x));
+        float2 fb1 = __half22float2(*reinterpret_cast<const half2*>(&ub.y));
+        float4 s = make_float4(fa0.x + fb0.x, fa0.y + fb0.y, fa1.x + fb1.x, fa1.y + fb1.y);
+
+        half2 lh0 = __floats2half2_rn(s.x, s.y);
+        half2 lh1 = __floats2half2_rn(s.z, s.w);
+        uint2 lpk;
+        lpk.x = *reinterpret_cast<const uint32_t*>(&lh0);
+        lpk.y = *reinterpret_cast<const uint32_t*>(&lh1);
+        reinterpret_cast<uint2*>(d_loc_half + base)[lane] = lpk;
+
+        float mx = fmaxf(fmaxf(fabsf(s.x), fabsf(s.y)), fmaxf(fabsf(s.z), fabsf(s.w)));
+        mx = fmaxf(mx, 1e-8f);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
+        float sc = mx / 127.0f;
+        float inv = 1.0f / sc;
+        if (lane == 0) h_my_sock_sc[g0_base + g] = __float2half(sc);
+
+        int q0 = max(-127, min(127, __float2int_rn(s.x * inv)));
+        int q1 = max(-127, min(127, __float2int_rn(s.y * inv)));
+        int q2 = max(-127, min(127, __float2int_rn(s.z * inv)));
+        int q3 = max(-127, min(127, __float2int_rn(s.w * inv)));
+        uint32_t pk = (static_cast<uint32_t>(q0 & 0xFF)) |
+                      (static_cast<uint32_t>(q1 & 0xFF) << 8) |
+                      (static_cast<uint32_t>(q2 & 0xFF) << 16) |
+                      (static_cast<uint32_t>(q3 & 0xFF) << 24);
+        reinterpret_cast<uint32_t*>(h_my_sock_i8 + base)[lane] = pk;
+    }
+}
+
+__global__ void __launch_bounds__(256) pf_ar_stage2_xsock_sum_g128i8_fp16_kernel(
+    const int8_t* __restrict__ h_other_sock_i8, const half* __restrict__ h_other_sock_sc,
+    const half* __restrict__ d_loc_half, half* __restrict__ d_my_half,
+    int32_t off_elem, int32_t count_elem) {
+    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int total_warps = (gridDim.x * blockDim.x) >> 5;
+    const int num_g   = count_elem >> 7;
+    const int g0_base = off_elem >> 7;
+
+    for (int g = warp_id; g < num_g; g += total_warps) {
+        const int base = off_elem + (g << 7);
+        float sc = (lane == 0) ? __half2float(h_other_sock_sc[g0_base + g]) : 0.0f;
+        sc = __shfl_sync(0xFFFFFFFFu, sc, 0);
+
+        uint32_t pk = reinterpret_cast<const uint32_t*>(h_other_sock_i8 + base)[lane];
+        uint2 lu    = reinterpret_cast<const uint2*>(d_loc_half + base)[lane];
+        float2 l0 = __half22float2(*reinterpret_cast<const half2*>(&lu.x));
+        float2 l1 = __half22float2(*reinterpret_cast<const half2*>(&lu.y));
+        int8_t b0 = static_cast<int8_t>(pk & 0xFF);
+        int8_t b1 = static_cast<int8_t>((pk >> 8) & 0xFF);
+        int8_t b2 = static_cast<int8_t>((pk >> 16) & 0xFF);
+        int8_t b3 = static_cast<int8_t>((pk >> 24) & 0xFF);
+        half2 h0 = __floats2half2_rn(fmaf(static_cast<float>(b0), sc, l0.x),
+                                     fmaf(static_cast<float>(b1), sc, l0.y));
+        half2 h1 = __floats2half2_rn(fmaf(static_cast<float>(b2), sc, l1.x),
+                                     fmaf(static_cast<float>(b3), sc, l1.y));
+        uint2 out;
+        out.x = *reinterpret_cast<const uint32_t*>(&h0);
+        out.y = *reinterpret_cast<const uint32_t*>(&h1);
+        reinterpret_cast<uint2*>(d_my_half + base)[lane] = out;
+    }
+}
+
+__global__ void __launch_bounds__(256) pf_ar_stage3_nvlink_ag_fp16_kernel(
+    const half* __restrict__ d_peer_half, half* __restrict__ d_my_half,
+    int32_t off_elem, int32_t count_elem) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n8  = count_elem >> 3;
+    const uint4* p8 = reinterpret_cast<const uint4*>(d_peer_half + off_elem);
+    uint4* m8       = reinterpret_cast<uint4*>(d_my_half + off_elem);
+    for (int i = idx; i < n8; i += gridDim.x * blockDim.x) m8[i] = p8[i];
+}
+
+__global__ void pf_ar_stage3_nvlink_ag_kernel(
+    const half* __restrict__ d_peer_half, float* __restrict__ d_buf_fp32,
+    int32_t off_elem, int32_t count_elem) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int n8 = count_elem >> 3; // 16-byte uint4 NVLink burst!
+    const uint4* p8 = reinterpret_cast<const uint4*>(d_peer_half + off_elem);
+    float4* df4 = reinterpret_cast<float4*>(d_buf_fp32 + off_elem);
+    for (int i = idx; i < n8; i += gridDim.x * blockDim.x) {
+        uint4 u = p8[i];
+        const auto* hp = reinterpret_cast<const half2*>(&u);
+        float2 f0 = __half22float2(hp[0]), f1 = __half22float2(hp[1]);
+        float2 f2 = __half22float2(hp[2]), f3 = __half22float2(hp[3]);
+        df4[i * 2]     = make_float4(f0.x, f0.y, f1.x, f1.y);
+        df4[i * 2 + 1] = make_float4(f2.x, f2.y, f3.x, f3.y);
+    }
+}
+
+} // namespace
+
+Tp4Communicator::~Tp4Communicator() {
+    for (int g = 0; g < num_gpus_; ++g) {
+        cudaSetDevice(g);
+        if (d_peer_scratch_[g]) { cudaFree(d_peer_scratch_[g]); d_peer_scratch_[g] = nullptr; }
+        if (d_epoch_[g])        { cudaFree(d_epoch_[g]);        d_epoch_[g] = nullptr; }
+        if (d_nvlink_buf_[g])   { cudaFree(d_nvlink_buf_[g]);   d_nvlink_buf_[g] = nullptr; }
+        if (d_nvlink_flag_[g])  { cudaFree(d_nvlink_flag_[g]);  d_nvlink_flag_[g] = nullptr; }
+        if (d_nvlink_epoch_[g]) { cudaFree(d_nvlink_epoch_[g]); d_nvlink_epoch_[g] = nullptr; }
+        if (d_pf_peer_half_[g]) { cudaFree(d_pf_peer_half_[g]); d_pf_peer_half_[g] = nullptr; }
+        if (d_pf_ag_half_[g])   { cudaFree(d_pf_ag_half_[g]);   d_pf_ag_half_[g] = nullptr; }
+        if (d_pf_nv_flags_[g])  { cudaFree(d_pf_nv_flags_[g]);  d_pf_nv_flags_[g] = nullptr; }
+    }
+    if (ch_)             { cudaFreeHost(ch_);             ch_ = nullptr; }
+    if (ch_s1_)          { cudaFreeHost(ch_s1_);          ch_s1_ = nullptr; }
+    if (h_pf_sock0_half_){ cudaFreeHost(h_pf_sock0_half_); h_pf_sock0_half_ = nullptr; }
+    if (h_pf_sock1_half_){ cudaFreeHost(h_pf_sock1_half_); h_pf_sock1_half_ = nullptr; }
+    if (h_pf_flags_)     { cudaFreeHost(h_pf_flags_);     h_pf_flags_ = nullptr; }
+}
+
+Status Tp4Communicator::init(int32_t num_gpus) {
+    if (num_gpus != 4) {
+        return Status::Error("Tp4Communicator requires exactly 4 GPUs");
+    }
+    num_gpus_ = 4;
+
+    const int pairs[4][2] = {{0, 1}, {1, 0}, {2, 3}, {3, 2}};
+    for (int p = 0; p < 4; ++p) {
+        int a = pairs[p][0], b = pairs[p][1];
+        cudaSetDevice(a);
+        int can_p2p = 0;
+        cudaDeviceCanAccessPeer(&can_p2p, a, b);
+        if (!can_p2p) {
+            return Status::Error("NVLink P2P unavailable between GPU " + std::to_string(a) +
+                                 " and GPU " + std::to_string(b));
+        }
+        cudaError_t err = cudaDeviceEnablePeerAccess(b, 0);
+        if (err != cudaSuccess && err != cudaErrorPeerAccessAlreadyEnabled) {
+            return Status::Error("cudaDeviceEnablePeerAccess failed");
+        }
+        if (err == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+    }
+
+    // NUMA-Symmetric Dual Channels (ch_ on NUMA 0 for GPU 0/1, ch_s1_ on NUMA 1 for GPU 2/3)
+    //   -> 100% Posted PCIe Writes cross-socket + 100% Local-NUMA reads & flag polls (0 cross-UPI reads!)
+    ht_set_numa_membind(0);
+    cudaSetDevice(0);
+    bool ok_ch0 = (cudaHostAlloc(&ch_, sizeof(Tp4CommChannel), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
+    if (ok_ch0) std::memset(ch_, 0, sizeof(Tp4CommChannel));
+    ht_set_numa_membind(1);
+    cudaSetDevice(2);
+    bool ok_ch1 = (cudaHostAlloc(&ch_s1_, sizeof(Tp4CommChannel), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
+    if (ok_ch1) std::memset(ch_s1_, 0, sizeof(Tp4CommChannel));
+    ht_set_numa_membind(-1);
+    cudaSetDevice(0);
+    if (!ok_ch0 || !ok_ch1) {
+        return Status::Error("cudaHostAlloc failed for NUMA-symmetric Tp4CommChannel");
+    }
+
+    for (int g = 0; g < 4; ++g) {
+        cudaSetDevice(g);
+        if (cudaMalloc(&d_peer_scratch_[g], HT_AR_MAX_ELEMS * sizeof(float)) != cudaSuccess) {
+            return Status::Error("cudaMalloc failed for peer scratch on GPU " + std::to_string(g));
+        }
+        if (cudaMalloc(&d_epoch_[g], sizeof(uint32_t)) != cudaSuccess) {
+            return Status::Error("cudaMalloc failed for d_epoch on GPU " + std::to_string(g));
+        }
+        cudaMemset(d_epoch_[g], 0, sizeof(uint32_t));
+        if (cudaMalloc(&d_nvlink_buf_[g], 2ULL * 65536 * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&d_nvlink_flag_[g], sizeof(uint32_t)) != cudaSuccess ||
+            cudaMalloc(&d_nvlink_epoch_[g], sizeof(uint32_t)) != cudaSuccess) {
+            return Status::Error("cudaMalloc failed for NVLink P2P buffers on GPU " + std::to_string(g));
+        }
+        cudaMemset(d_nvlink_flag_[g], 0, sizeof(uint32_t));
+        cudaMemset(d_nvlink_epoch_[g], 0, sizeof(uint32_t));
+    }
+    return Status::OK();
+}
+
+void Tp4Communicator::reset() {
+    auto zero_ch = [](Tp4CommChannel* c) {
+        if (!c) return;
+        std::memset(c->arrive_stage1, 0, sizeof(c->arrive_stage1));
+        std::memset(c->arrive_stage2, 0, sizeof(c->arrive_stage2));
+        std::memset(c->arrive_stage3, 0, sizeof(c->arrive_stage3));
+        std::memset(c->arrive_stage4, 0, sizeof(c->arrive_stage4));
+        std::memset(c->argmax_stage1, 0, sizeof(c->argmax_stage1));
+        std::memset(c->argmax_stage2, 0, sizeof(c->argmax_stage2));
+    };
+    zero_ch(ch_);
+    zero_ch(ch_s1_);
+    for (int g = 0; g < num_gpus_; ++g) {
+        cudaSetDevice(g);
+        if (d_epoch_[g])        cudaMemset(d_epoch_[g], 0, sizeof(uint32_t));
+        if (d_nvlink_flag_[g])  cudaMemset(d_nvlink_flag_[g], 0, sizeof(uint32_t));
+        if (d_nvlink_epoch_[g]) cudaMemset(d_nvlink_epoch_[g], 0, sizeof(uint32_t));
+    }
+}
+
+__device__ __forceinline__ void ht_l2_prefetch_range(const uint8_t* base, size_t n_bytes, int worker_tid, int worker_stride) {
+    if (!base || n_bytes < 128) return;
+    const size_t n_lines = n_bytes >> 7;
+    for (size_t line = static_cast<size_t>(worker_tid); line < n_lines; line += static_cast<size_t>(worker_stride)) {
+        const uint8_t* addr = base + (line << 7);
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(addr));
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Fast 512-Thread FP16 Hierarchical 3-Barrier AllReduce for Small-M (M=2..4, 100% CUDA Graph safe!)
+//   Cuts cross-socket PCIe & NVLink bytes in HALF using vectorized uint4 (8 halfs/xfer)
+//   AND saves 1 full cross-socket PCIe barrier vs split-half (with optional co-launched L2 prefetch)!
+// -----------------------------------------------------------------------------
+__global__ void __launch_bounds__(512) tp4_hier_allreduce_smallM_fp16_kernel(
+    int32_t rank,
+    float* __restrict__ d_buf_fp32,
+    float* __restrict__ d_my_scratch,
+    float* __restrict__ d_nvlink_peer_scratch,
+    Tp4CommChannel* __restrict__ my_ch,
+    Tp4CommChannel* __restrict__ peer_ch,
+    uint32_t* __restrict__ d_epoch,
+    int32_t n_elems,
+    const uint8_t* __restrict__ pf0 = nullptr, size_t pf0_bytes = 0,
+    const uint8_t* __restrict__ pf1 = nullptr, size_t pf1_bytes = 0,
+    const uint8_t* __restrict__ pf2 = nullptr, size_t pf2_bytes = 0) {
+    if (blockIdx.x > 0) {
+        const int wtid = (blockIdx.x - 1) * blockDim.x + threadIdx.x;
+        const int wstr = (gridDim.x - 1) * blockDim.x;
+        ht_l2_prefetch_range(pf0, pf0_bytes, wtid, wstr);
+        ht_l2_prefetch_range(pf1, pf1_bytes, wtid, wstr);
+        ht_l2_prefetch_range(pf2, pf2_bytes, wtid, wstr);
+        return;
+    }
+    __shared__ uint32_t s_ep;
+    const uint32_t epoch = next_epoch(d_epoch, &s_ep);
+    const int tid = threadIdx.x;
+    const bool is_socket_leader = (rank == 0 || rank == 2);
+    const int peer_rank = rank ^ 1;
+    const int other_leader = (rank == 0) ? 2 : 0;
+
+    const int n8 = n_elems >> 3;
+    const int32_t slot_off8 = static_cast<int32_t>((epoch & 1u) * (HT_AR_MAX_ELEMS >> 3));
+    auto* buf4      = reinterpret_cast<float4*>(d_buf_fp32);
+    auto* my_scr8   = reinterpret_cast<uint4*>(d_my_scratch) + slot_off8;
+    auto* peer_scr8 = reinterpret_cast<uint4*>(d_nvlink_peer_scratch) + slot_off8;
+
+    auto pack8 = [](float4 a, float4 b) -> uint4 {
+        uint4 out;
+        auto* h2 = reinterpret_cast<half2*>(&out);
+        h2[0] = __floats2half2_rn(a.x, a.y);
+        h2[1] = __floats2half2_rn(a.z, a.w);
+        h2[2] = __floats2half2_rn(b.x, b.y);
+        h2[3] = __floats2half2_rn(b.z, b.w);
+        return out;
+    };
+    auto add_unpack8 = [](uint4 u, uint4 v, float4& o0, float4& o1) -> uint4 {
+        const auto* ha = reinterpret_cast<const half2*>(&u);
+        const auto* hb = reinterpret_cast<const half2*>(&v);
+        float2 f0 = __half22float2(ha[0]), g0 = __half22float2(hb[0]);
+        float2 f1 = __half22float2(ha[1]), g1 = __half22float2(hb[1]);
+        float2 f2 = __half22float2(ha[2]), g2 = __half22float2(hb[2]);
+        float2 f3 = __half22float2(ha[3]), g3 = __half22float2(hb[3]);
+        o0 = make_float4(f0.x + g0.x, f0.y + g0.y, f1.x + g1.x, f1.y + g1.y);
+        o1 = make_float4(f2.x + g2.x, f2.y + g2.y, f3.x + g3.x, f3.y + g3.y);
+        uint4 out;
+        auto* ho = reinterpret_cast<half2*>(&out);
+        ho[0] = __floats2half2_rn(o0.x, o0.y);
+        ho[1] = __floats2half2_rn(o0.z, o0.w);
+        ho[2] = __floats2half2_rn(o1.x, o1.y);
+        ho[3] = __floats2half2_rn(o1.z, o1.w);
+        return out;
+    };
+
+    if (!is_socket_leader) {
+        for (int i = tid; i < n8; i += blockDim.x) {
+            my_scr8[i] = pack8(buf4[i * 2], buf4[i * 2 + 1]);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            st_release_sys_u32(&my_ch->arrive_stage1[rank], epoch);
+            wait_sys_epoch(&my_ch->arrive_stage3[peer_rank], epoch);
+        }
+        __syncthreads();
+        for (int i = tid; i < n8; i += blockDim.x) {
+            uint4 p = peer_scr8[i];
+            const auto* hp = reinterpret_cast<const half2*>(&p);
+            float2 f0 = __half22float2(hp[0]), f1 = __half22float2(hp[1]);
+            float2 f2 = __half22float2(hp[2]), f3 = __half22float2(hp[3]);
+            buf4[i * 2]     = make_float4(f0.x, f0.y, f1.x, f1.y);
+            buf4[i * 2 + 1] = make_float4(f2.x, f2.y, f3.x, f3.y);
+        }
+    } else {
+        if (tid == 0) wait_sys_epoch(&my_ch->arrive_stage1[peer_rank], epoch);
+        __syncthreads();
+
+        // Posted PCIe Write into remote peer_ch + Local-NUMA Read from my_ch (0 cross-UPI reads!)
+        auto* peer_dst8 = reinterpret_cast<uint4*>(peer_ch->sock0_sum) + slot_off8;
+        auto* my_src8   = reinterpret_cast<uint4*>(my_ch->sock0_sum) + slot_off8;
+
+        for (int i = tid; i < n8; i += blockDim.x) {
+            uint4 mine = pack8(buf4[i * 2], buf4[i * 2 + 1]);
+            uint4 peer = peer_scr8[i];
+            float4 s0, s1;
+            uint4 s8 = add_unpack8(mine, peer, s0, s1);
+            buf4[i * 2]     = s0;
+            buf4[i * 2 + 1] = s1;
+            peer_dst8[i]    = s8;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            st_release_sys_u32(&peer_ch->arrive_stage2[rank], epoch);
+            wait_sys_epoch(&my_ch->arrive_stage2[other_leader], epoch);
+        }
+        __syncthreads();
+
+        for (int i = tid; i < n8; i += blockDim.x) {
+            uint4 mine  = pack8(buf4[i * 2], buf4[i * 2 + 1]);
+            uint4 other = my_src8[i];
+            float4 t0, t1;
+            uint4 t8 = add_unpack8(mine, other, t0, t1);
+            buf4[i * 2]     = t0;
+            buf4[i * 2 + 1] = t1;
+            my_scr8[i]      = t8;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            st_release_sys_u32(&my_ch->arrive_stage3[rank], epoch);
+        }
+    }
+}
+
+// Fused DFly2.1 Small-M NUMA Posted-Write FP16 AllReduce + Post-RMSNorm + Residual Add
+__global__ void __launch_bounds__(512) tp4_hier_allreduce_smallM_fp16_resadd_kernel(
+    int32_t rank,
+    float* __restrict__ d_buf_fp32,
+    float* __restrict__ d_h_MD,
+    const float* __restrict__ d_post_norm_w,
+    float* __restrict__ d_my_scratch,
+    float* __restrict__ d_nvlink_peer_scratch,
+    Tp4CommChannel* __restrict__ my_ch,
+    Tp4CommChannel* __restrict__ peer_ch,
+    uint32_t* __restrict__ d_epoch,
+    int32_t M, int32_t D, float rms_eps) {
+    __shared__ uint32_t s_ep;
+    const uint32_t epoch = next_epoch(d_epoch, &s_ep);
+    const int tid = threadIdx.x;
+    const bool is_socket_leader = (rank == 0 || rank == 2);
+    const int peer_rank = rank ^ 1;
+    const int other_leader = (rank == 0) ? 2 : 0;
+
+    const int n_elems = M * D;
+    const int n8 = n_elems >> 3;
+    const int32_t slot_off8 = static_cast<int32_t>((epoch & 1u) * (HT_AR_MAX_ELEMS >> 3));
+    auto* buf4      = reinterpret_cast<float4*>(d_buf_fp32);
+    auto* h4        = reinterpret_cast<float4*>(d_h_MD);
+    auto* my_scr8   = reinterpret_cast<uint4*>(d_my_scratch) + slot_off8;
+    auto* peer_scr8 = reinterpret_cast<uint4*>(d_nvlink_peer_scratch) + slot_off8;
+
+    auto pack8 = [](float4 a, float4 b) -> uint4 {
+        uint4 out;
+        auto* h2 = reinterpret_cast<half2*>(&out);
+        h2[0] = __floats2half2_rn(a.x, a.y);
+        h2[1] = __floats2half2_rn(a.z, a.w);
+        h2[2] = __floats2half2_rn(b.x, b.y);
+        h2[3] = __floats2half2_rn(b.z, b.w);
+        return out;
+    };
+    auto add_unpack8 = [](uint4 u, uint4 v, float4& o0, float4& o1) -> uint4 {
+        const auto* ha = reinterpret_cast<const half2*>(&u);
+        const auto* hb = reinterpret_cast<const half2*>(&v);
+        float2 f0 = __half22float2(ha[0]), g0 = __half22float2(hb[0]);
+        float2 f1 = __half22float2(ha[1]), g1 = __half22float2(hb[1]);
+        float2 f2 = __half22float2(ha[2]), g2 = __half22float2(hb[2]);
+        float2 f3 = __half22float2(ha[3]), g3 = __half22float2(hb[3]);
+        o0 = make_float4(f0.x + g0.x, f0.y + g0.y, f1.x + g1.x, f1.y + g1.y);
+        o1 = make_float4(f2.x + g2.x, f2.y + g2.y, f3.x + g3.x, f3.y + g3.y);
+        uint4 out;
+        auto* ho = reinterpret_cast<half2*>(&out);
+        ho[0] = __floats2half2_rn(o0.x, o0.y);
+        ho[1] = __floats2half2_rn(o0.z, o0.w);
+        ho[2] = __floats2half2_rn(o1.x, o1.y);
+        ho[3] = __floats2half2_rn(o1.z, o1.w);
+        return out;
+    };
+
+    if (!is_socket_leader) {
+        for (int i = tid; i < n8; i += blockDim.x) {
+            my_scr8[i] = pack8(buf4[i * 2], buf4[i * 2 + 1]);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            st_release_sys_u32(&my_ch->arrive_stage1[rank], epoch);
+            wait_sys_epoch(&my_ch->arrive_stage3[peer_rank], epoch);
+        }
+        __syncthreads();
+        if (!d_post_norm_w) {
+            for (int i = tid; i < n8; i += blockDim.x) {
+                uint4 p = peer_scr8[i];
+                const auto* hp = reinterpret_cast<const half2*>(&p);
+                float2 f0 = __half22float2(hp[0]), f1 = __half22float2(hp[1]);
+                float2 f2 = __half22float2(hp[2]), f3 = __half22float2(hp[3]);
+                float4 a0 = h4[i * 2], a1 = h4[i * 2 + 1];
+                h4[i * 2]     = make_float4(a0.x + f0.x, a0.y + f0.y, a0.z + f1.x, a0.w + f1.y);
+                h4[i * 2 + 1] = make_float4(a1.x + f2.x, a1.y + f2.y, a1.z + f3.x, a1.w + f3.y);
+            }
+        } else {
+            for (int i = tid; i < n8; i += blockDim.x) {
+                uint4 p = peer_scr8[i];
+                const auto* hp = reinterpret_cast<const half2*>(&p);
+                float2 f0 = __half22float2(hp[0]), f1 = __half22float2(hp[1]);
+                float2 f2 = __half22float2(hp[2]), f3 = __half22float2(hp[3]);
+                buf4[i * 2]     = make_float4(f0.x, f0.y, f1.x, f1.y);
+                buf4[i * 2 + 1] = make_float4(f2.x, f2.y, f3.x, f3.y);
+            }
+        }
+    } else {
+        if (tid == 0) wait_sys_epoch(&my_ch->arrive_stage1[peer_rank], epoch);
+        __syncthreads();
+        auto* peer_dst8 = reinterpret_cast<uint4*>(peer_ch->sock0_sum) + slot_off8;
+        auto* my_src8   = reinterpret_cast<uint4*>(my_ch->sock0_sum) + slot_off8;
+
+        for (int i = tid; i < n8; i += blockDim.x) {
+            uint4 mine = pack8(buf4[i * 2], buf4[i * 2 + 1]);
+            uint4 peer = peer_scr8[i];
+            float4 s0, s1;
+            uint4 s8 = add_unpack8(mine, peer, s0, s1);
+            buf4[i * 2]     = s0;
+            buf4[i * 2 + 1] = s1;
+            peer_dst8[i]    = s8;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            st_release_sys_u32(&peer_ch->arrive_stage2[rank], epoch);
+            wait_sys_epoch(&my_ch->arrive_stage2[other_leader], epoch);
+        }
+        __syncthreads();
+        if (!d_post_norm_w) {
+            for (int i = tid; i < n8; i += blockDim.x) {
+                uint4 mine  = pack8(buf4[i * 2], buf4[i * 2 + 1]);
+                uint4 other = my_src8[i];
+                float4 t0, t1;
+                uint4 t8 = add_unpack8(mine, other, t0, t1);
+                my_scr8[i] = t8;
+                float4 a0 = h4[i * 2], a1 = h4[i * 2 + 1];
+                h4[i * 2]     = make_float4(a0.x + t0.x, a0.y + t0.y, a0.z + t0.z, a0.w + t0.w);
+                h4[i * 2 + 1] = make_float4(a1.x + t1.x, a1.y + t1.y, a1.z + t1.z, a1.w + t1.w);
+            }
+        } else {
+            for (int i = tid; i < n8; i += blockDim.x) {
+                uint4 mine  = pack8(buf4[i * 2], buf4[i * 2 + 1]);
+                uint4 other = my_src8[i];
+                float4 t0, t1;
+                uint4 t8 = add_unpack8(mine, other, t0, t1);
+                buf4[i * 2]     = t0;
+                buf4[i * 2 + 1] = t1;
+                my_scr8[i]      = t8;
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            st_release_sys_u32(&my_ch->arrive_stage3[rank], epoch);
+        }
+    }
+
+    if (d_post_norm_w) {
+        __syncthreads();
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        const int D4 = D >> 2;
+        const float4* w4 = reinterpret_cast<const float4*>(d_post_norm_w);
+        for (int m = warp; m < M; m += 16) {
+            const float4* bm = buf4 + static_cast<size_t>(m) * D4;
+            float4*       hm = h4   + static_cast<size_t>(m) * D4;
+            float sq = 0.0f;
+            for (int i = lane; i < D4; i += 32) {
+                float4 v = bm[i];
+                sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sq))));
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, off);
+            const float inv = rsqrtf(sq / static_cast<float>(D) + rms_eps);
+            for (int i = lane; i < D4; i += 32) {
+                float4 b = bm[i];
+                float4 w = __ldg(&w4[i]);
+                float4 h = hm[i];
+                hm[i] = make_float4(
+                    fmaf(b.x * inv, w.x, h.x), fmaf(b.y * inv, w.y, h.y),
+                    fmaf(b.z * inv, w.z, h.z), fmaf(b.w * inv, w.w, h.w));
+            }
+        }
+    }
+}
+
+void Tp4Communicator::allreduce_fp32(int32_t rank, float* d_buf, int32_t n_elems, cudaStream_t stream) {
+    int peer = rank ^ 1;
+    Tp4CommChannel* my_ch   = (rank < 2) ? ch_    : ch_s1_;
+    Tp4CommChannel* peer_ch = (rank < 2) ? ch_s1_ : ch_;
+    tp4_hier_allreduce_fp32_kernel<<<1, 256, 0, stream>>>(
+        rank, d_buf, d_peer_scratch_[rank], d_peer_scratch_[peer], my_ch, peer_ch, d_epoch_[rank], n_elems);
+}
+
+Status Tp4Communicator::init_prefill_buffers(int32_t max_elems) {
+    if (prefill_max_elems_ >= max_elems) return Status::OK();
+    // Free any smaller existing prefill AR buffers cleanly before growing (e.g., 2048 -> 4096)!
+    if (h_pf_sock0_half_) { cudaFreeHost(h_pf_sock0_half_); h_pf_sock0_half_ = nullptr; }
+    if (h_pf_sock1_half_) { cudaFreeHost(h_pf_sock1_half_); h_pf_sock1_half_ = nullptr; }
+    if (h_pf_flags_)      { cudaFreeHost(h_pf_flags_);      h_pf_flags_ = nullptr; }
+    for (int g = 0; g < 4; ++g) {
+        cudaSetDevice(g);
+        if (d_pf_peer_half_[g]) { cudaFree(d_pf_peer_half_[g]); d_pf_peer_half_[g] = nullptr; }
+        if (d_pf_ag_half_[g])   { cudaFree(d_pf_ag_half_[g]);   d_pf_ag_half_[g] = nullptr; }
+        if (d_pf_nv_flags_[g])  { cudaFree(d_pf_nv_flags_[g]);  d_pf_nv_flags_[g] = nullptr; }
+    }
+    prefill_max_elems_ = max_elems;
+    const size_t half_bytes = static_cast<size_t>(max_elems) * sizeof(half);
+    // Double-buffered Group-128 INT8+scale slot size (per-rank half is contiguous: [count_i8][count_sc])
+    const size_t half_max = static_cast<size_t>((max_elems + 1) / 2);
+    const size_t half_slot_bytes = ((half_max + ((half_max + 127) / 128) * sizeof(half) + 255) & ~size_t(255));
+    pf_i8_slot_stride_ = 2 * half_slot_bytes; // [lo-half rank][hi-half rank] per epoch slot
+    const size_t host_bytes = (2 * pf_i8_slot_stride_ > half_bytes) ? (2 * pf_i8_slot_stride_) : half_bytes;
+
+    // NUMA-Symmetric cudaHostAlloc!
+    //   - h_pf_sock0_half_ bound to NUMA Node 0 (local to GPU 0/1 -> 0 UPI write traffic!)
+    //   - h_pf_sock1_half_ bound to NUMA Node 1 (local to GPU 2/3 -> 0 UPI write traffic!)
+    //   - Eliminates random single-socket UPI congestion (+386 ms penalty!) deterministically!
+    ht_set_numa_membind(0);
+    cudaSetDevice(0);
+    bool ok0 = (cudaHostAlloc(&h_pf_sock0_half_, host_bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) &&
+               (cudaHostAlloc(&h_pf_flags_, 64 * sizeof(uint32_t), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
+    if (ok0) std::memset(h_pf_sock0_half_, 0, host_bytes);
+    ht_set_numa_membind(1);
+    cudaSetDevice(2);
+    bool ok1 = (cudaHostAlloc(&h_pf_sock1_half_, host_bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
+    if (ok1) std::memset(h_pf_sock1_half_, 0, host_bytes);
+    ht_set_numa_membind(-1);
+    cudaSetDevice(0);
+    if (!ok0 || !ok1) {
+        return Status::Error("cudaHostAlloc failed for prefill AllReduce buffers");
+    }
+    std::memset(h_pf_flags_, 0, 64 * sizeof(uint32_t));
+    for (int g = 0; g < 4; ++g) {
+        cudaSetDevice(g);
+        if (cudaMalloc(&d_pf_peer_half_[g], half_bytes) != cudaSuccess ||
+            cudaMalloc(&d_pf_ag_half_[g], half_bytes) != cudaSuccess ||
+            cudaMalloc(&d_pf_nv_flags_[g], 16 * sizeof(uint32_t)) != cudaSuccess) {
+            return Status::Error("cudaMalloc failed for d_pf_peer_half on GPU " + std::to_string(g));
+        }
+        cudaMemset(d_pf_nv_flags_[g], 0, 16 * sizeof(uint32_t));
+        pf_epoch_[g] = 0;
+        ag_epoch_[g] = 0;
+    }
+    return Status::OK();
+}
+
+void Tp4Communicator::allreduce_batched_fp16(int32_t rank, float* d_buf_fp32, int32_t n_elems, cudaStream_t stream) {
+    if (n_elems <= HT_AR_MAX_ELEMS) {
+        allreduce_fp32(rank, d_buf_fp32, n_elems, stream);
+        return;
+    }
+    const uint32_t ep = ++pf_epoch_[rank];
+    const int peer = rank ^ 1;         // Intra-socket NVLink peer: 0<->1, 2<->3
+    const int xpeer = rank ^ 2;        // Cross-socket dual-link peer: 0<->2, 1<->3!
+    const bool is_hi_half = (rank & 1) != 0;
+    const int32_t half_n = (n_elems >> 1) & ~7;
+    const int32_t my_off = is_hi_half ? half_n : 0;
+    const int32_t my_cnt = is_hi_half ? (n_elems - half_n) : half_n;
+    const int32_t peer_off = is_hi_half ? 0 : half_n;
+    const int32_t peer_cnt = is_hi_half ? half_n : (n_elems - half_n);
+
+    auto* my_h   = static_cast<half*>(d_pf_peer_half_[rank]);
+    auto* peer_h = static_cast<half*>(d_pf_peer_half_[peer]);
+    constexpr int kBlocks = 32;
+
+    // Stage 0: Pack FP32 -> FP16 (uint4 16B) into NVLink VRAM + Pure-VRAM NVLink barrier!
+    pf_ar_stage0_pack_half_kernel<<<kBlocks, 256, 0, stream>>>(d_buf_fp32, my_h, n_elems);
+    pf_nv_signal_wait_kernel<<<1, 1, 0, stream>>>(&d_pf_nv_flags_[rank][0], &d_pf_nv_flags_[peer][0], ep);
+
+    if ((my_off & 127) == 0 && (my_cnt & 127) == 0) {
+        // Zero-Switch Double-Buffered Group-128 INT8 Mapped-PCIe AllReduce (no DMA engine switch!)
+        const size_t slot_off = static_cast<size_t>(ep & 1u) * pf_i8_slot_stride_;
+        auto* my_sock_base = static_cast<uint8_t*>((rank < 2) ? h_pf_sock0_half_ : h_pf_sock1_half_) + slot_off;
+        auto* ot_sock_base = static_cast<uint8_t*>((rank < 2) ? h_pf_sock1_half_ : h_pf_sock0_half_) + slot_off;
+        auto* my_i8 = reinterpret_cast<int8_t*>(my_sock_base);
+        auto* my_sc = reinterpret_cast<half*>(my_sock_base + prefill_max_elems_);
+        auto* ot_i8 = reinterpret_cast<const int8_t*>(ot_sock_base);
+        auto* ot_sc = reinterpret_cast<const half*>(ot_sock_base + prefill_max_elems_);
+
+        pf_ar_stage1_nvlink_rs_g128i8_kernel<<<kBlocks, 256, 0, stream>>>(
+            my_h, peer_h, d_buf_fp32, my_i8, my_sc, my_off, my_cnt);
+        pf_ar_signal_wait_kernel<<<1, 1, 0, stream>>>(h_pf_flags_, 8 + rank, 8 + xpeer, ep);
+
+        pf_ar_stage2_xsock_sum_g128i8_kernel<<<kBlocks, 256, 0, stream>>>(
+            ot_i8, ot_sc, my_h, d_buf_fp32, my_off, my_cnt);
+        pf_nv_signal_wait_kernel<<<1, 1, 0, stream>>>(&d_pf_nv_flags_[rank][1], &d_pf_nv_flags_[peer][1], ep);
+
+        pf_ar_stage3_nvlink_ag_kernel<<<kBlocks, 256, 0, stream>>>(peer_h, d_buf_fp32, peer_off, peer_cnt);
+        pf_nv_signal_wait_kernel<<<1, 1, 0, stream>>>(&d_pf_nv_flags_[rank][2], &d_pf_nv_flags_[peer][2], ep);
+    } else {
+        auto* my_sock = static_cast<half*>((rank < 2) ? h_pf_sock0_half_ : h_pf_sock1_half_);
+        auto* ot_sock = static_cast<half*>((rank < 2) ? h_pf_sock1_half_ : h_pf_sock0_half_);
+        pf_ar_stage1_nvlink_rs_kernel<<<kBlocks, 256, 0, stream>>>(my_h, peer_h, d_buf_fp32, my_sock, my_off, my_cnt);
+        pf_ar_signal_wait_kernel<<<1, 1, 0, stream>>>(h_pf_flags_, 8 + rank, 8 + xpeer, ep);
+
+        pf_ar_stage2_xsock_sum_kernel<<<kBlocks, 256, 0, stream>>>(ot_sock, my_h, d_buf_fp32, my_off, my_cnt);
+        pf_nv_signal_wait_kernel<<<1, 1, 0, stream>>>(&d_pf_nv_flags_[rank][1], &d_pf_nv_flags_[peer][1], ep);
+
+        pf_ar_stage3_nvlink_ag_kernel<<<kBlocks, 256, 0, stream>>>(peer_h, d_buf_fp32, peer_off, peer_cnt);
+        pf_nv_signal_wait_kernel<<<1, 1, 0, stream>>>(&d_pf_nv_flags_[rank][2], &d_pf_nv_flags_[peer][2], ep);
+        pf_ar_signal_wait_kernel<<<1, 1, 0, stream>>>(h_pf_flags_, 32 + rank, 32 + xpeer, ep);
+    }
+}
+
+void Tp4Communicator::allreduce_batched_fp16_direct(
+    int32_t rank, int32_t elem_off, int32_t n_elems, void* d_loc_scratch_fp16, cudaStream_t stream) {
+    const uint32_t ep = ++pf_epoch_[rank];
+    const int peer  = rank ^ 1;
+    const int xpeer = rank ^ 2;
+    const bool is_hi_half = (rank & 1) != 0;
+    const int32_t half_n  = (n_elems >> 1) & ~127;
+    const int32_t my_off  = is_hi_half ? half_n : 0;
+    const int32_t my_cnt  = is_hi_half ? (n_elems - half_n) : half_n;
+    const int32_t peer_off = is_hi_half ? 0 : half_n;
+    const int32_t peer_cnt = is_hi_half ? half_n : (n_elems - half_n);
+
+    auto* my_h   = static_cast<half*>(d_pf_peer_half_[rank]) + elem_off;
+    auto* peer_h = static_cast<half*>(d_pf_peer_half_[peer]) + elem_off;
+    auto* loc_h  = static_cast<half*>(d_loc_scratch_fp16) + elem_off;
+    constexpr int kBlocks = 32;
+
+    // ZERO STAGE 0! Producer (o_proj / routed_up) already wrote FP16 directly to d_pf_peer_half_[rank]!
+    pf_nv_signal_wait_kernel<<<1, 1, 0, stream>>>(&d_pf_nv_flags_[rank][0], &d_pf_nv_flags_[peer][0], ep);
+
+    const size_t slot_off = static_cast<size_t>(ep & 1u) * pf_i8_slot_stride_;
+    auto* my_sock_base = static_cast<uint8_t*>((rank < 2) ? h_pf_sock0_half_ : h_pf_sock1_half_) + slot_off;
+    auto* ot_sock_base = static_cast<uint8_t*>((rank < 2) ? h_pf_sock1_half_ : h_pf_sock0_half_) + slot_off;
+    auto* my_i8 = reinterpret_cast<int8_t*>(my_sock_base);
+    auto* my_sc = reinterpret_cast<half*>(my_sock_base + prefill_max_elems_);
+    auto* ot_i8 = reinterpret_cast<const int8_t*>(ot_sock_base);
+    auto* ot_sc = reinterpret_cast<const half*>(ot_sock_base + prefill_max_elems_);
+
+    pf_ar_stage1_nvlink_rs_g128i8_fp16_kernel<<<kBlocks, 256, 0, stream>>>(
+        my_h, peer_h, loc_h, my_i8, my_sc, my_off, my_cnt);
+    pf_ar_signal_wait_kernel<<<1, 1, 0, stream>>>(h_pf_flags_, 8 + rank, 8 + xpeer, ep);
+
+    pf_ar_stage2_xsock_sum_g128i8_fp16_kernel<<<kBlocks, 256, 0, stream>>>(
+        ot_i8, ot_sc, loc_h, my_h, my_off, my_cnt);
+    pf_nv_signal_wait_kernel<<<1, 1, 0, stream>>>(&d_pf_nv_flags_[rank][1], &d_pf_nv_flags_[peer][1], ep);
+
+    pf_ar_stage3_nvlink_ag_fp16_kernel<<<kBlocks, 256, 0, stream>>>(
+        peer_h, my_h, peer_off, peer_cnt);
+    pf_nv_signal_wait_kernel<<<1, 1, 0, stream>>>(&d_pf_nv_flags_[rank][2], &d_pf_nv_flags_[peer][2], ep);
+}
+
+// NV2-Aware SP2 Split Reduce-Scatter (0-ULP identical to Stage 1+2, skips Stage 3 FP16 AG!)
+void Tp4Communicator::allreduce_batched_fp16_direct_rs(
+    int32_t rank, int32_t elem_off, int32_t n_elems, void* d_loc_scratch_fp16, cudaStream_t stream) {
+    const uint32_t ep = ++pf_epoch_[rank];
+    const int peer  = rank ^ 1;
+    const int xpeer = rank ^ 2;
+    const bool is_hi_half = (rank & 1) != 0;
+    const int32_t half_n  = (n_elems >> 1) & ~127;
+    const int32_t my_off  = is_hi_half ? half_n : 0;
+    const int32_t my_cnt  = is_hi_half ? (n_elems - half_n) : half_n;
+
+    auto* my_h   = static_cast<half*>(d_pf_peer_half_[rank]) + elem_off;
+    auto* peer_h = static_cast<half*>(d_pf_peer_half_[peer]) + elem_off;
+    auto* loc_h  = static_cast<half*>(d_loc_scratch_fp16) + elem_off;
+    constexpr int kBlocks = 32;
+
+    pf_nv_signal_wait_kernel<<<1, 1, 0, stream>>>(&d_pf_nv_flags_[rank][0], &d_pf_nv_flags_[peer][0], ep);
+
+    const size_t slot_off = static_cast<size_t>(ep & 1u) * pf_i8_slot_stride_;
+    auto* my_sock_base = static_cast<uint8_t*>((rank < 2) ? h_pf_sock0_half_ : h_pf_sock1_half_) + slot_off;
+    auto* ot_sock_base = static_cast<uint8_t*>((rank < 2) ? h_pf_sock1_half_ : h_pf_sock0_half_) + slot_off;
+    auto* my_i8 = reinterpret_cast<int8_t*>(my_sock_base);
+    auto* my_sc = reinterpret_cast<half*>(my_sock_base + prefill_max_elems_);
+    auto* ot_i8 = reinterpret_cast<const int8_t*>(ot_sock_base);
+    auto* ot_sc = reinterpret_cast<const half*>(ot_sock_base + prefill_max_elems_);
+
+    pf_ar_stage1_nvlink_rs_g128i8_fp16_kernel<<<kBlocks, 256, 0, stream>>>(
+        my_h, peer_h, loc_h, my_i8, my_sc, my_off, my_cnt);
+    pf_ar_signal_wait_kernel<<<1, 1, 0, stream>>>(h_pf_flags_, 8 + rank, 8 + xpeer, ep);
+
+    pf_ar_stage2_xsock_sum_g128i8_fp16_kernel<<<kBlocks, 256, 0, stream>>>(
+        ot_i8, ot_sc, loc_h, my_h, my_off, my_cnt);
+}
+
+// -----------------------------------------------------------------------------
+// Dual-Channel Split-Half FP16 AllReduce + Fused RMSNorm + iHC Post-Add
+//   - Saturates BOTH PCIe 3.0 x16 links (0<->2 & 1<->3) in parallel with 2x smaller FP16 payload!
+//   - For M=1: keeps entire reduced [3072] vector in 12 KB SMEM -> ZERO HBM roundtrip!
+//   - Overlaps final Stage-4 release barrier with RMSNorm + iHC compute -> 0 stall cycles!
+//   - 100% Static CUDA Graph safe via device-resident monotonic d_epoch!
+// -----------------------------------------------------------------------------
+template <bool IsSingleToken>
+__global__ void __launch_bounds__(512) tp4_split2ch_fp16_ar_fused_ihc_kernel(
+    int32_t rank,
+    float* __restrict__ d_branch_MD,
+    float* __restrict__ d_streams_M4D,
+    const float* __restrict__ d_h_post_M4,
+    const float* __restrict__ d_post_norm_w,
+    float* __restrict__ d_my_scratch,
+    float* __restrict__ d_nvlink_peer_scratch,
+    Tp4CommChannel* __restrict__ my_ch,
+    Tp4CommChannel* __restrict__ peer_ch,
+    uint32_t* __restrict__ d_epoch,
+    int32_t M, int32_t D, float rms_eps,
+    const uint8_t* __restrict__ pf0 = nullptr, size_t pf0_bytes = 0,
+    const uint8_t* __restrict__ pf1 = nullptr, size_t pf1_bytes = 0,
+    const uint8_t* __restrict__ pf2 = nullptr, size_t pf2_bytes = 0) {
+    if (blockIdx.x > 0) {
+        const int wtid = (blockIdx.x - 1) * blockDim.x + threadIdx.x;
+        const int wstr = (gridDim.x - 1) * blockDim.x;
+        ht_l2_prefetch_range(pf0, pf0_bytes, wtid, wstr);
+        ht_l2_prefetch_range(pf1, pf1_bytes, wtid, wstr);
+        ht_l2_prefetch_range(pf2, pf2_bytes, wtid, wstr);
+        return;
+    }
+    __shared__ uint32_t s_ep;
+    __shared__ float s_red[16];
+    __shared__ alignas(16) float s_b1[IsSingleToken ? 3072 : 4];
+    const uint32_t epoch = next_epoch(d_epoch, &s_ep);
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const int peer  = rank ^ 1;
+    const int xpeer = rank ^ 2;
+    const bool is_hi = (rank & 1) != 0;
+
+    const int32_t n_elems = M * D;
+    const int32_t n8 = n_elems >> 3;
+    const int32_t half_n8 = n8 >> 1;
+    const int32_t my_off8 = is_hi ? half_n8 : 0;
+    const int32_t pr_off8 = is_hi ? 0 : half_n8;
+
+    const int32_t slot_off8 = static_cast<int32_t>((epoch & 1u) * (HT_AR_MAX_ELEMS >> 3));
+    auto* buf4      = reinterpret_cast<float4*>(d_branch_MD);
+    auto* my_scr8   = reinterpret_cast<uint4*>(d_my_scratch) + slot_off8;
+    auto* peer_scr8 = reinterpret_cast<uint4*>(d_nvlink_peer_scratch) + slot_off8;
+    // Posted PCIe Write into peer_ch->sock0_sum (disjoint halves for 0/2 and 1/3!) + Local-NUMA Read from my_ch!
+    auto* peer_dst8 = reinterpret_cast<uint4*>(peer_ch->sock0_sum) + slot_off8;
+    auto* my_src8   = reinterpret_cast<uint4*>(my_ch->sock0_sum) + slot_off8;
+
+    for (int i = tid; i < n8; i += 512) {
+        float4 a = buf4[i * 2];
+        float4 b = buf4[i * 2 + 1];
+        uint4 out;
+        auto* h2 = reinterpret_cast<half2*>(&out);
+        h2[0] = __floats2half2_rn(a.x, a.y);
+        h2[1] = __floats2half2_rn(a.z, a.w);
+        h2[2] = __floats2half2_rn(b.x, b.y);
+        h2[3] = __floats2half2_rn(b.z, b.w);
+        my_scr8[i] = out;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        st_release_sys_u32(&my_ch->arrive_stage1[rank], epoch);
+        wait_sys_epoch(&my_ch->arrive_stage1[peer], epoch);
+    }
+    __syncthreads();
+
+    for (int j = tid; j < half_n8; j += 512) {
+        int i = my_off8 + j;
+        uint4 ua = my_scr8[i];
+        uint4 ub = peer_scr8[i];
+        const auto* ha = reinterpret_cast<const half2*>(&ua);
+        const auto* hb = reinterpret_cast<const half2*>(&ub);
+        float2 fa0 = __half22float2(ha[0]), fb0 = __half22float2(hb[0]);
+        float2 fa1 = __half22float2(ha[1]), fb1 = __half22float2(hb[1]);
+        float2 fa2 = __half22float2(ha[2]), fb2 = __half22float2(hb[2]);
+        float2 fa3 = __half22float2(ha[3]), fb3 = __half22float2(hb[3]);
+        float4 loc0 = make_float4(fa0.x + fb0.x, fa0.y + fb0.y, fa1.x + fb1.x, fa1.y + fb1.y);
+        float4 loc1 = make_float4(fa2.x + fb2.x, fa2.y + fb2.y, fa3.x + fb3.x, fa3.y + fb3.y);
+        buf4[i * 2]     = loc0;
+        buf4[i * 2 + 1] = loc1;
+        uint4 out;
+        auto* ho = reinterpret_cast<half2*>(&out);
+        ho[0] = __floats2half2_rn(loc0.x, loc0.y);
+        ho[1] = __floats2half2_rn(loc0.z, loc0.w);
+        ho[2] = __floats2half2_rn(loc1.x, loc1.y);
+        ho[3] = __floats2half2_rn(loc1.z, loc1.w);
+        peer_dst8[i] = out;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        st_release_sys_u32(&peer_ch->arrive_stage2[rank], epoch);
+        wait_sys_epoch(&my_ch->arrive_stage2[xpeer], epoch);
+    }
+    __syncthreads();
+
+    float4* dst4 = IsSingleToken ? reinterpret_cast<float4*>(s_b1) : buf4;
+    for (int j = tid; j < half_n8; j += 512) {
+        int i = my_off8 + j;
+        float4 loc0 = buf4[i * 2];
+        float4 loc1 = buf4[i * 2 + 1];
+        uint4 ub = my_src8[i];
+        const auto* hb = reinterpret_cast<const half2*>(&ub);
+        float2 g0 = __half22float2(hb[0]);
+        float2 g1 = __half22float2(hb[1]);
+        float2 g2 = __half22float2(hb[2]);
+        float2 g3 = __half22float2(hb[3]);
+        float4 o0 = make_float4(loc0.x + g0.x, loc0.y + g0.y, loc0.z + g1.x, loc0.w + g1.y);
+        float4 o1 = make_float4(loc1.x + g2.x, loc1.y + g2.y, loc1.z + g3.x, loc1.w + g3.y);
+        dst4[i * 2]     = o0;
+        dst4[i * 2 + 1] = o1;
+        uint4 out;
+        auto* ho = reinterpret_cast<half2*>(&out);
+        ho[0] = __floats2half2_rn(o0.x, o0.y);
+        ho[1] = __floats2half2_rn(o0.z, o0.w);
+        ho[2] = __floats2half2_rn(o1.x, o1.y);
+        ho[3] = __floats2half2_rn(o1.z, o1.w);
+        my_scr8[i] = out;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        st_release_sys_u32(&my_ch->arrive_stage3[rank], epoch);
+        wait_sys_epoch(&my_ch->arrive_stage3[peer], epoch);
+    }
+    __syncthreads();
+
+    // Stage 3: NVLink AllGather (pull other half from peer)
+    for (int j = tid; j < half_n8; j += 512) {
+        int i = pr_off8 + j;
+        uint4 p = peer_scr8[i];
+        const auto* hp = reinterpret_cast<const half2*>(&p);
+        float2 f0 = __half22float2(hp[0]), f1 = __half22float2(hp[1]);
+        float2 f2 = __half22float2(hp[2]), f3 = __half22float2(hp[3]);
+        dst4[i * 2]     = make_float4(f0.x, f0.y, f1.x, f1.y);
+        dst4[i * 2 + 1] = make_float4(f2.x, f2.y, f3.x, f3.y);
+    }
+
+    // For M >= 2: Post-RMSNorm + iHC Post-Add runs in dedicated Multi-SM <<<M, 256>>> kernel (Mx HBM bandwidth!)
+    if constexpr (IsSingleToken) {
+        __syncthreads();
+        const int D4 = D >> 2; // 768 float4s
+        const float4* w4 = reinterpret_cast<const float4*>(d_post_norm_w);
+        const float4* b4 = reinterpret_cast<const float4*>(s_b1);
+        float inv = 1.0f;
+        if (d_post_norm_w) {
+            float sq = 0.0f;
+            for (int i = tid; i < D4; i += 512) {
+                float4 v = b4[i];
+                sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sq))));
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+            if (lane == 0) s_red[warp] = sq;
+            __syncthreads();
+            if (warp == 0) {
+                float t = (lane < 16) ? s_red[lane] : 0.0f;
+                #pragma unroll
+                for (int off = 8; off > 0; off >>= 1) t += __shfl_down_sync(0xFFFFFFFFu, t, off);
+                if (lane == 0) s_red[0] = rsqrtf(t / static_cast<float>(D) + rms_eps);
+            }
+            __syncthreads();
+            inv = s_red[0];
+        }
+        const float p0 = d_h_post_M4[0], p1 = d_h_post_M4[1], p2 = d_h_post_M4[2], p3 = d_h_post_M4[3];
+        float4* s0 = reinterpret_cast<float4*>(d_streams_M4D + 0 * D);
+        float4* s1 = reinterpret_cast<float4*>(d_streams_M4D + 1 * D);
+        float4* s2 = reinterpret_cast<float4*>(d_streams_M4D + 2 * D);
+        float4* s3 = reinterpret_cast<float4*>(d_streams_M4D + 3 * D);
+        for (int i = tid; i < D4; i += 512) {
+            float4 b = b4[i];
+            if (d_post_norm_w) {
+                float4 w = __ldg(&w4[i]);
+                b.x *= inv * w.x; b.y *= inv * w.y; b.z *= inv * w.z; b.w *= inv * w.w;
+            }
+            float4 a0 = s0[i]; a0.x = fmaf(p0, b.x, a0.x); a0.y = fmaf(p0, b.y, a0.y); a0.z = fmaf(p0, b.z, a0.z); a0.w = fmaf(p0, b.w, a0.w); s0[i] = a0;
+            float4 a1 = s1[i]; a1.x = fmaf(p1, b.x, a1.x); a1.y = fmaf(p1, b.y, a1.y); a1.z = fmaf(p1, b.z, a1.z); a1.w = fmaf(p1, b.w, a1.w); s1[i] = a1;
+            float4 a2 = s2[i]; a2.x = fmaf(p2, b.x, a2.x); a2.y = fmaf(p2, b.y, a2.y); a2.z = fmaf(p2, b.z, a2.z); a2.w = fmaf(p2, b.w, a2.w); s2[i] = a2;
+            float4 a3 = s3[i]; a3.x = fmaf(p3, b.x, a3.x); a3.y = fmaf(p3, b.y, a3.y); a3.z = fmaf(p3, b.z, a3.z); a3.w = fmaf(p3, b.w, a3.w); s3[i] = a3;
+        }
+    }
+}
+
+// Zero-Spill 12KB-SMEM Multi-SM Parallel (opt Fused Rank-2 Uncensor) + Post-RMSNorm + iHC
+//   Direct float4[768] SMEM eliminates generic pointer promotion -> 0 bytes stack frame, 0 bytes spills!
+__global__ void __launch_bounds__(256, 2) tp4_post_rmsnorm_ihc_multism_kernel(
+    const float* __restrict__ d_branch_MD,
+    float*       __restrict__ d_streams_M4D,
+    const float* __restrict__ d_h_post_M4,
+    const float* __restrict__ d_post_norm_w,
+    int32_t M, int32_t D, float rms_eps,
+    const float*   __restrict__ unc_u_2D = nullptr,
+    const float*   __restrict__ unc_v_2D = nullptr,
+    float          unc_scale = 0.0f,
+    const int32_t* __restrict__ d_unc_en = nullptr,
+    const uint8_t* __restrict__ d_unc_mask = nullptr) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    __shared__ float s_red[8];
+    __shared__ float s_red1[8];
+    __shared__ float s_hp[4];
+    __shared__ float4 s_b4[768]; // Exact 12 KB -> 0 spill!
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    if (tid < 4) s_hp[tid] = d_h_post_M4[m * 4 + tid];
+    const int D4   = D >> 2; // 768 float4s -> 3 iters/thread!
+    const float4* b4 = reinterpret_cast<const float4*>(d_branch_MD + static_cast<size_t>(m) * D);
+
+    const bool do_unc = (unc_u_2D != nullptr && unc_v_2D != nullptr && unc_scale != 0.0f) &&
+                        (d_unc_mask ? (d_unc_mask[m] != 0) : (!d_unc_en || (*d_unc_en != 0)));
+    float inv = 1.0f;
+    if (do_unc) {
+        {
+            const float4* v0_4 = reinterpret_cast<const float4*>(unc_v_2D);
+            const float4* v1_4 = reinterpret_cast<const float4*>(unc_v_2D + D);
+            float d0 = 0.0f, d1 = 0.0f;
+            for (int i = tid; i < D4; i += 256) {
+                float4 v = b4[i];
+                s_b4[i] = v;
+                float4 a = __ldg(&v0_4[i]);
+                float4 b = __ldg(&v1_4[i]);
+                d0 = fmaf(v.x, a.x, fmaf(v.y, a.y, fmaf(v.z, a.z, fmaf(v.w, a.w, d0))));
+                d1 = fmaf(v.x, b.x, fmaf(v.y, b.y, fmaf(v.z, b.z, fmaf(v.w, b.w, d1))));
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                d0 += __shfl_down_sync(0xFFFFFFFFu, d0, off);
+                d1 += __shfl_down_sync(0xFFFFFFFFu, d1, off);
+            }
+            if (lane == 0) { s_red[warp] = d0; s_red1[warp] = d1; }
+            __syncthreads();
+            if (warp == 0) {
+                float t0 = (lane < 8) ? s_red[lane]  : 0.0f;
+                float t1 = (lane < 8) ? s_red1[lane] : 0.0f;
+                #pragma unroll
+                for (int off = 4; off > 0; off >>= 1) {
+                    t0 += __shfl_down_sync(0xFFFFFFFFu, t0, off);
+                    t1 += __shfl_down_sync(0xFFFFFFFFu, t1, off);
+                }
+                if (lane == 0) { s_red[0] = -unc_scale * t0; s_red1[0] = -unc_scale * t1; }
+            }
+            __syncthreads();
+        }
+        const float c0 = s_red[0], c1 = s_red1[0];
+        const float4* u0_4 = reinterpret_cast<const float4*>(unc_u_2D);
+        const float4* u1_4 = reinterpret_cast<const float4*>(unc_u_2D + D);
+        float sq = 0.0f;
+        for (int i = tid; i < D4; i += 256) {
+            float4 v = s_b4[i];
+            float4 a = __ldg(&u0_4[i]);
+            float4 b = __ldg(&u1_4[i]);
+            v.x = fmaf(c1, b.x, fmaf(c0, a.x, v.x));
+            v.y = fmaf(c1, b.y, fmaf(c0, a.y, v.y));
+            v.z = fmaf(c1, b.z, fmaf(c0, a.z, v.z));
+            v.w = fmaf(c1, b.w, fmaf(c0, a.w, v.w));
+            s_b4[i] = v;
+            sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sq))));
+        }
+        if (d_post_norm_w) {
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+            if (lane == 0) s_red[warp] = sq;
+            __syncthreads();
+            if (warp == 0) {
+                float t = (lane < 8) ? s_red[lane] : 0.0f;
+                #pragma unroll
+                for (int off = 4; off > 0; off >>= 1) t += __shfl_down_sync(0xFFFFFFFFu, t, off);
+                if (lane == 0) s_red[0] = rsqrtf(t / static_cast<float>(D) + rms_eps);
+            }
+            __syncthreads();
+            inv = s_red[0];
+        }
+    } else if (d_post_norm_w) {
+        float sq = 0.0f;
+        for (int i = tid; i < D4; i += 256) {
+            float4 v = b4[i];
+            s_b4[i] = v;
+            sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sq))));
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+        if (lane == 0) s_red[warp] = sq;
+        __syncthreads();
+        if (warp == 0) {
+            float t = (lane < 8) ? s_red[lane] : 0.0f;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) t += __shfl_down_sync(0xFFFFFFFFu, t, off);
+            if (lane == 0) s_red[0] = rsqrtf(t / static_cast<float>(D) + rms_eps);
+        }
+        __syncthreads();
+        inv = s_red[0];
+    } else {
+        for (int i = tid; i < D4; i += 256) s_b4[i] = b4[i];
+    }
+
+    __syncthreads();
+    const float4* w4 = reinterpret_cast<const float4*>(d_post_norm_w);
+    float4* s_ptr = reinterpret_cast<float4*>(d_streams_M4D + static_cast<size_t>(m) * (4 * D));
+    for (int i = tid; i < D4; i += 256) {
+        float4 b = s_b4[i];
+        if (d_post_norm_w) {
+            float4 w = __ldg(&w4[i]);
+            b.x *= inv * w.x; b.y *= inv * w.y; b.z *= inv * w.z; b.w *= inv * w.w;
+        }
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const float ps = s_hp[s];
+            float4 a = s_ptr[s * D4 + i];
+            a.x = fmaf(ps, b.x, a.x); a.y = fmaf(ps, b.y, a.y); a.z = fmaf(ps, b.z, a.z); a.w = fmaf(ps, b.w, a.w);
+            s_ptr[s * D4 + i] = a;
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Ultra-Light Fused 3-Barrier FP16 AllReduce + Rank-2 Uncensor + Post-RMSNorm + iHC
+//   for M = 2 and M = 3 (24 KB / 36 KB SMEM -> eliminates 84 extra kernels & 84 HBM roundtrips!)
+// -----------------------------------------------------------------------------
+template <int M_FIX>
+__global__ void __launch_bounds__(512) tp4_hier_fp16_ar_fused_ihc_m23_kernel(
+    int32_t rank,
+    float* __restrict__ d_branch_MD,
+    float* __restrict__ d_streams_M4D,
+    const float* __restrict__ d_h_post_M4,
+    const float* __restrict__ d_post_norm_w,
+    float* __restrict__ d_my_scratch,
+    float* __restrict__ d_nvlink_peer_scratch,
+    Tp4CommChannel* __restrict__ my_ch,
+    Tp4CommChannel* __restrict__ peer_ch,
+    uint32_t* __restrict__ d_epoch,
+    int32_t D, float rms_eps,
+    const uint8_t* __restrict__ pf0 = nullptr, size_t pf0_bytes = 0,
+    const uint8_t* __restrict__ pf1 = nullptr, size_t pf1_bytes = 0,
+    const uint8_t* __restrict__ pf2 = nullptr, size_t pf2_bytes = 0,
+    const float*   __restrict__ unc_u_2D = nullptr,
+    const float*   __restrict__ unc_v_2D = nullptr,
+    float          unc_scale = 0.0f,
+    const int32_t* __restrict__ d_unc_en = nullptr,
+    const uint8_t* __restrict__ d_unc_mask = nullptr) {
+    if (blockIdx.x > 0) {
+        const int wtid = (blockIdx.x - 1) * blockDim.x + threadIdx.x;
+        const int wstr = (gridDim.x - 1) * blockDim.x;
+        ht_l2_prefetch_range(pf0, pf0_bytes, wtid, wstr);
+        ht_l2_prefetch_range(pf1, pf1_bytes, wtid, wstr);
+        ht_l2_prefetch_range(pf2, pf2_bytes, wtid, wstr);
+        return;
+    }
+    __shared__ uint32_t s_ep;
+    __shared__ float s_red[16];
+    __shared__ float s_red1[16];
+    __shared__ float4 s_b4[M_FIX * 768];
+    const uint32_t epoch = next_epoch(d_epoch, &s_ep);
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const bool is_leader = (rank == 0 || rank == 2);
+    const int peer = rank ^ 1;
+    const int other_leader = (rank == 0) ? 2 : 0;
+
+    const int n8 = (M_FIX * D) >> 3;
+    const int32_t slot_off8 = static_cast<int32_t>((epoch & 1u) * (HT_AR_MAX_ELEMS >> 3));
+    auto* buf4      = reinterpret_cast<float4*>(d_branch_MD);
+    auto* my_scr8   = reinterpret_cast<uint4*>(d_my_scratch) + slot_off8;
+    auto* peer_scr8 = reinterpret_cast<uint4*>(d_nvlink_peer_scratch) + slot_off8;
+
+    if (!is_leader) {
+        for (int i = tid; i < n8; i += 512) {
+            float4 a = buf4[i * 2];
+            float4 b = buf4[i * 2 + 1];
+            uint4 out;
+            auto* h2 = reinterpret_cast<half2*>(&out);
+            h2[0] = __floats2half2_rn(a.x, a.y);
+            h2[1] = __floats2half2_rn(a.z, a.w);
+            h2[2] = __floats2half2_rn(b.x, b.y);
+            h2[3] = __floats2half2_rn(b.z, b.w);
+            my_scr8[i] = out;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            st_release_sys_u32(&my_ch->arrive_stage1[rank], epoch);
+            wait_sys_epoch(&my_ch->arrive_stage3[peer], epoch);
+        }
+        __syncthreads();
+        for (int i = tid; i < n8; i += 512) {
+            uint4 p = peer_scr8[i];
+            const auto* hp = reinterpret_cast<const half2*>(&p);
+            float2 f0 = __half22float2(hp[0]), f1 = __half22float2(hp[1]);
+            float2 f2 = __half22float2(hp[2]), f3 = __half22float2(hp[3]);
+            s_b4[i * 2]     = make_float4(f0.x, f0.y, f1.x, f1.y);
+            s_b4[i * 2 + 1] = make_float4(f2.x, f2.y, f3.x, f3.y);
+        }
+        __syncthreads();
+    } else {
+        if (tid == 0) wait_sys_epoch(&my_ch->arrive_stage1[peer], epoch);
+        __syncthreads();
+
+        auto* peer_dst8 = reinterpret_cast<uint4*>(peer_ch->sock0_sum) + slot_off8;
+        auto* my_src8   = reinterpret_cast<uint4*>(my_ch->sock0_sum) + slot_off8;
+
+        for (int i = tid; i < n8; i += 512) {
+            float4 loc0 = buf4[i * 2];
+            float4 loc1 = buf4[i * 2 + 1];
+            uint4 p = peer_scr8[i];
+            const auto* hp = reinterpret_cast<const half2*>(&p);
+            float2 f0 = __half22float2(hp[0]), f1 = __half22float2(hp[1]);
+            float2 f2 = __half22float2(hp[2]), f3 = __half22float2(hp[3]);
+            float4 sum0 = make_float4(loc0.x + f0.x, loc0.y + f0.y, loc0.z + f1.x, loc0.w + f1.y);
+            float4 sum1 = make_float4(loc1.x + f2.x, loc1.y + f2.y, loc1.z + f3.x, loc1.w + f3.y);
+            s_b4[i * 2]     = sum0;
+            s_b4[i * 2 + 1] = sum1;
+            uint4 out;
+            auto* ho = reinterpret_cast<half2*>(&out);
+            ho[0] = __floats2half2_rn(sum0.x, sum0.y);
+            ho[1] = __floats2half2_rn(sum0.z, sum0.w);
+            ho[2] = __floats2half2_rn(sum1.x, sum1.y);
+            ho[3] = __floats2half2_rn(sum1.z, sum1.w);
+            peer_dst8[i] = out;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            st_release_sys_u32(&peer_ch->arrive_stage2[rank], epoch);
+            wait_sys_epoch(&my_ch->arrive_stage2[other_leader], epoch);
+        }
+        __syncthreads();
+
+        for (int i = tid; i < n8; i += 512) {
+            float4 sum0 = s_b4[i * 2];
+            float4 sum1 = s_b4[i * 2 + 1];
+            uint4 ot = my_src8[i];
+            const auto* ho = reinterpret_cast<const half2*>(&ot);
+            float2 g0 = __half22float2(ho[0]), g1 = __half22float2(ho[1]);
+            float2 g2 = __half22float2(ho[2]), g3 = __half22float2(ho[3]);
+            float4 t0 = make_float4(sum0.x + g0.x, sum0.y + g0.y, sum0.z + g1.x, sum0.w + g1.y);
+            float4 t1 = make_float4(sum1.x + g2.x, sum1.y + g2.y, sum1.z + g3.x, sum1.w + g3.y);
+            s_b4[i * 2]     = t0;
+            s_b4[i * 2 + 1] = t1;
+            uint4 out;
+            auto* h2 = reinterpret_cast<half2*>(&out);
+            h2[0] = __floats2half2_rn(t0.x, t0.y);
+            h2[1] = __floats2half2_rn(t0.z, t0.w);
+            h2[2] = __floats2half2_rn(t1.x, t1.y);
+            h2[3] = __floats2half2_rn(t1.z, t1.w);
+            my_scr8[i] = out;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            st_release_sys_u32(&my_ch->arrive_stage3[rank], epoch);
+        }
+    }
+
+    // Fused per-token epilogue straight out of SMEM s_b4 (0 HBM roundtrip for d_branch_MD!)
+    const int D4 = D >> 2; // 768
+    const float4* w4 = reinterpret_cast<const float4*>(d_post_norm_w);
+    const float4* v0_4 = reinterpret_cast<const float4*>(unc_v_2D);
+    const float4* v1_4 = reinterpret_cast<const float4*>(unc_v_2D + D);
+    const float4* u0_4 = reinterpret_cast<const float4*>(unc_u_2D);
+    const float4* u1_4 = reinterpret_cast<const float4*>(unc_u_2D + D);
+    const bool unc_base = (unc_u_2D != nullptr && unc_v_2D != nullptr && unc_scale != 0.0f);
+
+    #pragma unroll
+    for (int m = 0; m < M_FIX; ++m) {
+        const int base4 = m * 768;
+        const bool do_unc = unc_base && (d_unc_mask ? (d_unc_mask[m] != 0) : (!d_unc_en || (*d_unc_en != 0)));
+        if (do_unc) {
+            float d0 = 0.0f, d1 = 0.0f;
+            for (int i = tid; i < D4; i += 512) {
+                float4 v = s_b4[base4 + i];
+                float4 a = __ldg(&v0_4[i]);
+                float4 b = __ldg(&v1_4[i]);
+                d0 = fmaf(v.x, a.x, fmaf(v.y, a.y, fmaf(v.z, a.z, fmaf(v.w, a.w, d0))));
+                d1 = fmaf(v.x, b.x, fmaf(v.y, b.y, fmaf(v.z, b.z, fmaf(v.w, b.w, d1))));
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                d0 += __shfl_down_sync(0xFFFFFFFFu, d0, off);
+                d1 += __shfl_down_sync(0xFFFFFFFFu, d1, off);
+            }
+            if (lane == 0) { s_red[warp] = d0; s_red1[warp] = d1; }
+            __syncthreads();
+            if (warp == 0) {
+                float t0 = (lane < 16) ? s_red[lane]  : 0.0f;
+                float t1 = (lane < 16) ? s_red1[lane] : 0.0f;
+                #pragma unroll
+                for (int off = 8; off > 0; off >>= 1) {
+                    t0 += __shfl_down_sync(0xFFFFFFFFu, t0, off);
+                    t1 += __shfl_down_sync(0xFFFFFFFFu, t1, off);
+                }
+                if (lane == 0) { s_red[0] = -unc_scale * t0; s_red1[0] = -unc_scale * t1; }
+            }
+            __syncthreads();
+            const float c0 = s_red[0], c1 = s_red1[0];
+            for (int i = tid; i < D4; i += 512) {
+                float4 v = s_b4[base4 + i];
+                float4 a = __ldg(&u0_4[i]);
+                float4 b = __ldg(&u1_4[i]);
+                v.x = fmaf(c1, b.x, fmaf(c0, a.x, v.x));
+                v.y = fmaf(c1, b.y, fmaf(c0, a.y, v.y));
+                v.z = fmaf(c1, b.z, fmaf(c0, a.z, v.z));
+                v.w = fmaf(c1, b.w, fmaf(c0, a.w, v.w));
+                s_b4[base4 + i] = v;
+            }
+            __syncthreads();
+        }
+
+        float inv = 1.0f;
+        if (d_post_norm_w) {
+            float sq = 0.0f;
+            for (int i = tid; i < D4; i += 512) {
+                float4 v = s_b4[base4 + i];
+                sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sq))));
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+            if (lane == 0) s_red[warp] = sq;
+            __syncthreads();
+            if (warp == 0) {
+                float t = (lane < 16) ? s_red[lane] : 0.0f;
+                #pragma unroll
+                for (int off = 8; off > 0; off >>= 1) t += __shfl_down_sync(0xFFFFFFFFu, t, off);
+                if (lane == 0) s_red[0] = rsqrtf(t / static_cast<float>(D) + rms_eps);
+            }
+            __syncthreads();
+            inv = s_red[0];
+        }
+
+        const float* hp = d_h_post_M4 + m * 4;
+        const float p0 = hp[0], p1 = hp[1], p2 = hp[2], p3 = hp[3];
+        float4* s_ptr = reinterpret_cast<float4*>(d_streams_M4D + static_cast<size_t>(m) * (4 * D));
+        for (int i = tid; i < D4; i += 512) {
+            float4 b = s_b4[base4 + i];
+            if (d_post_norm_w) {
+                float4 w = __ldg(&w4[i]);
+                b.x *= inv * w.x; b.y *= inv * w.y; b.z *= inv * w.z; b.w *= inv * w.w;
+            }
+            float4 a;
+            a = s_ptr[i];          a.x = fmaf(p0, b.x, a.x); a.y = fmaf(p0, b.y, a.y); a.z = fmaf(p0, b.z, a.z); a.w = fmaf(p0, b.w, a.w); s_ptr[i]          = a;
+            a = s_ptr[D4 + i];     a.x = fmaf(p1, b.x, a.x); a.y = fmaf(p1, b.y, a.y); a.z = fmaf(p1, b.z, a.z); a.w = fmaf(p1, b.w, a.w); s_ptr[D4 + i]     = a;
+            a = s_ptr[2 * D4 + i]; a.x = fmaf(p2, b.x, a.x); a.y = fmaf(p2, b.y, a.y); a.z = fmaf(p2, b.z, a.z); a.w = fmaf(p2, b.w, a.w); s_ptr[2 * D4 + i] = a;
+            a = s_ptr[3 * D4 + i]; a.x = fmaf(p3, b.x, a.x); a.y = fmaf(p3, b.y, a.y); a.z = fmaf(p3, b.z, a.z); a.w = fmaf(p3, b.w, a.w); s_ptr[3 * D4 + i] = a;
+        }
+        __syncthreads();
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Ultra-Low-Latency 3-Barrier Hierarchical FP16 AllReduce + Fused
+//   (opt Linear Rank-2 Uncensor) + Post-RMSNorm + iHC (M=1!) + Co-Launched L2 Prefetch CTAs!
+//   - blockIdx.x > 0: 8 helper CTAs issue prefetch.global.L2 on next-sublayer weights during PCIe RTT!
+//   - blockIdx.x == 0: 3-barrier AllReduce + Rank-2 Uncensor + Post-RMSNorm + iHC entirely in SMEM!
+// -----------------------------------------------------------------------------
+__global__ void __launch_bounds__(512) tp4_hier_fp16_ar_fused_ihc_m1_kernel(
+    int32_t rank,
+    float* __restrict__ d_branch_D,
+    float* __restrict__ d_streams_4D,
+    const float* __restrict__ d_h_post_4,
+    const float* __restrict__ d_post_norm_w,
+    float* __restrict__ d_my_scratch,
+    float* __restrict__ d_nvlink_peer_scratch,
+    Tp4CommChannel* __restrict__ my_ch,
+    Tp4CommChannel* __restrict__ peer_ch,
+    uint32_t* __restrict__ d_epoch,
+    int32_t D, float rms_eps,
+    const uint8_t* __restrict__ pf0 = nullptr, size_t pf0_bytes = 0,
+    const uint8_t* __restrict__ pf1 = nullptr, size_t pf1_bytes = 0,
+    const uint8_t* __restrict__ pf2 = nullptr, size_t pf2_bytes = 0,
+    const float*   __restrict__ unc_u_2D = nullptr,
+    const float*   __restrict__ unc_v_2D = nullptr,
+    float          unc_scale = 0.0f,
+    const int32_t* __restrict__ d_unc_en = nullptr) {
+    if (blockIdx.x > 0) {
+        const int wtid = (blockIdx.x - 1) * blockDim.x + threadIdx.x;
+        const int wstr = (gridDim.x - 1) * blockDim.x;
+        ht_l2_prefetch_range(pf0, pf0_bytes, wtid, wstr);
+        ht_l2_prefetch_range(pf1, pf1_bytes, wtid, wstr);
+        ht_l2_prefetch_range(pf2, pf2_bytes, wtid, wstr);
+        return;
+    }
+    __shared__ uint32_t s_ep;
+    __shared__ float s_red[16];
+    __shared__ float s_red1[16];
+    __shared__ alignas(16) float s_b1[3072];
+    const uint32_t epoch = next_epoch(d_epoch, &s_ep);
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const bool is_leader = (rank == 0 || rank == 2);
+    const int peer = rank ^ 1;
+    const int other_leader = (rank == 0) ? 2 : 0;
+
+    const int n8 = D >> 3;
+    const int32_t slot_off8 = static_cast<int32_t>((epoch & 1u) * (HT_AR_MAX_ELEMS >> 3));
+    auto* buf4      = reinterpret_cast<float4*>(d_branch_D);
+    auto* sb4       = reinterpret_cast<float4*>(s_b1);
+    auto* my_scr8   = reinterpret_cast<uint4*>(d_my_scratch) + slot_off8;
+    auto* peer_scr8 = reinterpret_cast<uint4*>(d_nvlink_peer_scratch) + slot_off8;
+
+    if (!is_leader) {
+        if (tid < n8) {
+            float4 a = buf4[tid * 2];
+            float4 b = buf4[tid * 2 + 1];
+            uint4 out;
+            auto* h2 = reinterpret_cast<half2*>(&out);
+            h2[0] = __floats2half2_rn(a.x, a.y);
+            h2[1] = __floats2half2_rn(a.z, a.w);
+            h2[2] = __floats2half2_rn(b.x, b.y);
+            h2[3] = __floats2half2_rn(b.z, b.w);
+            my_scr8[tid] = out;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            st_release_sys_u32(&my_ch->arrive_stage1[rank], epoch);
+            wait_sys_epoch(&my_ch->arrive_stage3[peer], epoch);
+        }
+        __syncthreads();
+        if (tid < n8) {
+            uint4 p = peer_scr8[tid];
+            const auto* hp = reinterpret_cast<const half2*>(&p);
+            float2 f0 = __half22float2(hp[0]), f1 = __half22float2(hp[1]);
+            float2 f2 = __half22float2(hp[2]), f3 = __half22float2(hp[3]);
+            sb4[tid * 2]     = make_float4(f0.x, f0.y, f1.x, f1.y);
+            sb4[tid * 2 + 1] = make_float4(f2.x, f2.y, f3.x, f3.y);
+        }
+        __syncthreads();
+    } else {
+        float4 loc0, loc1;
+        if (tid < n8) {
+            loc0 = buf4[tid * 2];
+            loc1 = buf4[tid * 2 + 1];
+        }
+        if (tid == 0) wait_sys_epoch(&my_ch->arrive_stage1[peer], epoch);
+        __syncthreads();
+
+        auto* peer_dst8 = reinterpret_cast<uint4*>(peer_ch->sock0_sum) + slot_off8;
+        auto* my_src8   = reinterpret_cast<uint4*>(my_ch->sock0_sum) + slot_off8;
+
+        float4 sum0, sum1;
+        if (tid < n8) {
+            uint4 p = peer_scr8[tid];
+            const auto* hp = reinterpret_cast<const half2*>(&p);
+            float2 f0 = __half22float2(hp[0]), f1 = __half22float2(hp[1]);
+            float2 f2 = __half22float2(hp[2]), f3 = __half22float2(hp[3]);
+            sum0 = make_float4(loc0.x + f0.x, loc0.y + f0.y, loc0.z + f1.x, loc0.w + f1.y);
+            sum1 = make_float4(loc1.x + f2.x, loc1.y + f2.y, loc1.z + f3.x, loc1.w + f3.y);
+            uint4 out;
+            auto* ho = reinterpret_cast<half2*>(&out);
+            ho[0] = __floats2half2_rn(sum0.x, sum0.y);
+            ho[1] = __floats2half2_rn(sum0.z, sum0.w);
+            ho[2] = __floats2half2_rn(sum1.x, sum1.y);
+            ho[3] = __floats2half2_rn(sum1.z, sum1.w);
+            peer_dst8[tid] = out;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            st_release_sys_u32(&peer_ch->arrive_stage2[rank], epoch);
+            wait_sys_epoch(&my_ch->arrive_stage2[other_leader], epoch);
+        }
+        __syncthreads();
+
+        if (tid < n8) {
+            uint4 ot = my_src8[tid];
+            const auto* ho = reinterpret_cast<const half2*>(&ot);
+            float2 g0 = __half22float2(ho[0]), g1 = __half22float2(ho[1]);
+            float2 g2 = __half22float2(ho[2]), g3 = __half22float2(ho[3]);
+            float4 t0 = make_float4(sum0.x + g0.x, sum0.y + g0.y, sum0.z + g1.x, sum0.w + g1.y);
+            float4 t1 = make_float4(sum1.x + g2.x, sum1.y + g2.y, sum1.z + g3.x, sum1.w + g3.y);
+            sb4[tid * 2]     = t0;
+            sb4[tid * 2 + 1] = t1;
+            uint4 out;
+            auto* h2 = reinterpret_cast<half2*>(&out);
+            h2[0] = __floats2half2_rn(t0.x, t0.y);
+            h2[1] = __floats2half2_rn(t0.z, t0.w);
+            h2[2] = __floats2half2_rn(t1.x, t1.y);
+            h2[3] = __floats2half2_rn(t1.z, t1.w);
+            my_scr8[tid] = out;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            st_release_sys_u32(&my_ch->arrive_stage3[rank], epoch);
+        }
+    }
+
+    // FUSED EPILOGUE: (opt Linear Rank-2 Uncensor) + Post-RMSNorm + iHC Identity Post-Add straight from 12 KB SMEM s_b1!
+    const int D4 = D >> 2; // 768 float4s
+    if (unc_u_2D != nullptr && unc_v_2D != nullptr && unc_scale != 0.0f && (!d_unc_en || (*d_unc_en != 0))) {
+        const float4* v0_4 = reinterpret_cast<const float4*>(unc_v_2D);
+        const float4* v1_4 = reinterpret_cast<const float4*>(unc_v_2D + D);
+        const float4* u0_4 = reinterpret_cast<const float4*>(unc_u_2D);
+        const float4* u1_4 = reinterpret_cast<const float4*>(unc_u_2D + D);
+        float d0 = 0.0f, d1 = 0.0f;
+        for (int i = tid; i < D4; i += 512) {
+            float4 v = sb4[i];
+            float4 a = __ldg(&v0_4[i]);
+            float4 b = __ldg(&v1_4[i]);
+            d0 = fmaf(v.x, a.x, fmaf(v.y, a.y, fmaf(v.z, a.z, fmaf(v.w, a.w, d0))));
+            d1 = fmaf(v.x, b.x, fmaf(v.y, b.y, fmaf(v.z, b.z, fmaf(v.w, b.w, d1))));
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            d0 += __shfl_down_sync(0xFFFFFFFFu, d0, off);
+            d1 += __shfl_down_sync(0xFFFFFFFFu, d1, off);
+        }
+        if (lane == 0) { s_red[warp] = d0; s_red1[warp] = d1; }
+        __syncthreads();
+        if (warp == 0) {
+            float t0 = (lane < 16) ? s_red[lane]  : 0.0f;
+            float t1 = (lane < 16) ? s_red1[lane] : 0.0f;
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                t0 += __shfl_down_sync(0xFFFFFFFFu, t0, off);
+                t1 += __shfl_down_sync(0xFFFFFFFFu, t1, off);
+            }
+            if (lane == 0) { s_red[0] = -unc_scale * t0; s_red1[0] = -unc_scale * t1; }
+        }
+        __syncthreads();
+        const float c0 = s_red[0], c1 = s_red1[0];
+        for (int i = tid; i < D4; i += 512) {
+            float4 v = sb4[i];
+            float4 a = __ldg(&u0_4[i]);
+            float4 b = __ldg(&u1_4[i]);
+            v.x = fmaf(c1, b.x, fmaf(c0, a.x, v.x));
+            v.y = fmaf(c1, b.y, fmaf(c0, a.y, v.y));
+            v.z = fmaf(c1, b.z, fmaf(c0, a.z, v.z));
+            v.w = fmaf(c1, b.w, fmaf(c0, a.w, v.w));
+            sb4[i] = v;
+        }
+        __syncthreads();
+    }
+    const float4* w4 = reinterpret_cast<const float4*>(d_post_norm_w);
+    float inv = 1.0f;
+    if (d_post_norm_w) {
+        float sq = 0.0f;
+        for (int i = tid; i < D4; i += 512) {
+            float4 v = sb4[i];
+            sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sq))));
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+        if (lane == 0) s_red[warp] = sq;
+        __syncthreads();
+        if (warp == 0) {
+            float t = (lane < 16) ? s_red[lane] : 0.0f;
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1) t += __shfl_down_sync(0xFFFFFFFFu, t, off);
+            if (lane == 0) s_red[0] = rsqrtf(t / static_cast<float>(D) + rms_eps);
+        }
+        __syncthreads();
+        inv = s_red[0];
+    }
+
+    const float p0 = d_h_post_4[0], p1 = d_h_post_4[1], p2 = d_h_post_4[2], p3 = d_h_post_4[3];
+    float4* s0 = reinterpret_cast<float4*>(d_streams_4D + 0 * D);
+    float4* s1 = reinterpret_cast<float4*>(d_streams_4D + 1 * D);
+    float4* s2 = reinterpret_cast<float4*>(d_streams_4D + 2 * D);
+    float4* s3 = reinterpret_cast<float4*>(d_streams_4D + 3 * D);
+    for (int i = tid; i < D4; i += 512) {
+        float4 b = sb4[i];
+        if (d_post_norm_w) {
+            float4 w = __ldg(&w4[i]);
+            b.x *= inv * w.x; b.y *= inv * w.y; b.z *= inv * w.z; b.w *= inv * w.w;
+        }
+        float4 a0 = s0[i]; a0.x = fmaf(p0, b.x, a0.x); a0.y = fmaf(p0, b.y, a0.y); a0.z = fmaf(p0, b.z, a0.z); a0.w = fmaf(p0, b.w, a0.w); s0[i] = a0;
+        float4 a1 = s1[i]; a1.x = fmaf(p1, b.x, a1.x); a1.y = fmaf(p1, b.y, a1.y); a1.z = fmaf(p1, b.z, a1.z); a1.w = fmaf(p1, b.w, a1.w); s1[i] = a1;
+        float4 a2 = s2[i]; a2.x = fmaf(p2, b.x, a2.x); a2.y = fmaf(p2, b.y, a2.y); a2.z = fmaf(p2, b.z, a2.z); a2.w = fmaf(p2, b.w, a2.w); s2[i] = a2;
+        float4 a3 = s3[i]; a3.x = fmaf(p3, b.x, a3.x); a3.y = fmaf(p3, b.y, a3.y); a3.z = fmaf(p3, b.z, a3.z); a3.w = fmaf(p3, b.w, a3.w); s3[i] = a3;
+    }
+    // Zero post-epilogue release wait thanks to epoch&1 double-buffered scratch & sock_sum!
+}
+
+// =============================================================================
+// M >= 8 Cross-PCIe Group-128 INT8 2x-Compressed Split-Half AllReduce
+//   - Stage 1 (Intra-Pair NVLink 0<->1, 2<->3): Exact FP16 -> FP32 pair sum (0 loss!)
+//   - Stage 2 (Cross-Socket PCIe Gen3 0<->2, 1<->3): Warp-level Group-128 INT8 + FP32 scale
+//     (132 B vs 256 B = 1.94x LESS PCIe wire traffic, 128B coalesced posted writes, 0 extra memory!)
+//   - Stage 3 (Intra-Pair NVLink AllGather): Exact FP16 -> FP32 (0 loss!)
+//   - Co-launches Blocks 1..4 L2 weight prefetch during PCIe RTT, 0 spills, 100% Static CUDA Graph safe!
+// =============================================================================
+__global__ void __launch_bounds__(512) tp4_split2ch_g128i8_ar_kernel(
+    int32_t rank,
+    float*       __restrict__ d_branch_MD,
+    float*       __restrict__ d_my_scratch,
+    const float* __restrict__ d_nvlink_peer_scratch,
+    Tp4CommChannel* my_ch,
+    Tp4CommChannel* peer_ch,
+    uint32_t*    __restrict__ d_epoch,
+    int32_t M, int32_t D,
+    const uint8_t* __restrict__ pf0 = nullptr, size_t pf0_bytes = 0,
+    const uint8_t* __restrict__ pf1 = nullptr, size_t pf1_bytes = 0,
+    const uint8_t* __restrict__ pf2 = nullptr, size_t pf2_bytes = 0) {
+    if (blockIdx.x > 0) {
+        const int workers = gridDim.x - 1;
+        const int wtid    = (blockIdx.x - 1) * 512 + threadIdx.x;
+        const int wstride = workers * 512;
+        ht_l2_prefetch_range(pf0, pf0_bytes, wtid, wstride);
+        ht_l2_prefetch_range(pf1, pf1_bytes, wtid, wstride);
+        ht_l2_prefetch_range(pf2, pf2_bytes, wtid, wstride);
+        return;
+    }
+
+    __shared__ uint32_t s_ep;
+    const uint32_t epoch = next_epoch(d_epoch, &s_ep);
+    const int tid  = threadIdx.x; // 0..511 (16 warps)
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const int peer  = rank ^ 1;
+    const int xpeer = rank ^ 2;
+    const bool is_hi = (rank & 1) != 0;
+
+    const int32_t n_elems = M * D; // divisible by 256 (M >= 8, D = 3072)
+    const int32_t n8      = n_elems >> 3;
+    const int32_t half_n8 = n8 >> 1;
+    const int32_t num_g   = n_elems >> 7; // 128 elems per group
+    const int32_t half_g  = num_g >> 1;
+    const int32_t my_off_g = is_hi ? half_g : 0;
+    const int32_t pr_off8  = is_hi ? 0 : half_n8;
+
+    const int32_t slot_off8 = static_cast<int32_t>((epoch & 1u) * (HT_AR_MAX_ELEMS >> 3));
+    auto* buf4      = reinterpret_cast<float4*>(d_branch_MD);
+    auto* my_scr8   = reinterpret_cast<uint4*>(d_my_scratch) + slot_off8;
+    auto* peer_scr8 = reinterpret_cast<const uint4*>(d_nvlink_peer_scratch) + slot_off8;
+    auto* my_scr4   = reinterpret_cast<uint2*>(my_scr8);
+    auto* peer_scr4 = reinterpret_cast<const uint2*>(peer_scr8);
+
+    // Double-buffered INT8+scale layout inside existing sock0_sum (slot = 196,608 B: [0..98304) i8, [98304..) f32 scales)
+    constexpr size_t kSlotBytes = static_cast<size_t>(HT_AR_MAX_ELEMS) * 2ULL; // 196,608 B
+    constexpr size_t kScaleOff  = static_cast<size_t>(HT_AR_MAX_ELEMS);        //  98,304 B
+    uint8_t* peer_slot = reinterpret_cast<uint8_t*>(peer_ch->sock0_sum) + static_cast<size_t>(epoch & 1u) * kSlotBytes;
+    uint8_t* my_slot   = reinterpret_cast<uint8_t*>(my_ch->sock0_sum)   + static_cast<size_t>(epoch & 1u) * kSlotBytes;
+    uint32_t* peer_i8_u32 = reinterpret_cast<uint32_t*>(peer_slot);
+    float*    peer_sc     = reinterpret_cast<float*>(peer_slot + kScaleOff);
+    const uint32_t* my_i8_u32 = reinterpret_cast<const uint32_t*>(my_slot);
+    const float*    my_sc     = reinterpret_cast<const float*>(my_slot + kScaleOff);
+
+    // Stage 1: Write local FP16 into NVLink scratch
+    for (int i = tid; i < n8; i += 512) {
+        float4 a = buf4[i * 2];
+        float4 b = buf4[i * 2 + 1];
+        uint4 out;
+        auto* h2 = reinterpret_cast<half2*>(&out);
+        h2[0] = __floats2half2_rn(a.x, a.y);
+        h2[1] = __floats2half2_rn(a.z, a.w);
+        h2[2] = __floats2half2_rn(b.x, b.y);
+        h2[3] = __floats2half2_rn(b.z, b.w);
+        my_scr8[i] = out;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        st_release_sys_u32(&my_ch->arrive_stage1[rank], epoch);
+        wait_sys_epoch(&my_ch->arrive_stage1[peer], epoch);
+    }
+    __syncthreads();
+
+    // Stage 2A: NVLink Pair Sum (exact FP32) + Warp Group-128 INT8 Quant -> 128B Coalesced Posted PCIe Write!
+    for (int g = warp; g < half_g; g += 16) {
+        const int grp  = my_off_g + g;
+        const int idx4 = (grp << 5) + lane; // 32 lanes x 4 elems = 128 elems
+        uint2 ua = my_scr4[idx4];
+        uint2 ub = peer_scr4[idx4];
+        const auto* ha = reinterpret_cast<const half2*>(&ua);
+        const auto* hb = reinterpret_cast<const half2*>(&ub);
+        float2 fa0 = __half22float2(ha[0]), fb0 = __half22float2(hb[0]);
+        float2 fa1 = __half22float2(ha[1]), fb1 = __half22float2(hb[1]);
+        float4 loc = make_float4(fa0.x + fb0.x, fa0.y + fb0.y, fa1.x + fb1.x, fa1.y + fb1.y);
+        buf4[idx4] = loc;
+
+        float mx = fmaxf(fmaxf(fabsf(loc.x), fabsf(loc.y)), fmaxf(fabsf(loc.z), fabsf(loc.w)));
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
+        }
+        const float sc  = fmaxf(mx, 1e-8f) * (1.0f / 127.0f);
+        const float inv = 1.0f / sc;
+        const int q0 = max(-127, min(127, __float2int_rn(loc.x * inv)));
+        const int q1 = max(-127, min(127, __float2int_rn(loc.y * inv)));
+        const int q2 = max(-127, min(127, __float2int_rn(loc.z * inv)));
+        const int q3 = max(-127, min(127, __float2int_rn(loc.w * inv)));
+        const uint32_t pk = (static_cast<uint32_t>(q0 & 0xFF))
+                          | (static_cast<uint32_t>(q1 & 0xFF) << 8)
+                          | (static_cast<uint32_t>(q2 & 0xFF) << 16)
+                          | (static_cast<uint32_t>(q3 & 0xFF) << 24);
+        peer_i8_u32[idx4] = pk;
+        if (lane == 0) peer_sc[grp] = sc;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        st_release_sys_u32(&peer_ch->arrive_stage2[rank], epoch);
+        wait_sys_epoch(&my_ch->arrive_stage2[xpeer], epoch);
+    }
+    __syncthreads();
+
+    // Stage 2B: Local-NUMA Read INT8 + Dequant + Sum + Exact FP16 Write into NVLink Scratch
+    for (int g = warp; g < half_g; g += 16) {
+        const int grp  = my_off_g + g;
+        const int idx4 = (grp << 5) + lane;
+        const float sc = my_sc[grp];
+        const uint32_t pk = my_i8_u32[idx4];
+        const float g0 = static_cast<float>(static_cast<int8_t>(pk & 0xFFu)) * sc;
+        const float g1 = static_cast<float>(static_cast<int8_t>((pk >> 8) & 0xFFu)) * sc;
+        const float g2 = static_cast<float>(static_cast<int8_t>((pk >> 16) & 0xFFu)) * sc;
+        const float g3 = static_cast<float>(static_cast<int8_t>((pk >> 24) & 0xFFu)) * sc;
+        float4 loc = buf4[idx4];
+        float4 o = make_float4(loc.x + g0, loc.y + g1, loc.z + g2, loc.w + g3);
+        buf4[idx4] = o;
+        uint2 out;
+        auto* ho = reinterpret_cast<half2*>(&out);
+        ho[0] = __floats2half2_rn(o.x, o.y);
+        ho[1] = __floats2half2_rn(o.z, o.w);
+        my_scr4[idx4] = out;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        st_release_sys_u32(&my_ch->arrive_stage3[rank], epoch);
+        wait_sys_epoch(&my_ch->arrive_stage3[peer], epoch);
+    }
+    __syncthreads();
+
+    // Stage 3: NVLink AllGather (pull other half from peer in exact FP16)
+    for (int j = tid; j < half_n8; j += 512) {
+        int i = pr_off8 + j;
+        uint4 p = peer_scr8[i];
+        const auto* hp = reinterpret_cast<const half2*>(&p);
+        float2 f0 = __half22float2(hp[0]), f1 = __half22float2(hp[1]);
+        float2 f2 = __half22float2(hp[2]), f3 = __half22float2(hp[3]);
+        buf4[i * 2]     = make_float4(f0.x, f0.y, f1.x, f1.y);
+        buf4[i * 2 + 1] = make_float4(f2.x, f2.y, f3.x, f3.y);
+    }
+}
+
+void Tp4Communicator::allreduce_smallM_fp16(int32_t rank, float* d_buf_fp32, int32_t n_elems, cudaStream_t stream) {
+    int peer = rank ^ 1;
+    Tp4CommChannel* my_ch   = (rank < 2) ? ch_ : ch_s1_;
+    Tp4CommChannel* peer_ch = (rank < 2) ? ch_s1_ : ch_;
+    tp4_hier_allreduce_smallM_fp16_kernel<<<1, 512, 0, stream>>>(
+        rank, d_buf_fp32, d_peer_scratch_[rank], d_peer_scratch_[peer],
+        my_ch, peer_ch, d_epoch_[rank], n_elems);
+}
+
+void Tp4Communicator::allreduce_smallM_fp16_resadd(
+    int32_t rank, float* d_buf_fp32, float* d_h_MD,
+    const float* d_post_norm_w_opt, int32_t M, int32_t D, float rms_eps, cudaStream_t stream) {
+    int peer = rank ^ 1;
+    Tp4CommChannel* my_ch   = (rank < 2) ? ch_ : ch_s1_;
+    Tp4CommChannel* peer_ch = (rank < 2) ? ch_s1_ : ch_;
+    tp4_hier_allreduce_smallM_fp16_resadd_kernel<<<1, 512, 0, stream>>>(
+        rank, d_buf_fp32, d_h_MD, d_post_norm_w_opt,
+        d_peer_scratch_[rank], d_peer_scratch_[peer], my_ch, peer_ch, d_epoch_[rank], M, D, rms_eps);
+}
+
+void Tp4Communicator::allreduce_fp16_fused_rmsnorm_ihc(
+    int32_t rank, float* d_branch_MD, float* d_streams_M4D,
+    const float* d_h_post_M4, const float* d_post_norm_w,
+    int32_t M, int32_t D, float rms_eps, cudaStream_t stream,
+    const L2PrefetchHints* pf_hints,
+    const FusedRank2Uncensor* unc) {
+    static const bool s_l2pf_en = []() {
+        const char* e = std::getenv("HUATENG_L2_PREFETCH");
+        return !e || (std::atoi(e) != 0);
+    }();
+    const uint8_t* p0 = nullptr; size_t b0 = 0;
+    const uint8_t* p1 = nullptr; size_t b1 = 0;
+    const uint8_t* p2 = nullptr; size_t b2 = 0;
+    if (s_l2pf_en && pf_hints) {
+        p0 = static_cast<const uint8_t*>(pf_hints->ptr[0]); b0 = pf_hints->bytes[0];
+        p1 = static_cast<const uint8_t*>(pf_hints->ptr[1]); b1 = pf_hints->bytes[1];
+        p2 = static_cast<const uint8_t*>(pf_hints->ptr[2]); b2 = pf_hints->bytes[2];
+    }
+    const int ar_grid = (b0 > 0 || b1 > 0 || b2 > 0) ? 5 : 1;
+    const float*   u_u = unc ? unc->u_2D       : nullptr;
+    const float*   u_v = unc ? unc->v_2D       : nullptr;
+    const float    u_s = unc ? unc->scale      : 0.0f;
+    const int32_t* u_e = unc ? unc->d_enabled  : nullptr;
+    const uint8_t* u_m = unc ? unc->d_row_mask : nullptr;
+
+    int peer = rank ^ 1;
+    Tp4CommChannel* my_ch   = (rank < 2) ? ch_ : ch_s1_;
+    Tp4CommChannel* peer_ch = (rank < 2) ? ch_s1_ : ch_;
+    if (M == 1) {
+        tp4_hier_fp16_ar_fused_ihc_m1_kernel<<<ar_grid, 512, 0, stream>>>(
+            rank, d_branch_MD, d_streams_M4D, d_h_post_M4, d_post_norm_w,
+            d_peer_scratch_[rank], d_peer_scratch_[peer], my_ch, peer_ch, d_epoch_[rank], D, rms_eps,
+            p0, b0, p1, b1, p2, b2, u_u, u_v, u_s, u_e);
+    } else if (M == 2 && D == 3072) {
+        tp4_hier_fp16_ar_fused_ihc_m23_kernel<2><<<ar_grid, 512, 0, stream>>>(
+            rank, d_branch_MD, d_streams_M4D, d_h_post_M4, d_post_norm_w,
+            d_peer_scratch_[rank], d_peer_scratch_[peer], my_ch, peer_ch, d_epoch_[rank], D, rms_eps,
+            p0, b0, p1, b1, p2, b2, u_u, u_v, u_s, u_e, u_m);
+    } else if (M == 3 && D == 3072) {
+        tp4_hier_fp16_ar_fused_ihc_m23_kernel<3><<<ar_grid, 512, 0, stream>>>(
+            rank, d_branch_MD, d_streams_M4D, d_h_post_M4, d_post_norm_w,
+            d_peer_scratch_[rank], d_peer_scratch_[peer], my_ch, peer_ch, d_epoch_[rank], D, rms_eps,
+            p0, b0, p1, b1, p2, b2, u_u, u_v, u_s, u_e, u_m);
+    } else if (M <= 4) {
+        tp4_hier_allreduce_smallM_fp16_kernel<<<ar_grid, 512, 0, stream>>>(
+            rank, d_branch_MD, d_peer_scratch_[rank], d_peer_scratch_[peer],
+            my_ch, peer_ch, d_epoch_[rank], M * D, p0, b0, p1, b1, p2, b2);
+        tp4_post_rmsnorm_ihc_multism_kernel<<<M, 256, 0, stream>>>(
+            d_branch_MD, d_streams_M4D, d_h_post_M4, d_post_norm_w, M, D, rms_eps,
+            u_u, u_v, u_s, u_e, u_m);
+    } else {
+        static const int32_t s_ar_i8_min_m = []() {
+            const char* e = std::getenv("HUATENG_DECODE_AR_I8_MIN_M");
+            return (e && e[0]) ? std::atoi(e) : 16;
+        }();
+        if (s_ar_i8_min_m > 0 && M >= s_ar_i8_min_m && M <= 32 && ((M * D) & 255) == 0) {
+            tp4_split2ch_g128i8_ar_kernel<<<ar_grid, 512, 0, stream>>>(
+                rank, d_branch_MD, d_peer_scratch_[rank], d_peer_scratch_[peer],
+                my_ch, peer_ch, d_epoch_[rank], M, D, p0, b0, p1, b1, p2, b2);
+        } else {
+            tp4_split2ch_fp16_ar_fused_ihc_kernel<false><<<ar_grid, 512, 0, stream>>>(
+                rank, d_branch_MD, d_streams_M4D, d_h_post_M4, d_post_norm_w,
+                d_peer_scratch_[rank], d_peer_scratch_[peer], my_ch, peer_ch, d_epoch_[rank], M, D, rms_eps,
+                p0, b0, p1, b1, p2, b2);
+        }
+        tp4_post_rmsnorm_ihc_multism_kernel<<<M, 256, 0, stream>>>(
+            d_branch_MD, d_streams_M4D, d_h_post_M4, d_post_norm_w, M, D, rms_eps,
+            u_u, u_v, u_s, u_e, u_m);
+    }
+}
+
+void Tp4Communicator::broadcast_from_rank0_fp32(int32_t rank, float* d_buf, int32_t n_elems, cudaStream_t stream) {
+    tp4_broadcast_rank0_kernel<<<1, 256, 0, stream>>>(rank, d_buf, ch_, d_epoch_[rank], n_elems);
+}
+
+// =============================================================================
+// 1-Barrier PUSH Double-Buffered Intra-NVLink P2P (~1.8 us, 0 remote poll!)
+//   Each GPU writes posted directly into PEER's VRAM slot -> st.release.sys to PEER's flag
+//   -> polls ITS OWN LOCAL VRAM flag (L2 hit!) -> reads ITS OWN LOCAL VRAM slot!
+//   100% race-free: peer cannot write to slot (ep&1) again until ep+2, which waits for ep+1!
+// =============================================================================
+__global__ void __launch_bounds__(256) nvlink_allgather_pair_fp32_kernel(
+    int32_t is_hi,
+    float* __restrict__ d_A, int32_t half_A,
+    float* __restrict__ d_B, int32_t half_B,
+    int32_t M,
+    const float* __restrict__ my_nv_buf,
+    float* __restrict__ peer_nv_buf,
+    const uint32_t* __restrict__ my_flag,
+    uint32_t* __restrict__ peer_flag,
+    uint32_t* __restrict__ d_nv_epoch) {
+    __shared__ uint32_t s_ep;
+    const uint32_t ep = next_epoch(d_nv_epoch, &s_ep);
+    const int tid = threadIdx.x;
+    const int slot = ep & 1u;
+    const float* my_slot = my_nv_buf + static_cast<size_t>(slot) * 65536;
+    float* pr_slot = peer_nv_buf + static_cast<size_t>(slot) * 65536;
+
+    const int full_A = half_A * 2;
+    const int full_B = half_B * 2;
+    const int my_offA = is_hi ? half_A : 0;
+    const int pr_offA = is_hi ? 0 : half_A;
+    const int my_offB = is_hi ? half_B : 0;
+    const int pr_offB = is_hi ? 0 : half_B;
+    const int totA4 = (M * half_A) >> 2;
+    const int totB4 = (M * half_B) >> 2;
+    const int hA4 = half_A >> 2;
+    const int hB4 = half_B >> 2;
+
+    // Posted NVLink PUSH directly to peer's VRAM slot!
+    float4* pr4 = reinterpret_cast<float4*>(pr_slot);
+    for (int idx = tid; idx < totA4; idx += 256) {
+        int m = idx / hA4, c = idx - m * hA4;
+        pr4[idx] = reinterpret_cast<const float4*>(d_A + static_cast<size_t>(m) * full_A + my_offA)[c];
+    }
+    for (int idx = tid; idx < totB4; idx += 256) {
+        int m = idx / hB4, c = idx - m * hB4;
+        pr4[totA4 + idx] = reinterpret_cast<const float4*>(d_B + static_cast<size_t>(m) * full_B + my_offB)[c];
+    }
+    __syncthreads();
+    if (tid == 0) {
+        st_release_sys_u32(peer_flag, ep);
+        wait_sys_epoch(my_flag, ep);
+    }
+    __syncthreads();
+    // Read peer's pushed payload straight from OUR OWN LOCAL VRAM!
+    const float4* my4 = reinterpret_cast<const float4*>(my_slot);
+    for (int idx = tid; idx < totA4; idx += 256) {
+        int m = idx / hA4, c = idx - m * hA4;
+        reinterpret_cast<float4*>(d_A + static_cast<size_t>(m) * full_A + pr_offA)[c] = my4[idx];
+    }
+    for (int idx = tid; idx < totB4; idx += 256) {
+        int m = idx / hB4, c = idx - m * hB4;
+        reinterpret_cast<float4*>(d_B + static_cast<size_t>(m) * full_B + pr_offB)[c] = my4[totA4 + idx];
+    }
+}
+
+__global__ void __launch_bounds__(256) nvlink_allgather_fp32_fp16_kernel(
+    int32_t is_hi,
+    float* __restrict__ d_A, int32_t half_A,
+    half*  __restrict__ d_B, int32_t half_B,
+    int32_t M,
+    const float* __restrict__ my_nv_buf,
+    float* __restrict__ peer_nv_buf,
+    const uint32_t* __restrict__ my_flag,
+    uint32_t* __restrict__ peer_flag,
+    uint32_t* __restrict__ d_nv_epoch) {
+    __shared__ uint32_t s_ep;
+    const uint32_t ep = next_epoch(d_nv_epoch, &s_ep);
+    const int tid = threadIdx.x;
+    const int slot = ep & 1u;
+    const float* my_slot = my_nv_buf + static_cast<size_t>(slot) * 65536;
+    float* pr_slot = peer_nv_buf + static_cast<size_t>(slot) * 65536;
+
+    const int full_A = half_A * 2;
+    const int full_B = half_B * 2;
+    const int my_offA = is_hi ? half_A : 0;
+    const int pr_offA = is_hi ? 0 : half_A;
+    const int my_offB = is_hi ? half_B : 0;
+    const int pr_offB = is_hi ? 0 : half_B;
+    const int totA4 = (M * half_A) >> 2;   // float4 count
+    const int totB8 = (M * half_B) >> 3;   // uint4 (8 halfs) count
+    const int hA4 = half_A >> 2;
+    const int hB8 = half_B >> 3;
+
+    float4* pr_f4 = reinterpret_cast<float4*>(pr_slot);
+    uint4*  pr_u4 = reinterpret_cast<uint4*>(pr_f4 + totA4);
+    for (int idx = tid; idx < totA4; idx += 256) {
+        int m = idx / hA4, c = idx - m * hA4;
+        pr_f4[idx] = reinterpret_cast<const float4*>(d_A + static_cast<size_t>(m) * full_A + my_offA)[c];
+    }
+    for (int idx = tid; idx < totB8; idx += 256) {
+        int m = idx / hB8, c = idx - m * hB8;
+        pr_u4[idx] = reinterpret_cast<const uint4*>(d_B + static_cast<size_t>(m) * full_B + my_offB)[c];
+    }
+    __syncthreads();
+    if (tid == 0) {
+        st_release_sys_u32(peer_flag, ep);
+        wait_sys_epoch(my_flag, ep);
+    }
+    __syncthreads();
+    const float4* my_f4 = reinterpret_cast<const float4*>(my_slot);
+    const uint4*  my_u4 = reinterpret_cast<const uint4*>(my_f4 + totA4);
+    for (int idx = tid; idx < totA4; idx += 256) {
+        int m = idx / hA4, c = idx - m * hA4;
+        reinterpret_cast<float4*>(d_A + static_cast<size_t>(m) * full_A + pr_offA)[c] = my_f4[idx];
+    }
+    for (int idx = tid; idx < totB8; idx += 256) {
+        int m = idx / hB8, c = idx - m * hB8;
+        reinterpret_cast<uint4*>(d_B + static_cast<size_t>(m) * full_B + pr_offB)[c] = my_u4[idx];
+    }
+}
+
+__global__ void __launch_bounds__(256) nvlink_pair_allreduce_fp32_kernel(
+    float* __restrict__ d_buf, int32_t n_elems,
+    const float* __restrict__ my_nv_buf,
+    float* __restrict__ peer_nv_buf,
+    const uint32_t* __restrict__ my_flag,
+    uint32_t* __restrict__ peer_flag,
+    uint32_t* __restrict__ d_nv_epoch) {
+    __shared__ uint32_t s_ep;
+    const uint32_t ep = next_epoch(d_nv_epoch, &s_ep);
+    const int tid = threadIdx.x;
+    const int slot = ep & 1u;
+    const float4* my4 = reinterpret_cast<const float4*>(my_nv_buf + static_cast<size_t>(slot) * 65536);
+    float4* pr4 = reinterpret_cast<float4*>(peer_nv_buf + static_cast<size_t>(slot) * 65536);
+    float4* buf4 = reinterpret_cast<float4*>(d_buf);
+    const int n4 = n_elems >> 2;
+    for (int i = tid; i < n4; i += 256) pr4[i] = buf4[i];
+    __syncthreads();
+    if (tid == 0) {
+        st_release_sys_u32(peer_flag, ep);
+        wait_sys_epoch(my_flag, ep);
+    }
+    __syncthreads();
+    for (int i = tid; i < n4; i += 256) {
+        float4 a = buf4[i], b = my4[i];
+        buf4[i] = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+    }
+}
+
+// Fused NVLink Pair-Reduce + Hidden-Latency A_fp16 Group-128 Quant + Exact FP32 FFN Uncensor Alpha
+//   + Zero-Writeback B_fp32 Group-128 Quant! (1 CTA, 256 threads = 8 warps, 100% Static CUDA Graph safe!)
+__global__ void __launch_bounds__(256) nvlink_pair_ar_dual_quant_unc_kernel(
+    const half*  __restrict__ A_fp16, int8_t* __restrict__ A_i8, float* __restrict__ A_sc, int32_t K1,
+    const float* __restrict__ B_fp32, int8_t* __restrict__ B_i8, float* __restrict__ B_sc, int32_t K2,
+    int32_t M,
+    const float* __restrict__ q_ffn_2xK1,
+    float*       __restrict__ alpha_M2_out,
+    const float* __restrict__ my_nv_buf,
+    float*       __restrict__ peer_nv_buf,
+    const uint32_t* __restrict__ my_flag,
+    uint32_t*    __restrict__ peer_flag,
+    uint32_t*    __restrict__ d_nv_epoch) {
+    __shared__ uint32_t s_ep;
+    const uint32_t ep = next_epoch(d_nv_epoch, &s_ep);
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int slot = ep & 1u;
+
+    const float4* my4  = reinterpret_cast<const float4*>(my_nv_buf   + static_cast<size_t>(slot) * 65536);
+    float4*       pr4  = reinterpret_cast<float4*>(peer_nv_buf + static_cast<size_t>(slot) * 65536);
+    const float4* srcB = reinterpret_cast<const float4*>(B_fp32);
+
+    const int nB4 = (M * K2) >> 2;
+    for (int i = tid; i < nB4; i += 256) pr4[i] = srcB[i];
+    __syncthreads();
+    if (tid == 0) st_release_sys_u32(peer_flag, ep);
+
+    auto pack4_i8 = [](float x, float y, float z, float w, float inv) -> uint32_t {
+        uint32_t b0 = static_cast<uint32_t>(max(-127, min(127, __float2int_rn(x * inv))) & 0xFF);
+        uint32_t b1 = static_cast<uint32_t>(max(-127, min(127, __float2int_rn(y * inv))) & 0xFF);
+        uint32_t b2 = static_cast<uint32_t>(max(-127, min(127, __float2int_rn(z * inv))) & 0xFF);
+        uint32_t b3 = static_cast<uint32_t>(max(-127, min(127, __float2int_rn(w * inv))) & 0xFF);
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    };
+
+    // Hidden inside NVLink RTT: Group-128 quantize A_fp16[M, K1] + exact FP32 alpha[M, 2] = <q_ffn, A_fp16>!
+    const int tot_gA = M * (K1 >> 7);
+    for (int g = warp; g < tot_gA; g += 8) {
+        const int base = g << 7;
+        uint2 u = reinterpret_cast<const uint2*>(A_fp16 + base)[lane];
+        float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&u.x));
+        float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&u.y));
+        float mx = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y)));
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
+        float sc  = fmaxf(mx, 1e-8f) / 127.0f;
+        float inv = 1.0f / sc;
+        reinterpret_cast<uint32_t*>(A_i8 + base)[lane] = pack4_i8(f0.x, f0.y, f1.x, f1.y, inv);
+        if (lane == 0) A_sc[g] = sc;
+    }
+    if (q_ffn_2xK1 && alpha_M2_out) {
+        const int K1_4 = K1 >> 2;
+        const float4* q0 = reinterpret_cast<const float4*>(q_ffn_2xK1);
+        const float4* q1 = reinterpret_cast<const float4*>(q_ffn_2xK1 + K1);
+        for (int m = warp; m < M; m += 8) {
+            const uint2* am = reinterpret_cast<const uint2*>(A_fp16 + static_cast<size_t>(m) * K1);
+            float d0 = 0.0f, d1 = 0.0f;
+            for (int i = lane; i < K1_4; i += 32) {
+                uint2 u = am[i];
+                float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&u.x));
+                float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&u.y));
+                float4 v0 = __ldg(&q0[i]);
+                float4 v1 = __ldg(&q1[i]);
+                d0 = fmaf(f0.x, v0.x, fmaf(f0.y, v0.y, fmaf(f1.x, v0.z, fmaf(f1.y, v0.w, d0))));
+                d1 = fmaf(f0.x, v1.x, fmaf(f0.y, v1.y, fmaf(f1.x, v1.z, fmaf(f1.y, v1.w, d1))));
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                d0 += __shfl_down_sync(0xFFFFFFFFu, d0, off);
+                d1 += __shfl_down_sync(0xFFFFFFFFu, d1, off);
+            }
+            if (lane == 0) {
+                alpha_M2_out[m * 2 + 0] = d0;
+                alpha_M2_out[m * 2 + 1] = d1;
+            }
+        }
+    }
+
+    if (tid == 0) wait_sys_epoch(my_flag, ep);
+    __syncthreads();
+
+    const int tot_gB = M * (K2 >> 7);
+    for (int g = warp; g < tot_gB; g += 8) {
+        const int base = g << 7;
+        float4 a = srcB[(base >> 2) + lane];
+        float4 b = my4[(base >> 2) + lane];
+        float4 s = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+        float mx = fmaxf(fmaxf(fabsf(s.x), fabsf(s.y)), fmaxf(fabsf(s.z), fabsf(s.w)));
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
+        float sc  = fmaxf(mx, 1e-8f) / 127.0f;
+        float inv = 1.0f / sc;
+        reinterpret_cast<uint32_t*>(B_i8 + base)[lane] = pack4_i8(s.x, s.y, s.z, s.w, inv);
+        if (lane == 0) B_sc[g] = sc;
+    }
+}
+
+__global__ void tp4_distributed_argmax_scalar_kernel(
+    int32_t rank,
+    const float* __restrict__ d_my_val,
+    const int32_t* __restrict__ d_my_idx,
+    Tp4CommChannel* __restrict__ ch,
+    uint32_t* __restrict__ d_epoch,
+    int32_t* __restrict__ d_global_best_id) {
+    if (threadIdx.x != 0) return;
+    uint32_t epoch = (*d_epoch) + 1u;
+    *d_epoch = epoch;
+    ch->rank_max_val[rank] = *d_my_val;
+    ch->rank_max_idx[rank] = *d_my_idx;
+    st_release_sys_u32(&ch->argmax_stage1[rank], epoch);
+    for (int r = 0; r < 4; ++r) wait_sys_epoch(&ch->argmax_stage1[r], epoch);
+
+    float gv = ch->rank_max_val[0];
+    int32_t gi = ch->rank_max_idx[0];
+    for (int r = 1; r < 4; ++r) {
+        if (ch->rank_max_val[r] > gv) { gv = ch->rank_max_val[r]; gi = ch->rank_max_idx[r]; }
+    }
+    *d_global_best_id = gi;
+    st_release_sys_u32(&ch->argmax_stage2[rank], epoch);
+    for (int r = 0; r < 4; ++r) wait_sys_epoch(&ch->argmax_stage2[r], epoch);
+}
+
+// 2: Fused NVLink AllGather(q_a, kv_a) + q_a RMSNorm + Group-128 INT8 Quant (-47 kernels/step!)
+__global__ void __launch_bounds__(256) nvlink_allgather_pair_qa_norm_quant_kernel(
+    int32_t is_hi,
+    float* __restrict__ d_qa, int32_t half_qa,
+    float* __restrict__ d_kva, int32_t half_kva,
+    const float* __restrict__ qa_norm_w,
+    int8_t* __restrict__ out_qa_i8,
+    float*  __restrict__ out_qa_sc,
+    int32_t M, float rms_eps,
+    const float*    __restrict__ my_nv_buf,
+    float*          __restrict__ peer_nv_buf,
+    const uint32_t* __restrict__ my_flag,
+    uint32_t*       __restrict__ peer_flag,
+    uint32_t*       __restrict__ d_nv_epoch) {
+    __shared__ uint32_t s_ep;
+    __shared__ float s_red[8];
+    const uint32_t ep = next_epoch(d_nv_epoch, &s_ep);
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int slot = ep & 1u;
+    const float* my_slot = my_nv_buf + static_cast<size_t>(slot) * 65536;
+    float*       pr_slot = peer_nv_buf + static_cast<size_t>(slot) * 65536;
+
+    const int full_A = half_qa * 2;  // 1024
+    const int full_B = half_kva * 2; // 576
+    const int my_offA = is_hi ? half_qa : 0;
+    const int pr_offA = is_hi ? 0 : half_qa;
+    const int my_offB = is_hi ? half_kva : 0;
+    const int pr_offB = is_hi ? 0 : half_kva;
+    const int totA4 = (M * half_qa) >> 2;
+    const int totB4 = (M * half_kva) >> 2;
+    const int hA4 = half_qa >> 2;
+    const int hB4 = half_kva >> 2;
+
+    float4* pr4 = reinterpret_cast<float4*>(pr_slot);
+    for (int idx = tid; idx < totA4; idx += 256) {
+        int m = idx / hA4, c = idx - m * hA4;
+        pr4[idx] = reinterpret_cast<const float4*>(d_qa + static_cast<size_t>(m) * full_A + my_offA)[c];
+    }
+    for (int idx = tid; idx < totB4; idx += 256) {
+        int m = idx / hB4, c = idx - m * hB4;
+        pr4[totA4 + idx] = reinterpret_cast<const float4*>(d_kva + static_cast<size_t>(m) * full_B + my_offB)[c];
+    }
+    __syncthreads();
+    if (tid == 0) {
+        st_release_sys_u32(peer_flag, ep);
+        wait_sys_epoch(my_flag, ep);
+    }
+    __syncthreads();
+    const float4* my4 = reinterpret_cast<const float4*>(my_slot);
+    for (int idx = tid; idx < totA4; idx += 256) {
+        int m = idx / hA4, c = idx - m * hA4;
+        reinterpret_cast<float4*>(d_qa + static_cast<size_t>(m) * full_A + pr_offA)[c] = my4[idx];
+    }
+    for (int idx = tid; idx < totB4; idx += 256) {
+        int m = idx / hB4, c = idx - m * hB4;
+        reinterpret_cast<float4*>(d_kva + static_cast<size_t>(m) * full_B + pr_offB)[c] = my4[totA4 + idx];
+    }
+    __syncthreads();
+
+    // Fused q_a[M, 1024] RMSNorm + Group-128 INT8 Quant (8 warps = exact 8 groups of 128!)
+    const float4* w4 = reinterpret_cast<const float4*>(qa_norm_w);
+    const int idx4 = (warp << 5) + lane; // 0..255 -> 1024 floats total!
+    const float4 w = __ldg(&w4[idx4]);
+    for (int m = 0; m < M; ++m) {
+        const float4 x = reinterpret_cast<const float4*>(d_qa + static_cast<size_t>(m) * full_A)[idx4];
+        float sq = fmaf(x.x, x.x, fmaf(x.y, x.y, fmaf(x.z, x.z, x.w * x.w)));
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+        if (lane == 0) s_red[warp] = sq;
+        __syncthreads();
+        if (warp == 0) {
+            float t = (lane < 8) ? s_red[lane] : 0.0f;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) t += __shfl_down_sync(0xFFFFFFFFu, t, off);
+            if (lane == 0) s_red[0] = rsqrtf(t * (1.0f / 1024.0f) + rms_eps);
+        }
+        __syncthreads();
+        const float inv = s_red[0];
+        const float v0 = x.x * inv * w.x;
+        const float v1 = x.y * inv * w.y;
+        const float v2 = x.z * inv * w.z;
+        const float v3 = x.w * inv * w.w;
+        float mx = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
+        const float sc  = fmaxf(mx, 1e-8f) * (1.0f / 127.0f);
+        const float isc = 1.0f / sc;
+        if (lane == 0) out_qa_sc[m * 8 + warp] = sc;
+        uint32_t b0 = static_cast<uint32_t>(max(-127, min(127, __float2int_rn(v0 * isc))) & 0xFF);
+        uint32_t b1 = static_cast<uint32_t>(max(-127, min(127, __float2int_rn(v1 * isc))) & 0xFF);
+        uint32_t b2 = static_cast<uint32_t>(max(-127, min(127, __float2int_rn(v2 * isc))) & 0xFF);
+        uint32_t b3 = static_cast<uint32_t>(max(-127, min(127, __float2int_rn(v3 * isc))) & 0xFF);
+        reinterpret_cast<uint32_t*>(out_qa_i8 + static_cast<size_t>(m) * full_A)[idx4] =
+            b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        __syncthreads();
+    }
+}
+
+// 3: Fused NVLink AllGather(router, latent) + Sigmoid Top-16 Router (-41 kernels/step!)
+__global__ void __launch_bounds__(256) nvlink_allgather_router_topk_kernel(
+    int32_t is_hi,
+    float* __restrict__ d_router, int32_t half_rtr,
+    half*  __restrict__ d_latent, int32_t half_lat,
+    const float* __restrict__ router_bias,
+    int32_t* __restrict__ out_ids,
+    float*   __restrict__ out_weights,
+    int32_t M, int32_t num_experts, int32_t topk, float scaling_factor,
+    const float*    __restrict__ my_nv_buf,
+    float*          __restrict__ peer_nv_buf,
+    const uint32_t* __restrict__ my_flag,
+    uint32_t*       __restrict__ peer_flag,
+    uint32_t*       __restrict__ d_nv_epoch) {
+    __shared__ uint32_t s_ep;
+    __shared__ float    s_warp_val[8];
+    __shared__ int32_t  s_warp_idx[8];
+    __shared__ float    s_top_prob[16];
+    __shared__ int32_t  s_top_id[16];
+    const uint32_t ep = next_epoch(d_nv_epoch, &s_ep);
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int slot = ep & 1u;
+    const float* my_slot = my_nv_buf + static_cast<size_t>(slot) * 65536;
+    float*       pr_slot = peer_nv_buf + static_cast<size_t>(slot) * 65536;
+
+    const int full_A = half_rtr * 2; // 512
+    const int full_B = half_lat * 2; // 1536
+    const int my_offA = is_hi ? half_rtr : 0;
+    const int pr_offA = is_hi ? 0 : half_rtr;
+    const int my_offB = is_hi ? half_lat : 0;
+    const int pr_offB = is_hi ? 0 : half_lat;
+    const int totA4 = (M * half_rtr) >> 2;
+    const int totB8 = (M * half_lat) >> 3;
+    const int hA4 = half_rtr >> 2;
+    const int hB8 = half_lat >> 3;
+
+    float4* pr_f4 = reinterpret_cast<float4*>(pr_slot);
+    uint4*  pr_u4 = reinterpret_cast<uint4*>(pr_f4 + totA4);
+    for (int idx = tid; idx < totA4; idx += 256) {
+        int m = idx / hA4, c = idx - m * hA4;
+        pr_f4[idx] = reinterpret_cast<const float4*>(d_router + static_cast<size_t>(m) * full_A + my_offA)[c];
+    }
+    for (int idx = tid; idx < totB8; idx += 256) {
+        int m = idx / hB8, c = idx - m * hB8;
+        pr_u4[idx] = reinterpret_cast<const uint4*>(d_latent + static_cast<size_t>(m) * full_B + my_offB)[c];
+    }
+    __syncthreads();
+    if (tid == 0) {
+        st_release_sys_u32(peer_flag, ep);
+        wait_sys_epoch(my_flag, ep);
+    }
+    __syncthreads();
+    const float4* my_f4 = reinterpret_cast<const float4*>(my_slot);
+    const uint4*  my_u4 = reinterpret_cast<const uint4*>(my_f4 + totA4);
+    for (int idx = tid; idx < totA4; idx += 256) {
+        int m = idx / hA4, c = idx - m * hA4;
+        reinterpret_cast<float4*>(d_router + static_cast<size_t>(m) * full_A + pr_offA)[c] = my_f4[idx];
+    }
+    for (int idx = tid; idx < totB8; idx += 256) {
+        int m = idx / hB8, c = idx - m * hB8;
+        reinterpret_cast<uint4*>(d_latent + static_cast<size_t>(m) * full_B + pr_offB)[c] = my_u4[idx];
+    }
+    __syncthreads();
+
+    // Fused exact Sigmoid Top-16 Router over all 512 experts (2 experts/thread!)
+    const int e0 = tid;
+    const int e1 = tid + 256;
+    const float b0 = (router_bias && e0 < num_experts) ? __ldg(&router_bias[e0]) : 0.0f;
+    const float b1 = (router_bias && e1 < num_experts) ? __ldg(&router_bias[e1]) : 0.0f;
+    for (int m = 0; m < M; ++m) {
+        const float* rm = d_router + static_cast<size_t>(m) * full_A;
+        float p0 = (e0 < num_experts) ? (1.0f / (1.0f + __expf(-rm[e0]))) : 0.0f;
+        float p1 = (e1 < num_experts) ? (1.0f / (1.0f + __expf(-rm[e1]))) : 0.0f;
+        float s0 = (e0 < num_experts) ? (p0 + b0) : -1e30f;
+        float s1 = (e1 < num_experts) ? (p1 + b1) : -1e30f;
+
+        for (int k = 0; k < topk; ++k) {
+            float   bv = (s1 > s0) ? s1 : s0;
+            int32_t bi = (s1 > s0) ? e1 : e0;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                float   ov = __shfl_down_sync(0xFFFFFFFFu, bv, off);
+                int32_t oi = __shfl_down_sync(0xFFFFFFFFu, bi, off);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if (lane == 0) { s_warp_val[warp] = bv; s_warp_idx[warp] = bi; }
+            __syncthreads();
+            if (warp == 0) {
+                float   gv = (lane < 8) ? s_warp_val[lane] : -1e30f;
+                int32_t gi = (lane < 8) ? s_warp_idx[lane] : 999999;
+                #pragma unroll
+                for (int off = 4; off > 0; off >>= 1) {
+                    float   ov = __shfl_down_sync(0xFFFFFFFFu, gv, off);
+                    int32_t oi = __shfl_down_sync(0xFFFFFFFFu, gi, off);
+                    if (ov > gv || (ov == gv && oi < gi)) { gv = ov; gi = oi; }
+                }
+                if (lane == 0) s_top_id[k] = gi;
+            }
+            __syncthreads();
+            const int32_t win = s_top_id[k];
+            if (e0 == win) { s_top_prob[k] = p0; s0 = -1e30f; }
+            else if (e1 == win) { s_top_prob[k] = p1; s1 = -1e30f; }
+        }
+        __syncthreads();
+        if (tid < topk) {
+            float sum_w = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 16; ++k) if (k < topk) sum_w += s_top_prob[k];
+            const float inv = (sum_w > 1e-12f) ? (scaling_factor / sum_w) : 0.0f;
+            out_ids[m * topk + tid]     = s_top_id[tid];
+            out_weights[m * topk + tid] = s_top_prob[tid] * inv;
+        }
+        __syncthreads();
+    }
+}
+
+void Tp4Communicator::nvlink_allgather_pair_fp32(
+    int32_t rank, float* d_A, int32_t half_A, float* d_B, int32_t half_B,
+    int32_t M, cudaStream_t stream) {
+    int peer = rank ^ 1;
+    nvlink_allgather_pair_fp32_kernel<<<1, 256, 0, stream>>>(
+        rank & 1, d_A, half_A, d_B, half_B, M,
+        d_nvlink_buf_[rank], d_nvlink_buf_[peer],
+        d_nvlink_flag_[rank], d_nvlink_flag_[peer], d_nvlink_epoch_[rank]);
+}
+
+void Tp4Communicator::nvlink_allgather_pair_fp32_qa_norm_quant(
+    int32_t rank, float* d_qa, int32_t half_qa, float* d_kva, int32_t half_kva,
+    const float* qa_norm_w, int8_t* out_qa_i8, float* out_qa_sc,
+    int32_t M, float rms_eps, cudaStream_t stream) {
+    int peer = rank ^ 1;
+    nvlink_allgather_pair_qa_norm_quant_kernel<<<1, 256, 0, stream>>>(
+        rank & 1, d_qa, half_qa, d_kva, half_kva, qa_norm_w, out_qa_i8, out_qa_sc, M, rms_eps,
+        d_nvlink_buf_[rank], d_nvlink_buf_[peer],
+        d_nvlink_flag_[rank], d_nvlink_flag_[peer], d_nvlink_epoch_[rank]);
+}
+
+void Tp4Communicator::nvlink_allgather_fp32_fp16(
+    int32_t rank, float* d_A_fp32, int32_t half_A, void* d_B_fp16, int32_t half_B,
+    int32_t M, cudaStream_t stream) {
+    int peer = rank ^ 1;
+    nvlink_allgather_fp32_fp16_kernel<<<1, 256, 0, stream>>>(
+        rank & 1, d_A_fp32, half_A, static_cast<half*>(d_B_fp16), half_B, M,
+        d_nvlink_buf_[rank], d_nvlink_buf_[peer],
+        d_nvlink_flag_[rank], d_nvlink_flag_[peer], d_nvlink_epoch_[rank]);
+}
+
+void Tp4Communicator::nvlink_allgather_fp32_fp16_router_topk(
+    int32_t rank, float* d_router, int32_t half_rtr, void* d_latent_fp16, int32_t half_lat,
+    const float* router_bias, int32_t* out_topk_ids, float* out_topk_weights,
+    int32_t M, int32_t num_experts, int32_t topk, float scaling_factor, cudaStream_t stream) {
+    int peer = rank ^ 1;
+    nvlink_allgather_router_topk_kernel<<<1, 256, 0, stream>>>(
+        rank & 1, d_router, half_rtr, static_cast<half*>(d_latent_fp16), half_lat,
+        router_bias, out_topk_ids, out_topk_weights, M, num_experts, topk, scaling_factor,
+        d_nvlink_buf_[rank], d_nvlink_buf_[peer],
+        d_nvlink_flag_[rank], d_nvlink_flag_[peer], d_nvlink_epoch_[rank]);
+}
+
+// 1-Barrier Pure-VRAM NVLink Pair FP16 AllReduce + optional Post-RMSNorm + Residual Add (~1.8 us!)
+//   Eliminates all 10 cross-socket PCIe AllReduces in NVLink-only TP=2 DFly2.1 (solo M<=7 & batch B<=16)!
+__global__ void __launch_bounds__(256) nvlink_pair_ar_smallM_fp16_resadd_kernel(
+    float*       __restrict__ d_buf_fp32,
+    float*       __restrict__ d_h_MD,
+    const float* __restrict__ d_post_norm_w,
+    int32_t M, int32_t D, float rms_eps,
+    const float*    __restrict__ my_nv_buf,
+    float*          __restrict__ peer_nv_buf,
+    const uint32_t* __restrict__ my_flag,
+    uint32_t*       __restrict__ peer_flag,
+    uint32_t*       __restrict__ d_nv_epoch) {
+    __shared__ uint32_t s_ep;
+    __shared__ float s_red[8];
+    const uint32_t ep = next_epoch(d_nv_epoch, &s_ep);
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int slot = ep & 1u;
+
+    const uint4* my8 = reinterpret_cast<const uint4*>(my_nv_buf   + static_cast<size_t>(slot) * 65536);
+    uint4*       pr8 = reinterpret_cast<uint4*>(peer_nv_buf + static_cast<size_t>(slot) * 65536);
+    float4*      b4  = reinterpret_cast<float4*>(d_buf_fp32);
+    const int n8 = (M * D) >> 3;
+
+    // 1. Posted NVLink FP16 PUSH directly to peer's VRAM slot (2x smaller than FP32!)
+    for (int i = tid; i < n8; i += 256) {
+        float4 a = b4[i * 2];
+        float4 b = b4[i * 2 + 1];
+        uint4 out;
+        auto* h2 = reinterpret_cast<half2*>(&out);
+        h2[0] = __floats2half2_rn(a.x, a.y);
+        h2[1] = __floats2half2_rn(a.z, a.w);
+        h2[2] = __floats2half2_rn(b.x, b.y);
+        h2[3] = __floats2half2_rn(b.z, b.w);
+        pr8[i] = out;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        st_release_sys_u32(peer_flag, ep);
+        wait_sys_epoch(my_flag, ep);
+    }
+    __syncthreads();
+
+    // 2. Sum peer's pushed FP16 payload with local d_buf_fp32 + optional Post-RMSNorm + Residual Add into d_h_MD!
+    const int D8 = D >> 3; // 384 uint4s per token
+    const float4* w4 = reinterpret_cast<const float4*>(d_post_norm_w);
+    for (int m = 0; m < M; ++m) {
+        const int off8 = m * D8;
+        float4* bm4 = b4 + static_cast<size_t>(off8) * 2;
+        float4* hm4 = reinterpret_cast<float4*>(d_h_MD + static_cast<size_t>(m) * D);
+        if (d_post_norm_w) {
+            float sq = 0.0f;
+            for (int i = tid; i < D8; i += 256) {
+                float4 a0 = bm4[i * 2], a1 = bm4[i * 2 + 1];
+                uint4 p = my8[off8 + i];
+                const auto* hp = reinterpret_cast<const half2*>(&p);
+                float2 f0 = __half22float2(hp[0]), f1 = __half22float2(hp[1]);
+                float2 f2 = __half22float2(hp[2]), f3 = __half22float2(hp[3]);
+                a0.x += f0.x; a0.y += f0.y; a0.z += f1.x; a0.w += f1.y;
+                a1.x += f2.x; a1.y += f2.y; a1.z += f3.x; a1.w += f3.y;
+                bm4[i * 2] = a0; bm4[i * 2 + 1] = a1;
+                sq = fmaf(a0.x, a0.x, fmaf(a0.y, a0.y, fmaf(a0.z, a0.z, fmaf(a0.w, a0.w, sq))));
+                sq = fmaf(a1.x, a1.x, fmaf(a1.y, a1.y, fmaf(a1.z, a1.z, fmaf(a1.w, a1.w, sq))));
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+            if (lane == 0) s_red[warp] = sq;
+            __syncthreads();
+            if (warp == 0) {
+                float t = (lane < 8) ? s_red[lane] : 0.0f;
+                #pragma unroll
+                for (int off = 4; off > 0; off >>= 1) t += __shfl_down_sync(0xFFFFFFFFu, t, off);
+                if (lane == 0) s_red[0] = rsqrtf(t / static_cast<float>(D) + rms_eps);
+            }
+            __syncthreads();
+            const float inv = s_red[0];
+            for (int i = tid; i < D8; i += 256) {
+                float4 a0 = bm4[i * 2], a1 = bm4[i * 2 + 1];
+                float4 wn0 = __ldg(&w4[i * 2]), wn1 = __ldg(&w4[i * 2 + 1]);
+                float4 h0 = hm4[i * 2], h1 = hm4[i * 2 + 1];
+                h0.x = fmaf(a0.x * inv, wn0.x, h0.x); h0.y = fmaf(a0.y * inv, wn0.y, h0.y);
+                h0.z = fmaf(a0.z * inv, wn0.z, h0.z); h0.w = fmaf(a0.w * inv, wn0.w, h0.w);
+                h1.x = fmaf(a1.x * inv, wn1.x, h1.x); h1.y = fmaf(a1.y * inv, wn1.y, h1.y);
+                h1.z = fmaf(a1.z * inv, wn1.z, h1.z); h1.w = fmaf(a1.w * inv, wn1.w, h1.w);
+                hm4[i * 2] = h0; hm4[i * 2 + 1] = h1;
+            }
+            __syncthreads();
+        } else {
+            for (int i = tid; i < D8; i += 256) {
+                float4 a0 = bm4[i * 2], a1 = bm4[i * 2 + 1];
+                uint4 p = my8[off8 + i];
+                const auto* hp = reinterpret_cast<const half2*>(&p);
+                float2 f0 = __half22float2(hp[0]), f1 = __half22float2(hp[1]);
+                float2 f2 = __half22float2(hp[2]), f3 = __half22float2(hp[3]);
+                float4 h0 = hm4[i * 2], h1 = hm4[i * 2 + 1];
+                h0.x += a0.x + f0.x; h0.y += a0.y + f0.y; h0.z += a0.z + f1.x; h0.w += a0.w + f1.y;
+                h1.x += a1.x + f2.x; h1.y += a1.y + f2.y; h1.z += a1.z + f3.x; h1.w += a1.w + f3.y;
+                hm4[i * 2] = h0; hm4[i * 2 + 1] = h1;
+            }
+        }
+    }
+}
+
+void Tp4Communicator::nvlink_pair_allreduce_fp32(
+    int32_t rank, float* d_buf, int32_t n_elems, cudaStream_t stream) {
+    int peer = rank ^ 1;
+    nvlink_pair_allreduce_fp32_kernel<<<1, 256, 0, stream>>>(
+        d_buf, n_elems,
+        d_nvlink_buf_[rank], d_nvlink_buf_[peer],
+        d_nvlink_flag_[rank], d_nvlink_flag_[peer], d_nvlink_epoch_[rank]);
+}
+
+void Tp4Communicator::nvlink_pair_allreduce_smallM_fp16_resadd(
+    int32_t rank, float* d_buf_fp32, float* d_h_MD,
+    const float* d_post_norm_w_opt,
+    int32_t M, int32_t D, float rms_eps, cudaStream_t stream) {
+    int peer = rank ^ 1;
+    nvlink_pair_ar_smallM_fp16_resadd_kernel<<<1, 256, 0, stream>>>(
+        d_buf_fp32, d_h_MD, d_post_norm_w_opt, M, D, rms_eps,
+        d_nvlink_buf_[rank], d_nvlink_buf_[peer],
+        d_nvlink_flag_[rank], d_nvlink_flag_[peer], d_nvlink_epoch_[rank]);
+}
+
+void Tp4Communicator::nvlink_pair_allreduce_dual_quant_unc_alpha(
+    int32_t rank,
+    const void*  A_fp16, int8_t* A_i8, float* A_sc, int32_t K1,
+    const float* B_fp32, int8_t* B_i8, float* B_sc, int32_t K2,
+    int32_t M,
+    const float* q_ffn_2xK1_opt, float* alpha_M2_out_opt,
+    cudaStream_t stream) {
+    int peer = rank ^ 1;
+    nvlink_pair_ar_dual_quant_unc_kernel<<<1, 256, 0, stream>>>(
+        static_cast<const half*>(A_fp16), A_i8, A_sc, K1,
+        B_fp32, B_i8, B_sc, K2, M,
+        q_ffn_2xK1_opt, alpha_M2_out_opt,
+        d_nvlink_buf_[rank], d_nvlink_buf_[peer],
+        d_nvlink_flag_[rank], d_nvlink_flag_[peer], d_nvlink_epoch_[rank]);
+}
+
+// Pure-VRAM 1-Barrier PUSH FP16 NVLink AllGather (2x less NVLink bytes, 0 PCIe flag polls!)
+__global__ void pf_nvlink_push_pair_fp16_kernel(
+    const float* __restrict__ srcA, int32_t halfA, int32_t colA,
+    const float* __restrict__ srcB, int32_t halfB, int32_t colB,
+    half* __restrict__ peer_slot_h, int32_t M) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    const int fullA = halfA * 2, fullB = halfB * 2;
+    const int hA8 = halfA >> 3, hB8 = halfB >> 3;
+    const int totA8 = M * hA8, totB8 = M * hB8;
+    uint4* dst8 = reinterpret_cast<uint4*>(peer_slot_h);
+    for (int i = idx; i < totA8; i += stride) {
+        int m = i / hA8, c = i - m * hA8;
+        const float4* s4 = reinterpret_cast<const float4*>(srcA + static_cast<size_t>(m) * fullA + colA);
+        float4 a = s4[c * 2], b = s4[c * 2 + 1];
+        uint4 p; auto* h2 = reinterpret_cast<half2*>(&p);
+        h2[0] = __floats2half2_rn(a.x, a.y); h2[1] = __floats2half2_rn(a.z, a.w);
+        h2[2] = __floats2half2_rn(b.x, b.y); h2[3] = __floats2half2_rn(b.z, b.w);
+        dst8[i] = p;
+    }
+    if (srcB && halfB > 0) {
+        uint4* dstB8 = dst8 + totA8;
+        for (int i = idx; i < totB8; i += stride) {
+            int m = i / hB8, c = i - m * hB8;
+            const float4* s4 = reinterpret_cast<const float4*>(srcB + static_cast<size_t>(m) * fullB + colB);
+            float4 a = s4[c * 2], b = s4[c * 2 + 1];
+            uint4 p; auto* h2 = reinterpret_cast<half2*>(&p);
+            h2[0] = __floats2half2_rn(a.x, a.y); h2[1] = __floats2half2_rn(a.z, a.w);
+            h2[2] = __floats2half2_rn(b.x, b.y); h2[3] = __floats2half2_rn(b.z, b.w);
+            dstB8[i] = p;
+        }
+    }
+}
+
+__global__ void pf_nvlink_unpack_pair_fp16_kernel(
+    const half* __restrict__ my_slot_h,
+    float* __restrict__ dstA, int32_t halfA, int32_t colA,
+    float* __restrict__ dstB, int32_t halfB, int32_t colB,
+    int32_t M) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    const int fullA = halfA * 2, fullB = halfB * 2;
+    const int hA8 = halfA >> 3, hB8 = halfB >> 3;
+    const int totA8 = M * hA8, totB8 = M * hB8;
+    const uint4* src8 = reinterpret_cast<const uint4*>(my_slot_h);
+    for (int i = idx; i < totA8; i += stride) {
+        int m = i / hA8, c = i - m * hA8;
+        uint4 p = src8[i];
+        const auto* h2 = reinterpret_cast<const half2*>(&p);
+        float2 f0 = __half22float2(h2[0]), f1 = __half22float2(h2[1]);
+        float2 f2 = __half22float2(h2[2]), f3 = __half22float2(h2[3]);
+        float4* d4 = reinterpret_cast<float4*>(dstA + static_cast<size_t>(m) * fullA + colA);
+        d4[c * 2]     = make_float4(f0.x, f0.y, f1.x, f1.y);
+        d4[c * 2 + 1] = make_float4(f2.x, f2.y, f3.x, f3.y);
+    }
+    if (dstB && halfB > 0) {
+        const uint4* srcB8 = src8 + totA8;
+        for (int i = idx; i < totB8; i += stride) {
+            int m = i / hB8, c = i - m * hB8;
+            uint4 p = srcB8[i];
+            const auto* h2 = reinterpret_cast<const half2*>(&p);
+            float2 f0 = __half22float2(h2[0]), f1 = __half22float2(h2[1]);
+            float2 f2 = __half22float2(h2[2]), f3 = __half22float2(h2[3]);
+            float4* d4 = reinterpret_cast<float4*>(dstB + static_cast<size_t>(m) * fullB + colB);
+            d4[c * 2]     = make_float4(f0.x, f0.y, f1.x, f1.y);
+            d4[c * 2 + 1] = make_float4(f2.x, f2.y, f3.x, f3.y);
+        }
+    }
+}
+
+__global__ void pf_nvlink_push_fp16_kernel(const float* __restrict__ src, half* __restrict__ peer_slot_h, int32_t n_elems) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n8 = n_elems >> 3;
+    const float4* s4 = reinterpret_cast<const float4*>(src);
+    uint4* d8 = reinterpret_cast<uint4*>(peer_slot_h);
+    for (int i = idx; i < n8; i += gridDim.x * blockDim.x) {
+        float4 a = s4[i * 2], b = s4[i * 2 + 1];
+        uint4 p; auto* h2 = reinterpret_cast<half2*>(&p);
+        h2[0] = __floats2half2_rn(a.x, a.y); h2[1] = __floats2half2_rn(a.z, a.w);
+        h2[2] = __floats2half2_rn(b.x, b.y); h2[3] = __floats2half2_rn(b.z, b.w);
+        d8[i] = p;
+    }
+}
+
+__global__ void pf_nvlink_add_fp16_kernel(float* __restrict__ dst, const half* __restrict__ my_slot_h, int32_t n_elems) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n8 = n_elems >> 3;
+    float4* d4 = reinterpret_cast<float4*>(dst);
+    const uint4* s8 = reinterpret_cast<const uint4*>(my_slot_h);
+    for (int i = idx; i < n8; i += gridDim.x * blockDim.x) {
+        uint4 p = s8[i];
+        const auto* h2 = reinterpret_cast<const half2*>(&p);
+        float2 f0 = __half22float2(h2[0]), f1 = __half22float2(h2[1]);
+        float2 f2 = __half22float2(h2[2]), f3 = __half22float2(h2[3]);
+        float4 a = d4[i * 2], b = d4[i * 2 + 1];
+        d4[i * 2]     = make_float4(a.x + f0.x, a.y + f0.y, a.z + f1.x, a.w + f1.y);
+        d4[i * 2 + 1] = make_float4(b.x + f2.x, b.y + f2.y, b.z + f3.x, b.w + f3.y);
+    }
+}
+
+void Tp4Communicator::nvlink_batched_allgather_fp32(
+    int32_t rank, float* d_mat_M_full, int32_t M, int32_t half_cols, cudaStream_t stream) {
+    nvlink_batched_allgather_pair_fp16(rank, d_mat_M_full, half_cols, nullptr, 0, M, stream);
+}
+
+void Tp4Communicator::nvlink_batched_allgather_pair_fp16(
+    int32_t rank, float* d_A_full, int32_t half_A, float* d_B_full, int32_t half_B,
+    int32_t M, cudaStream_t stream) {
+    const uint32_t ep = ++ag_epoch_[rank];
+    const int peer = rank ^ 1;
+    const bool is_hi = (rank & 1) != 0;
+    const int32_t myA = is_hi ? half_A : 0, prA = is_hi ? 0 : half_A;
+    const int32_t myB = is_hi ? half_B : 0, prB = is_hi ? 0 : half_B;
+    const size_t slot_off = static_cast<size_t>(ep & 1u) * static_cast<size_t>(prefill_max_elems_ >> 1);
+    auto* my_h   = static_cast<half*>(d_pf_ag_half_[rank]) + slot_off;
+    auto* peer_h = static_cast<half*>(d_pf_ag_half_[peer]) + slot_off;
+    constexpr int kBlocks = 32;
+    pf_nvlink_push_pair_fp16_kernel<<<kBlocks, 256, 0, stream>>>(d_A_full, half_A, myA, d_B_full, half_B, myB, peer_h, M);
+    pf_nv_signal_wait_kernel<<<1, 1, 0, stream>>>(&d_pf_nv_flags_[rank][4], &d_pf_nv_flags_[peer][4], ep);
+    pf_nvlink_unpack_pair_fp16_kernel<<<kBlocks, 256, 0, stream>>>(my_h, d_A_full, half_A, prA, d_B_full, half_B, prB, M);
+}
+
+__global__ void pf_nvlink_add_fp16_inplace_kernel(half* __restrict__ dst, const half* __restrict__ my_slot_h, int32_t n_elems) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n8 = n_elems >> 3;
+    uint4* d8 = reinterpret_cast<uint4*>(dst);
+    const uint4* s8 = reinterpret_cast<const uint4*>(my_slot_h);
+    for (int i = idx; i < n8; i += gridDim.x * blockDim.x) {
+        uint4 a = d8[i], b = s8[i];
+        auto* ha = reinterpret_cast<half2*>(&a);
+        const auto* hb = reinterpret_cast<const half2*>(&b);
+        ha[0] = __hadd2(ha[0], hb[0]);
+        ha[1] = __hadd2(ha[1], hb[1]);
+        ha[2] = __hadd2(ha[2], hb[2]);
+        ha[3] = __hadd2(ha[3], hb[3]);
+        d8[i] = a;
+    }
+}
+
+void Tp4Communicator::nvlink_batched_pair_reduce_fp32(
+    int32_t rank, float* d_buf_fp32, int32_t n_elems, cudaStream_t stream) {
+    const uint32_t ep = ++ag_epoch_[rank];
+    const int peer = rank ^ 1;
+    const size_t slot_off = static_cast<size_t>(ep & 1u) * static_cast<size_t>(prefill_max_elems_ >> 1);
+    auto* my_h   = static_cast<half*>(d_pf_ag_half_[rank]) + slot_off;
+    auto* peer_h = static_cast<half*>(d_pf_ag_half_[peer]) + slot_off;
+    constexpr int kBlocks = 32;
+    pf_nvlink_push_fp16_kernel<<<kBlocks, 256, 0, stream>>>(d_buf_fp32, peer_h, n_elems);
+    pf_nv_signal_wait_kernel<<<1, 1, 0, stream>>>(&d_pf_nv_flags_[rank][4], &d_pf_nv_flags_[peer][4], ep);
+    pf_nvlink_add_fp16_kernel<<<kBlocks, 256, 0, stream>>>(d_buf_fp32, my_h, n_elems);
+}
+
+__global__ void pf_nvlink_push_raw_fp16_kernel(const half* __restrict__ src, half* __restrict__ peer_slot_h, int32_t n_elems) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n8 = n_elems >> 3;
+    const uint4* s8 = reinterpret_cast<const uint4*>(src);
+    uint4* d8 = reinterpret_cast<uint4*>(peer_slot_h);
+    for (int i = idx; i < n8; i += gridDim.x * blockDim.x) d8[i] = s8[i];
+}
+
+void Tp4Communicator::nvlink_batched_pair_reduce_fp16(
+    int32_t rank, void* d_buf_fp16, int32_t n_elems, cudaStream_t stream) {
+    const uint32_t ep = ++ag_epoch_[rank];
+    const int peer = rank ^ 1;
+    const size_t slot_off = static_cast<size_t>(ep & 1u) * static_cast<size_t>(prefill_max_elems_ >> 1);
+    auto* my_h   = static_cast<half*>(d_pf_ag_half_[rank]) + slot_off;
+    auto* peer_h = static_cast<half*>(d_pf_ag_half_[peer]) + slot_off;
+    // Pure-kernel posted 16B uint4 NVLink push + 1-barrier + vectorized half2 add (0 DMA switch!)
+    pf_nvlink_push_raw_fp16_kernel<<<32, 256, 0, stream>>>(static_cast<const half*>(d_buf_fp16), peer_h, n_elems);
+    pf_nv_signal_wait_kernel<<<1, 1, 0, stream>>>(&d_pf_nv_flags_[rank][4], &d_pf_nv_flags_[peer][4], ep);
+    pf_nvlink_add_fp16_inplace_kernel<<<32, 256, 0, stream>>>(static_cast<half*>(d_buf_fp16), my_h, n_elems);
+}
+
+// NV2-Aware SP2 Pure-NVLink INT8+Scale (+ optional DSA FP16 normed) AllGather (16B uint4 posted push!)
+__global__ void __launch_bounds__(256) pf_nvlink_push_i8_sc_kernel(
+    const int8_t* __restrict__ src_i8,
+    const float*  __restrict__ src_sc,
+    const half*   __restrict__ src_norm_opt,
+    uint8_t*      __restrict__ peer_slot,
+    int32_t half_m, int32_t D) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    const int i8_bytes = half_m * D;
+    const int i8_u4 = i8_bytes >> 4;
+    const uint4* s4 = reinterpret_cast<const uint4*>(src_i8);
+    uint4* d4 = reinterpret_cast<uint4*>(peer_slot);
+    for (int i = idx; i < i8_u4; i += stride) d4[i] = s4[i];
+
+    const size_t sc_off = (static_cast<size_t>(i8_bytes) + 15u) & ~size_t(15u);
+    float* d_sc = reinterpret_cast<float*>(peer_slot + sc_off);
+    for (int i = idx; i < half_m; i += stride) d_sc[i] = src_sc[i];
+
+    if (src_norm_opt) {
+        const size_t n_off = (sc_off + static_cast<size_t>(half_m) * sizeof(float) + 15u) & ~size_t(15u);
+        const int n_u4 = (half_m * D * 2) >> 4;
+        const uint4* sn4 = reinterpret_cast<const uint4*>(src_norm_opt);
+        uint4* dn4 = reinterpret_cast<uint4*>(peer_slot + n_off);
+        for (int i = idx; i < n_u4; i += stride) dn4[i] = sn4[i];
+    }
+}
+
+__global__ void __launch_bounds__(256) pf_nvlink_unpack_i8_sc_kernel(
+    const uint8_t* __restrict__ my_slot,
+    int8_t*        __restrict__ dst_i8,
+    float*         __restrict__ dst_sc,
+    half*          __restrict__ dst_norm_opt,
+    int32_t half_m, int32_t D) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    const int i8_bytes = half_m * D;
+    const int i8_u4 = i8_bytes >> 4;
+    const uint4* s4 = reinterpret_cast<const uint4*>(my_slot);
+    uint4* d4 = reinterpret_cast<uint4*>(dst_i8);
+    for (int i = idx; i < i8_u4; i += stride) d4[i] = s4[i];
+
+    const size_t sc_off = (static_cast<size_t>(i8_bytes) + 15u) & ~size_t(15u);
+    const float* s_sc = reinterpret_cast<const float*>(my_slot + sc_off);
+    for (int i = idx; i < half_m; i += stride) dst_sc[i] = s_sc[i];
+
+    if (dst_norm_opt) {
+        const size_t n_off = (sc_off + static_cast<size_t>(half_m) * sizeof(float) + 15u) & ~size_t(15u);
+        const int n_u4 = (half_m * D * 2) >> 4;
+        const uint4* sn4 = reinterpret_cast<const uint4*>(my_slot + n_off);
+        uint4* dn4 = reinterpret_cast<uint4*>(dst_norm_opt);
+        for (int i = idx; i < n_u4; i += stride) dn4[i] = sn4[i];
+    }
+}
+
+void Tp4Communicator::nvlink_batched_allgather_i8_scales(
+    int32_t rank, int8_t* d_x_i8, float* d_x_scales, void* d_normed_fp16_opt,
+    int32_t M_seg, int32_t D, cudaStream_t stream) {
+    const uint32_t ep = ++ag_epoch_[rank];
+    const int peer = rank ^ 1;
+    const bool is_hi = (rank & 1) != 0;
+    const int32_t half_m = M_seg >> 1;
+    const int32_t my_m0 = is_hi ? half_m : 0;
+    const int32_t pr_m0 = is_hi ? 0 : half_m;
+    const size_t slot_off_bytes = static_cast<size_t>(ep & 1u) * static_cast<size_t>(prefill_max_elems_);
+    auto* my_slot   = reinterpret_cast<uint8_t*>(d_pf_ag_half_[rank]) + slot_off_bytes;
+    auto* peer_slot = reinterpret_cast<uint8_t*>(d_pf_ag_half_[peer]) + slot_off_bytes;
+    auto* norm_h = static_cast<half*>(d_normed_fp16_opt);
+    pf_nvlink_push_i8_sc_kernel<<<32, 256, 0, stream>>>(
+        d_x_i8 + static_cast<size_t>(my_m0) * D, d_x_scales + my_m0,
+        norm_h ? (norm_h + static_cast<size_t>(my_m0) * D) : nullptr,
+        peer_slot, half_m, D);
+    pf_nv_signal_wait_kernel<<<1, 1, 0, stream>>>(&d_pf_nv_flags_[rank][4], &d_pf_nv_flags_[peer][4], ep);
+    pf_nvlink_unpack_i8_sc_kernel<<<32, 256, 0, stream>>>(
+        my_slot, d_x_i8 + static_cast<size_t>(pr_m0) * D, d_x_scales + pr_m0,
+        norm_h ? (norm_h + static_cast<size_t>(pr_m0) * D) : nullptr,
+        half_m, D);
+}
+
+__global__ void __launch_bounds__(256) pf_nvlink_copy_f32_kernel(
+    const float* __restrict__ src, float* __restrict__ dst, int32_t n_elems) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n4 = n_elems >> 2;
+    const float4* s4 = reinterpret_cast<const float4*>(src);
+    float4* d4 = reinterpret_cast<float4*>(dst);
+    for (int i = idx; i < n4; i += gridDim.x * blockDim.x) d4[i] = s4[i];
+}
+
+void Tp4Communicator::nvlink_copy_odd_to_even_fp32(
+    int32_t rank, float* d_buf_fp32, int32_t n_elems, cudaStream_t stream) {
+    const uint32_t ep = ++ag_epoch_[rank];
+    const int peer = rank ^ 1;
+    const bool is_odd = (rank & 1) != 0;
+    const size_t slot_off_bytes = static_cast<size_t>(ep & 1u) * static_cast<size_t>(prefill_max_elems_);
+    auto* my_slot   = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_pf_ag_half_[rank]) + slot_off_bytes);
+    auto* peer_slot = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_pf_ag_half_[peer]) + slot_off_bytes);
+    if (is_odd) {
+        pf_nvlink_copy_f32_kernel<<<8, 256, 0, stream>>>(d_buf_fp32, peer_slot, n_elems);
+    }
+    pf_nv_signal_wait_kernel<<<1, 1, 0, stream>>>(&d_pf_nv_flags_[rank][4], &d_pf_nv_flags_[peer][4], ep);
+    if (!is_odd) {
+        pf_nvlink_copy_f32_kernel<<<8, 256, 0, stream>>>(my_slot, d_buf_fp32, n_elems);
+    }
+}
+
+void Tp4Communicator::nvlink_sync_sp2_streams_fp32(
+    int32_t rank, float* d_my_streams, const float* d_peer_streams,
+    int32_t M0, int32_t M1, int32_t stride_floats, cudaStream_t stream) {
+    const int peer = rank ^ 1;
+    const int32_t peer_half = (rank ^ 1) & 1;
+    const int32_t M0_h = M0 >> 1;
+    const int32_t M1_h = M1 >> 1;
+    const int32_t pr_m0 = peer_half * M0_h;
+    const int32_t pr_m1 = M0 + peer_half * M1_h;
+
+    const uint32_t ep1 = ++ag_epoch_[rank];
+    pf_nv_signal_wait_kernel<<<1, 1, 0, stream>>>(&d_pf_nv_flags_[rank][4], &d_pf_nv_flags_[peer][4], ep1);
+
+    const size_t off0 = static_cast<size_t>(pr_m0) * stride_floats;
+    const size_t off1 = static_cast<size_t>(pr_m1) * stride_floats;
+    if (M0_h > 0) {
+        pf_nvlink_copy_f32_kernel<<<32, 256, 0, stream>>>(
+            d_peer_streams + off0, d_my_streams + off0, M0_h * stride_floats);
+    }
+    if (M1_h > 0) {
+        pf_nvlink_copy_f32_kernel<<<32, 256, 0, stream>>>(
+            d_peer_streams + off1, d_my_streams + off1, M1_h * stride_floats);
+    }
+
+    const uint32_t ep2 = ++ag_epoch_[rank];
+    pf_nv_signal_wait_kernel<<<1, 1, 0, stream>>>(&d_pf_nv_flags_[rank][4], &d_pf_nv_flags_[peer][4], ep2);
+}
+
+void Tp4Communicator::distributed_argmax(int32_t rank, const float* d_local_logits,
+                                         int32_t local_vocab, int32_t vocab_offset,
+                                         int32_t* d_global_best_id, cudaStream_t stream) {
+    tp4_distributed_argmax_kernel<<<1, 256, 0, stream>>>(
+        rank, d_local_logits, local_vocab, vocab_offset, ch_, d_epoch_[rank], d_global_best_id);
+}
+
+void Tp4Communicator::distributed_argmax_scalar(int32_t rank, const float* d_my_val, const int32_t* d_my_idx,
+                                                int32_t* d_global_best_id, cudaStream_t stream) {
+    tp4_distributed_argmax_scalar_kernel<<<1, 1, 0, stream>>>(
+        rank, d_my_val, d_my_idx, ch_, d_epoch_[rank], d_global_best_id);
+}
+
+} // namespace huateng
