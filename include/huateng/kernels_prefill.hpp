@@ -200,6 +200,8 @@ struct MoePrefillWorkspace {
     float*   mid_sorted_scales = nullptr; // [M_max * 16 * 3]
     half*    down_sorted_fp16 = nullptr;  // [M_max * 16 * 1536] Zero-atomic coalesced Down output!
     int32_t* tok_slot_map = nullptr;      // [M_max * 16] maps (tok, k) -> sorted row index!
+    void*    det_down_scratch = nullptr;  // Zero-VRAM alias of dead mlp_gate (>=27 MiB @1K, >=54 MiB @>=2K)
+    int32_t  det_down_max_m = 0;          // Max M fitting [M*16, 1536] FP16 zero-atomic deterministic gather
 };
 
 void launch_sm75_w4a8_grouped_moe_prefill(

@@ -366,7 +366,7 @@ int main(int argc, char** argv) {
                 auto uptime_s = std::chrono::duration_cast<std::chrono::seconds>(
                     std::chrono::steady_clock::now() - server_start_tp).count();
                 std::ostringstream oss;
-                oss << "{\"status\":\"ok\",\"engine\":\"HuaTeng\",\"version\":\"1.2.0\""
+                oss << "{\"status\":\"ok\",\"engine\":\"HuaTeng\",\"version\":\"1.2.1\""
                     << ",\"engram_63b\":" << (tp4.engram_loaded() ? "true" : "false")
                     << ",\"fp16_master_router\":true,\"hybrid_kv_i8\":true,\"json_schema_fsm\":true"
                     << ",\"anthropic_messages\":true,\"responses_api\":true,\"swarm_fanout\":true"

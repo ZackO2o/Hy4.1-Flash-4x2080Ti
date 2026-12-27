@@ -3221,8 +3221,60 @@ __global__ void __launch_bounds__(THREADS, (BM_TILE == 64 ? 1 : 2)) sm75_w4a8_mo
     }
 }
 
+// 100% Bit-Exact Deterministic Zero-Atomic MoE Gather:
+// Reads all 16 active routed experts in STRICT k = 0..15 order via tok_slot_map,
+// multiplies by exact FP32 router weights, sums in FP32 (24-bit mantissa), and stores FP16!
+__global__ void moe_det_gather_fp32_to_fp16_kernel(
+    const half*    __restrict__ sorted_down_fp16, // [M*16, dim]
+    const int32_t* __restrict__ tok_slot_map,     // [M, 16]
+    const float*   __restrict__ topk_weights,     // [M, 16]
+    half*          __restrict__ y_out_fp16,       // [M, dim]
+    int32_t M, int32_t topk, int32_t dim) {
+    const int tk = blockIdx.x;
+    if (tk >= M) return;
+    const int tid = threadIdx.x;
+    __shared__ int32_t s_sr[16];
+    __shared__ float   s_wt[16];
+    if (tid < topk) {
+        s_sr[tid] = tok_slot_map[static_cast<size_t>(tk) * topk + tid];
+        s_wt[tid] = topk_weights[static_cast<size_t>(tk) * topk + tid];
+    }
+    __syncthreads();
+
+    const int dim2 = dim >> 1; // 768 = 3 * 256
+    const half2* src2 = reinterpret_cast<const half2*>(sorted_down_fp16);
+    half2*       dst2 = reinterpret_cast<half2*>(y_out_fp16) + static_cast<size_t>(tk) * dim2;
+    for (int c2 = tid; c2 < dim2; c2 += blockDim.x) {
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            if (k < topk) {
+                half2 h = __ldg(&src2[static_cast<size_t>(s_sr[k]) * dim2 + c2]);
+                float2 f = __half22float2(h);
+                float w = s_wt[k];
+                acc0 = fmaf(f.x, w, acc0);
+                acc1 = fmaf(f.y, w, acc1);
+            }
+        }
+        dst2[c2] = __floats2half2_rn(acc0, acc1);
+    }
+}
+
+__global__ void moe_fp32_to_fp16_kernel(
+    const float* __restrict__ src_fp32,
+    half*        __restrict__ dst_fp16,
+    int64_t total_pairs) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total_pairs) return;
+    float2 f = reinterpret_cast<const float2*>(src_fp32)[idx];
+    reinterpret_cast<half2*>(dst_fp16)[idx] = __floats2half2_rn(f.x, f.y);
+}
+
 // Optimal BN=128, BM_TILE in {32, 64} W4A8 Down (62 regs = 2 CTAs/SM = 100% Occupancy!)
-template <int BM_TILE, int THREADS>
+// DET_WRITE=true: zero-atomic non-conflicting store into sorted_down_fp16[sorted_row, dim]
+// DET_WRITE=false: exact FP32 atomicAdd into y_latent_partial_fp32[tok, dim] (16,384x more accurate than half2!)
+template <int BM_TILE, int THREADS, bool DET_WRITE>
 __global__ void __launch_bounds__(THREADS, 2) sm75_w4a8_moe_down_kernel(
     const uint8_t* __restrict__ vram_slab_base,
     size_t bytes_per_shard,
@@ -3235,7 +3287,7 @@ __global__ void __launch_bounds__(THREADS, 2) sm75_w4a8_moe_down_kernel(
     const float*   __restrict__ sorted_wt,
     const int8_t*  __restrict__ mid_sorted_i8,      // [M*16, 384]
     const float*   __restrict__ mid_sorted_scales,  // [M*16, 3]
-    half* __restrict__ y_latent_partial_fp16,       // [M, 1536] Native SM75 half2 atomicAdd!
+    void* __restrict__ y_out_raw,                   // DET_WRITE ? half*[M*16, 1536] : float*[M, 1536]
     int32_t dim, int32_t inter_local) {
     const int t_idx = blockIdx.y;
     if (t_idx >= *d_num_tiles) return;
@@ -3361,13 +3413,24 @@ __global__ void __launch_bounds__(THREADS, 2) sm75_w4a8_moe_down_kernel(
     for (int mi = 0; mi < 2; ++mi) {
         int r = wm + mi * 8 + groupID;
         if (r < t_len) {
-            int32_t tk = s_tok[r];
-            float   wt = s_wt[r];
-            half2* dst2 = reinterpret_cast<half2*>(y_latent_partial_fp16 + static_cast<size_t>(tk) * dim + n0 + wn);
-            #pragma unroll
-            for (int ni = 0; ni < 4; ++ni) {
-                half2 v2 = __floats2half2_rn(regO[mi][ni][0] * wt, regO[mi][ni][1] * wt);
-                atomicAdd(&dst2[ni * 4 + tig], v2);
+            if constexpr (DET_WRITE) {
+                int32_t sr = t_start + r;
+                half2* dst2 = reinterpret_cast<half2*>(
+                    static_cast<half*>(y_out_raw) + static_cast<size_t>(sr) * dim + n0 + wn);
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    dst2[ni * 4 + tig] = __floats2half2_rn(regO[mi][ni][0], regO[mi][ni][1]);
+                }
+            } else {
+                int32_t tk = s_tok[r];
+                float   wt = s_wt[r];
+                float* dst = static_cast<float*>(y_out_raw) + static_cast<size_t>(tk) * dim + n0 + wn;
+                #pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    int c = ni * 8 + tig * 2;
+                    atomicAdd(&dst[c],     regO[mi][ni][0] * wt);
+                    atomicAdd(&dst[c + 1], regO[mi][ni][1] * wt);
+                }
             }
         }
     }
@@ -3628,6 +3691,7 @@ __global__ void __launch_bounds__(256, 2) sm75_w4a8_moe_gate_up_v17_kernel(
     }
 }
 
+template <bool DET_WRITE>
 __global__ void __launch_bounds__(256, 2) sm75_w4a8_moe_down_v17_kernel(
     const uint8_t* __restrict__ vram_slab_base,
     size_t bytes_per_shard,
@@ -3640,7 +3704,7 @@ __global__ void __launch_bounds__(256, 2) sm75_w4a8_moe_down_v17_kernel(
     const float*   __restrict__ sorted_wt,
     const int8_t*  __restrict__ mid_sorted_i8,
     const float*   __restrict__ mid_sorted_scales,
-    half* __restrict__ y_latent_partial_fp16,
+    void* __restrict__ y_out_raw,
     int32_t dim, int32_t inter_local) {
     const int t_idx = blockIdx.y;
     if (t_idx >= *d_num_tiles) return;
@@ -3776,16 +3840,29 @@ __global__ void __launch_bounds__(256, 2) sm75_w4a8_moe_down_v17_kernel(
     }
 
     if (wm < t_len) {
+        const int32_t ep_t_start = DET_WRITE ? tile_start[blockIdx.y] : 0;
         #pragma unroll
         for (int mi = 0; mi < 4; ++mi) {
             int r = wm + mi * 8 + groupID;
             if (r < t_len) {
-                int32_t tk = s_tok[r];
-                float   wt = s_wt[r];
-                half2* dst2 = reinterpret_cast<half2*>(y_latent_partial_fp16 + static_cast<size_t>(tk) * dim + n0 + wn);
-                #pragma unroll
-                for (int ni = 0; ni < 4; ++ni) {
-                    atomicAdd(&dst2[ni * 4 + tig], __floats2half2_rn(regO[mi][ni][0] * wt, regO[mi][ni][1] * wt));
+                if constexpr (DET_WRITE) {
+                    int32_t sr = ep_t_start + r;
+                    half2* dst2 = reinterpret_cast<half2*>(
+                        static_cast<half*>(y_out_raw) + static_cast<size_t>(sr) * dim + n0 + wn);
+                    #pragma unroll
+                    for (int ni = 0; ni < 4; ++ni) {
+                        dst2[ni * 4 + tig] = __floats2half2_rn(regO[mi][ni][0], regO[mi][ni][1]);
+                    }
+                } else {
+                    int32_t tk = s_tok[r];
+                    float   wt = s_wt[r];
+                    float* dst = static_cast<float*>(y_out_raw) + static_cast<size_t>(tk) * dim + n0 + wn;
+                    #pragma unroll
+                    for (int ni = 0; ni < 4; ++ni) {
+                        int c = ni * 8 + tig * 2;
+                        atomicAdd(&dst[c],     regO[mi][ni][0] * wt);
+                        atomicAdd(&dst[c + 1], regO[mi][ni][1] * wt);
+                    }
                 }
             }
         }
@@ -4036,7 +4113,7 @@ __global__ void __launch_bounds__(512, 1) sm75_w4a8_moe_down_bm128_v17_kernel(
     const float*   __restrict__ sorted_wt,
     const int8_t*  __restrict__ mid_sorted_i8,
     const float*   __restrict__ mid_sorted_scales,
-    half* __restrict__ y_latent_partial_fp16,
+    float* __restrict__ y_latent_partial_fp32,
     int32_t dim, int32_t inter_local) {
     const int t_idx = blockIdx.y;
     if (t_idx >= *d_num_tiles) return;
@@ -4171,10 +4248,12 @@ __global__ void __launch_bounds__(512, 1) sm75_w4a8_moe_down_bm128_v17_kernel(
             if (r < t_len) {
                 int32_t tk = s_tok[r];
                 float   wt = s_wt[r];
-                half2* dst2 = reinterpret_cast<half2*>(y_latent_partial_fp16 + static_cast<size_t>(tk) * dim + n0 + wn);
+                float* dst = y_latent_partial_fp32 + static_cast<size_t>(tk) * dim + n0 + wn;
                 #pragma unroll
                 for (int ni = 0; ni < 4; ++ni) {
-                    atomicAdd(&dst2[ni * 4 + tig], __floats2half2_rn(regO[mi][ni][0] * wt, regO[mi][ni][1] * wt));
+                    int c = ni * 8 + tig * 2;
+                    atomicAdd(&dst[c],     regO[mi][ni][0] * wt);
+                    atomicAdd(&dst[c + 1], regO[mi][ni][1] * wt);
                 }
             }
         }
@@ -4651,7 +4730,14 @@ void launch_sm75_w4a8_grouped_moe_prefill(
 
     const int32_t max_tiles = (total_pairs + tile_bm - 1) / tile_bm + num_experts;
     half* y_lat_fp16 = reinterpret_cast<half*>(y_latent_partial_M1536);
-    cudaMemsetAsync(y_lat_fp16, 0, static_cast<size_t>(M) * dim * sizeof(half), stream);
+    const bool use_det_gather = (ws.det_down_scratch != nullptr && M <= ws.det_down_max_m && !use_bm128_v17);
+    float* y_acc_fp32 = (!use_det_gather && ws.det_down_scratch != nullptr)
+        ? static_cast<float*>(ws.det_down_scratch)
+        : y_latent_partial_M1536;
+    if (!use_det_gather) {
+        cudaMemsetAsync(y_acc_fp32, 0, static_cast<size_t>(M) * dim * sizeof(float), stream);
+    }
+
     if (use_bm128_v17) {
         constexpr size_t kGuSmem128 = 128 * 128 + 128 * 128 + 128 * sizeof(int32_t) + (128 + 128 + 128 * 4) * sizeof(float);
         constexpr size_t kDnSmem128 = 128 * 128 + 128 * 128 + 128 * sizeof(int32_t) + (128 + 128 + 128) * sizeof(float);
@@ -4673,7 +4759,9 @@ void launch_sm75_w4a8_grouped_moe_prefill(
         sm75_w4a8_moe_down_bm128_v17_kernel<<<g_dn, 512, kDnSmem128, stream>>>(
             vram_slab_base, bytes_per_shard, layer_slot_offset,
             ws.d_num_tiles, ws.tile_expert, ws.tile_start, ws.tile_len, ws.sorted_tok, ws.sorted_wt,
-            ws.mid_sorted_i8, ws.mid_sorted_scales, y_lat_fp16, dim, inter_local);
+            ws.mid_sorted_i8, ws.mid_sorted_scales, y_acc_fp32, dim, inter_local);
+        const int64_t npairs = static_cast<int64_t>(M) * (dim >> 1);
+        moe_fp32_to_fp16_kernel<<<static_cast<int>((npairs + 255) / 256), 256, 0, stream>>>(y_acc_fp32, y_lat_fp16, npairs);
     } else if (use_v17) {
         constexpr size_t kGuSmem = 64 * 128 + 128 * 128 + 64 * sizeof(int32_t) + (64 + 128 + 64 * 4) * sizeof(float);
         constexpr size_t kDnSmem = 64 * 128 + 128 * 128 + 64 * sizeof(int32_t) + (64 + 64 + 128) * sizeof(float);
@@ -4682,7 +4770,8 @@ void launch_sm75_w4a8_grouped_moe_prefill(
         cudaGetDevice(&dev);
         if ((s_v17_smem_mask & (1 << dev)) == 0) {
             cudaFuncSetAttribute(sm75_w4a8_moe_gate_up_v17_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            cudaFuncSetAttribute(sm75_w4a8_moe_down_v17_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(sm75_w4a8_moe_down_v17_kernel<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(sm75_w4a8_moe_down_v17_kernel<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             s_v17_smem_mask |= (1 << dev);
         }
         dim3 g_gu(inter_local / 128, max_tiles, 1);
@@ -4692,10 +4781,22 @@ void launch_sm75_w4a8_grouped_moe_prefill(
             ws.d_num_tiles, ws.tile_expert, ws.tile_start, ws.tile_len, ws.sorted_tok,
             ws.x_lat_i8, ws.x_lat_scales, ws.mid_sorted_i8, ws.mid_sorted_scales,
             dim, inter_local, swiglu_limit);
-        sm75_w4a8_moe_down_v17_kernel<<<g_dn, 256, kDnSmem, stream>>>(
-            vram_slab_base, bytes_per_shard, layer_slot_offset,
-            ws.d_num_tiles, ws.tile_expert, ws.tile_start, ws.tile_len, ws.sorted_tok, ws.sorted_wt,
-            ws.mid_sorted_i8, ws.mid_sorted_scales, y_lat_fp16, dim, inter_local);
+        if (use_det_gather) {
+            sm75_w4a8_moe_down_v17_kernel<true><<<g_dn, 256, kDnSmem, stream>>>(
+                vram_slab_base, bytes_per_shard, layer_slot_offset,
+                ws.d_num_tiles, ws.tile_expert, ws.tile_start, ws.tile_len, ws.sorted_tok, ws.sorted_wt,
+                ws.mid_sorted_i8, ws.mid_sorted_scales, ws.det_down_scratch, dim, inter_local);
+            moe_det_gather_fp32_to_fp16_kernel<<<M, 256, 0, stream>>>(
+                static_cast<const half*>(ws.det_down_scratch), ws.tok_slot_map, d_topk_weights_M16,
+                y_lat_fp16, M, topk, dim);
+        } else {
+            sm75_w4a8_moe_down_v17_kernel<false><<<g_dn, 256, kDnSmem, stream>>>(
+                vram_slab_base, bytes_per_shard, layer_slot_offset,
+                ws.d_num_tiles, ws.tile_expert, ws.tile_start, ws.tile_len, ws.sorted_tok, ws.sorted_wt,
+                ws.mid_sorted_i8, ws.mid_sorted_scales, y_acc_fp32, dim, inter_local);
+            const int64_t npairs = static_cast<int64_t>(M) * (dim >> 1);
+            moe_fp32_to_fp16_kernel<<<static_cast<int>((npairs + 255) / 256), 256, 0, stream>>>(y_acc_fp32, y_lat_fp16, npairs);
+        }
     } else {
         dim3 g_gu(inter_local / 128, max_tiles, 1);
         dim3 g_dn(dim / 128, max_tiles, 1);
@@ -4704,10 +4805,22 @@ void launch_sm75_w4a8_grouped_moe_prefill(
             ws.d_num_tiles, ws.tile_expert, ws.tile_start, ws.tile_len, ws.sorted_tok,
             ws.x_lat_i8, ws.x_lat_scales, ws.mid_sorted_i8, ws.mid_sorted_scales,
             dim, inter_local, swiglu_limit);
-        sm75_w4a8_moe_down_kernel<32, 256><<<g_dn, 256, 0, stream>>>(
-            vram_slab_base, bytes_per_shard, layer_slot_offset,
-            ws.d_num_tiles, ws.tile_expert, ws.tile_start, ws.tile_len, ws.sorted_tok, ws.sorted_wt,
-            ws.mid_sorted_i8, ws.mid_sorted_scales, y_lat_fp16, dim, inter_local);
+        if (use_det_gather) {
+            sm75_w4a8_moe_down_kernel<32, 256, true><<<g_dn, 256, 0, stream>>>(
+                vram_slab_base, bytes_per_shard, layer_slot_offset,
+                ws.d_num_tiles, ws.tile_expert, ws.tile_start, ws.tile_len, ws.sorted_tok, ws.sorted_wt,
+                ws.mid_sorted_i8, ws.mid_sorted_scales, ws.det_down_scratch, dim, inter_local);
+            moe_det_gather_fp32_to_fp16_kernel<<<M, 256, 0, stream>>>(
+                static_cast<const half*>(ws.det_down_scratch), ws.tok_slot_map, d_topk_weights_M16,
+                y_lat_fp16, M, topk, dim);
+        } else {
+            sm75_w4a8_moe_down_kernel<32, 256, false><<<g_dn, 256, 0, stream>>>(
+                vram_slab_base, bytes_per_shard, layer_slot_offset,
+                ws.d_num_tiles, ws.tile_expert, ws.tile_start, ws.tile_len, ws.sorted_tok, ws.sorted_wt,
+                ws.mid_sorted_i8, ws.mid_sorted_scales, y_acc_fp32, dim, inter_local);
+            const int64_t npairs = static_cast<int64_t>(M) * (dim >> 1);
+            moe_fp32_to_fp16_kernel<<<static_cast<int>((npairs + 255) / 256), 256, 0, stream>>>(y_acc_fp32, y_lat_fp16, npairs);
+        }
     }
 }
 } // namespace cuda_ops

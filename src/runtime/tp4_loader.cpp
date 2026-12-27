@@ -910,6 +910,14 @@ Status Tp4PrefillScratch::allocate(int32_t gpu_id, int32_t m_max) {
     router_logits        = latent_out_fp32 + M * 1536;
     moe_ws.mid_sorted_i8 = reinterpret_cast<int8_t*>(q_buf);
     mlp_mid              = q_buf; // Layer 0 Dense only (mutually exclusive with MoE mid_sorted_i8 & Attention q_buf!)
+    {
+        // Zero-VRAM deterministic MoE Down gather / FP32 accumulation alias inside 100%-dead q_lat!
+        // (Unlike mlp_gate/mlp_up which hold sh_m1_i8 & sh_m0_out during M>=1024 split-AR, q_lat is ALWAYS dead
+        // during launch_sm75_w4a8_grouped_moe_prefill across ALL call sites: 16 MiB @1K / 32 MiB @>=2K!)
+        const size_t q_lat_bytes = q_lat_halfs * sizeof(half);
+        moe_ws.det_down_scratch = q_lat;
+        moe_ws.det_down_max_m = static_cast<int32_t>(q_lat_bytes / (16ULL * 1536ULL * sizeof(half)));
+    }
     if (!comm_stream) {
         cudaStreamCreateWithFlags(&comm_stream, cudaStreamNonBlocking);
     }

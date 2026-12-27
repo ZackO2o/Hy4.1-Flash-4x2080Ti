@@ -11,17 +11,18 @@ namespace huateng {
 namespace tp4_detail {
 
 // Single source of truth for proportional thinking budget (shared by solo & continuous batcher).
+// Reserves ~30% for the final answer (2,868 CoT at 4096; 5,735 CoT at 8192); long SVG/HTML
+// artifacts double-drafted inside <think> are capped early at max_new_tokens/4 via
+// `is_drafting_long_artifact_in_think` so neither deep math proofs nor 4K SVGs truncate!
 inline int32_t compute_think_budget(int32_t max_new_tokens, int32_t max_thinking_tokens) {
     if (max_thinking_tokens > 0) return max_thinking_tokens;
     const int32_t reserve_ans = (max_new_tokens <= 128)
         ? std::max<int32_t>(16, max_new_tokens / 3)
         : (max_new_tokens <= 1024)
             ? std::max<int32_t>(64, (max_new_tokens * 30) / 100)
-            : (max_new_tokens <= 4096)
-                ? std::max<int32_t>(384, (max_new_tokens * 58) / 100)
-                : (max_new_tokens <= 16384)
-                    ? std::max<int32_t>(2048, (max_new_tokens * 30) / 100)
-                    : std::min<int32_t>(6144, max_new_tokens / 3);
+            : (max_new_tokens <= 16384)
+                ? std::max<int32_t>(384, (max_new_tokens * 30) / 100)
+                : std::min<int32_t>(6144, max_new_tokens / 3);
     return std::min<int32_t>(32768, std::max<int32_t>(8, max_new_tokens - reserve_ans));
 }
 

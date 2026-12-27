@@ -2193,7 +2193,25 @@ bool Hy41Tp4Runner::detect_repetition_loop(const std::vector<int32_t>& gen, bool
             }
             return false;
         };
-        if (check_stem(10, 9) || check_stem(6, 11)) return true;
+        if (check_stem(10, 9) || check_stem(8, 12)) return true;
+    }
+    // 4. Long-output content degeneration guard (strictly gated at n >= 900):
+    //    Catches runaway enumeration loops (e.g. 9-gram repeated >= 18x or 12-gram >= 12x in 512 tokens)
+    //    while never false-triggering on legitimate structured SVGs or source files.
+    if (!in_thinking && n >= 900) {
+        const int32_t cwin = std::max(0, n - 512);
+        auto check_content_deg = [&](int32_t kStem, int32_t min_prior) -> bool {
+            const int32_t* stail = &base[n - kStem];
+            int32_t hits = 0;
+            for (int32_t i = cwin; i + kStem <= n - kStem; ++i) {
+                if (base[i] == stail[0] &&
+                    std::memcmp(&base[i], stail, static_cast<size_t>(kStem) * sizeof(int32_t)) == 0) {
+                    if (++hits >= min_prior) return true;
+                }
+            }
+            return false;
+        };
+        if (check_content_deg(12, 11) || check_content_deg(9, 17)) return true;
     }
     return false;
 }
@@ -2565,8 +2583,31 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
     bool in_thinking = eff_sp.enable_thinking;
     int32_t think_toks = 0;
     size_t phase_tok_start = 0;
-    const int32_t think_budget = tp4_detail::compute_think_budget(eff_sp.max_new_tokens, eff_sp.max_thinking_tokens);
-    auto should_close_think_budget = [&](int32_t last_tok) -> bool {
+    int32_t think_budget = tp4_detail::compute_think_budget(eff_sp.max_new_tokens, eff_sp.max_thinking_tokens);
+    bool artifact_think_capped = false;
+    int32_t next_artifact_check = eff_sp.max_new_tokens / 5;
+    auto should_close_think_budget = [&](int32_t last_tok, const std::vector<int32_t>& gen_vec) -> bool {
+        // Long-artifact double-drafting guard: if the model is planning/drafting a large SVG/HTML
+        // artifact inside <think> under a 2K..6K token cap, reserve 80% of max_new_tokens for the
+        // final artifact so complex SVGs finish cleanly with </svg> and finish_reason="stop"!
+        if (!artifact_think_capped && eff_sp.max_thinking_tokens == 0 &&
+            eff_sp.max_new_tokens >= 2048 && eff_sp.max_new_tokens <= 6144 &&
+            think_toks >= next_artifact_check) {
+            next_artifact_check = think_toks + 32;
+            const std::string cot_so_far = tokenizer_.decode(gen_vec);
+            int markup_hits = 0;
+            if (cot_so_far.find("<svg") != std::string::npos || cot_so_far.find("viewBox") != std::string::npos ||
+                cot_so_far.find("<!DOCTYPE") != std::string::npos || cot_so_far.find("<html") != std::string::npos) {
+                markup_hits += 2;
+            }
+            if (cot_so_far.find("<path") != std::string::npos) ++markup_hits;
+            if (cot_so_far.find("<circle") != std::string::npos || cot_so_far.find("<ellipse") != std::string::npos) ++markup_hits;
+            if (cot_so_far.find("<line") != std::string::npos || cot_so_far.find("<polygon") != std::string::npos) ++markup_hits;
+            if (markup_hits >= 2) {
+                think_budget = std::min(think_budget, eff_sp.max_new_tokens / 5);
+                artifact_think_capped = true;
+            }
+        }
         if (think_toks < think_budget) return false;
         if (think_toks >= think_budget + 32 || eff_sp.max_new_tokens - think_toks <= 32) {
             return true;
@@ -2755,7 +2796,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
 
             // Thinking Budget & Stem Loop Guard enforcement (sentence-boundary soft close!)
             const bool loop_now = eff_sp.loop_guard && detect_repetition_loop(generated, in_thinking, phase_tok_start);
-            if (in_thinking && (should_close_think_budget(next_tok) || loop_now) && !think_end_toks_.empty()) {
+            if (in_thinking && (should_close_think_budget(next_tok, generated) || loop_now) && !think_end_toks_.empty()) {
                 forced_close_think_flag = true;
                 thinking_forced_closes_telemetry_.fetch_add(1, std::memory_order_relaxed);
                 if (loop_now) loop_breaks_telemetry_.fetch_add(1, std::memory_order_relaxed);
@@ -3085,7 +3126,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
             }
             if (fsm.is_complete()) { hit_eos_flag = true; break; }
             const bool loop_now = eff_sp.loop_guard && detect_repetition_loop(generated, in_thinking, phase_tok_start);
-            if (in_thinking && (should_close_think_budget(next_tok) || loop_now) && !think_end_toks_.empty()) {
+            if (in_thinking && (should_close_think_budget(next_tok, generated) || loop_now) && !think_end_toks_.empty()) {
                 forced_close_think_flag = true;
                 thinking_forced_closes_telemetry_.fetch_add(1, std::memory_order_relaxed);
                 if (loop_now) loop_breaks_telemetry_.fetch_add(1, std::memory_order_relaxed);
@@ -3146,7 +3187,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                 if (check_closed_thinking(generated)) { in_thinking = false; phase_tok_start = generated.size(); }
             }
             const bool loop_now = eff_sp.loop_guard && detect_repetition_loop(generated, in_thinking, phase_tok_start);
-            if (in_thinking && (should_close_think_budget(next_tok) || loop_now) && !think_end_toks_.empty()) {
+            if (in_thinking && (should_close_think_budget(next_tok, generated) || loop_now) && !think_end_toks_.empty()) {
                 forced_close_think_flag = true;
                 thinking_forced_closes_telemetry_.fetch_add(1, std::memory_order_relaxed);
                 if (loop_now) loop_breaks_telemetry_.fetch_add(1, std::memory_order_relaxed);
@@ -3196,7 +3237,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                 if (check_closed_thinking(generated)) { in_thinking = false; phase_tok_start = generated.size(); }
             }
             const bool loop_now = eff_sp.loop_guard && detect_repetition_loop(generated, in_thinking, phase_tok_start);
-            if (in_thinking && (should_close_think_budget(next_tok) || loop_now) && !think_end_toks_.empty()) {
+            if (in_thinking && (should_close_think_budget(next_tok, generated) || loop_now) && !think_end_toks_.empty()) {
                 forced_close_think_flag = true;
                 thinking_forced_closes_telemetry_.fetch_add(1, std::memory_order_relaxed);
                 if (loop_now) loop_breaks_telemetry_.fetch_add(1, std::memory_order_relaxed);

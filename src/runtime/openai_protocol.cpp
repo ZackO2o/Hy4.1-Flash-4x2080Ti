@@ -1615,8 +1615,8 @@ void split_hy41_thinking(const std::string& raw, bool enable_thinking,
         // Strip stray unclosed opening/closing think tags in no_think mode
         out_content = s;
     }
-    // Sanitize internal `:opensource` tool-protocol markers out of reasoning_content so template
-    // self-quotes during CoT never trigger downstream DSML/raw-tag leakage alarms!
+    // Sanitize internal `:opensource`, bare self-quoted XML tool tags, and drifted DSML/调用 markers
+    // out of reasoning_content so template self-quotes during CoT never trigger raw-tag leakage alarms!
     if (!out_reasoning.empty()) {
         static const char* const kInternalTags[] = {
             "<tool_calls:opensource>", "</tool_calls:opensource>",
@@ -1624,12 +1624,27 @@ void split_hy41_thinking(const std::string& raw, bool enable_thinking,
             "<arg_key:opensource>",    "</arg_key:opensource>",
             "<arg_value:opensource>",  "</arg_value:opensource>",
             "<tool_response:opensource>", "</tool_response:opensource>",
+            "<tool_calls>", "</tool_calls>",
+            "<tool_call>",  "</tool_call>",
+            "<arg_key>",    "</arg_key>",
+            "<arg_value>",  "</arg_value>",
+            "<function_calls>", "</function_calls>",
         };
         for (const char* tag : kInternalTags) {
             const size_t tlen = std::strlen(tag);
             size_t p = 0;
             while ((p = out_reasoning.find(tag, p)) != std::string::npos) {
                 out_reasoning.erase(p, tlen);
+            }
+        }
+        for (size_t pos = out_reasoning.find('<'); pos != std::string::npos; ) {
+            DriftedTagKind dk = DriftedTagKind::NONE;
+            size_t dlen = 0;
+            if (match_drifted_tag_at(out_reasoning, pos, dlen, dk)) {
+                out_reasoning.erase(pos, dlen);
+                pos = out_reasoning.find('<', pos);
+            } else {
+                pos = out_reasoning.find('<', pos + 1);
             }
         }
     }
