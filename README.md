@@ -137,10 +137,24 @@ HuaTeng is explicitly co-designed for commodity dual-socket servers equipped wit
 
 ## Quick Start
 
-### 1. Prerequisites
+### 1. Prerequisites & Model Downloads
 - **Hardware**: 4× NVIDIA RTX 2080 Ti 22GB (or SM75+ GPUs with ≥ 88 GiB aggregate VRAM), ≥ 160 GiB RAM (256 GiB recommended for 118.2 GiB DDR4 Engram + 1M UVA KV)
 - **Software**: Linux, CUDA Toolkit `>= 12.4` (verified on `12.8`), CMake `>= 3.24`, Ninja, GCC `>= 11`
-- **Model**: `Tencent-Hunyuan/Hy4.1-flash-INT4` (ModelScope / HuggingFace)
+
+| Model / Pack | Download Link | Size | Purpose |
+| :--- | :--- | :---: | :--- |
+| **Official Base (INT4, Required)** | [Hugging Face (`tencent/Hy4.1-flash-INT4`)](https://huggingface.co/tencent/Hy4.1-flash-INT4) · [ModelScope](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash-INT4) | ~201 GB (132 shards) | Full 63.5B MoE + 63.5B Engram + AnyRes-ViT + DFly2.1 |
+| **Official Base (BF16 Ref)** | [Hugging Face (`tencent/Hy4.1-flash`)](https://huggingface.co/tencent/Hy4.1-flash) · [ModelScope](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash) | Full BF16 | Upstream full-precision reference |
+| **Uncensored INT4 Drop-In / Source** | [Hugging Face (`0xMagnus/Hy4.1-flash-INT4-UNCENSORED`)](https://huggingface.co/0xMagnus/Hy4.1-flash-INT4-UNCENSORED) | Drop-in INT4 | Direct uncensored checkpoint or source for the `3.94 MiB` Rank-2 switch pack |
+| **Abliterated BF16 Source** | [Hugging Face (`mazinb/Hy4.1-flash-Abliterated`)](https://huggingface.co/mazinb/Hy4.1-flash-Abliterated) | Full BF16 | Rank-2 orthonormal abliteration source |
+
+```bash
+# Option A: Hugging Face CLI
+hf download tencent/Hy4.1-flash-INT4 --local-dir /data/models/Hy4.1-flash-INT4
+
+# Option B: ModelScope (Fast China Mirror)
+modelscope download --model Tencent-Hunyuan/Hy4.1-flash-INT4 --local_dir /data/models/Hy4.1-flash-INT4
+```
 
 ### 2. Build (Zero Warnings · Zero Register Spills)
 ```bash
@@ -160,13 +174,25 @@ sudo ./scripts/hw_tune.sh
 ./scripts/start_huateng.sh /data/models/Hy4.1-flash-INT4 8080 1048576
 
 # Or with optional hot-swappable Rank-2 Uncensor delta (3.94 MiB/GPU):
-HUATENG_UNCENSOR_PATH=/data/adapters/hy41_uncensor_r2.safetensors \
+HUATENG_UNCENSOR_PATH=/data/adapters/hy41_uncensor_r2_magnus.safetensors \
   ./scripts/start_huateng.sh /data/models/Hy4.1-flash-INT4 8080 1048576
 ```
 
-### 4. Verify Health & Query APIs
+### 4. Uncensor Pack Binary Format & Live Switching
+HuaTeng loads a **`3.94 MiB/GPU`** `safetensors` Rank-2 projection pack (`--uncensor-pack`, auto-discovered from `/data/adapters/hy41_uncensor_r2_magnus.safetensors` or `hy41_uncensor_r2.safetensors` in `--serve` mode) plus an optional **`0.76 MiB`** draft-only DFly2.1 alignment adapter (`HUATENG_DFLY_UNC_PACK`):
+
+| Pack File | Required Tensors (`safetensors`) | Dtype & Shape | Notes |
+| :--- | :--- | :--- | :--- |
+| **Main Rank-2 Switch (`3.94 MiB`)** | `u_attn`, `v_attn`, `u_ffn`, `v_ffn`, `scales` | `F32 [42, 2, 3072]` ×4 + `F32 [42, 3]` | `scales[l] = [attn, shared_ffn, routed_ffn]`; active `L05..L41` (`[1, 1, 0]`, 74 writers) fuses with 0 extra latency |
+| **Optional DFly2.1 Draft Adapter (`0.76 MiB`)** | `dfly_unc_A`, `dfly_unc_B`, `dfly_unc_bias` (opt.) | `F16/BF16 [R, 3072]`, `[3072, R]`, `[3072]` (`1 ≤ R ≤ 64`) | Draft-only alignment (`0%` target impact, auto-linked to uncensor switch) |
+
+- **Model ID aliases** (zero custom JSON required): `Hy4.1-flash-INT4` (server default), `Hy4.1-flash-INT4+uncensored` (force ON), `Hy4.1-flash-INT4+base` / `+stock` (force OFF).
+- **Live global toggle**: `GET /v1/uncensor` · `POST /v1/uncensor` (`{"enabled": true|false}`).
+- Full schema, projection math & Python builder script: see **[docs/UNCENSOR_FORMAT.md](./docs/UNCENSOR_FORMAT.md)**.
+
+### 5. Verify Health & Query APIs
 ```bash
-# 1. Health check (returns version "1.0.0", VRAM/cache telemetry & capabilities)
+# 1. Health check (returns version "1.2.0", VRAM/cache telemetry & capabilities)
 curl -s http://127.0.0.1:8080/health | jq .
 
 # 2. OpenAI Chat Completions (streaming, thinking, tool calling, vision)

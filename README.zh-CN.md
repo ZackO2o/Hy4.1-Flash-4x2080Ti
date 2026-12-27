@@ -139,10 +139,24 @@ HuaTeng 针对高性价比双路老平台 + 魔改 22GB 图灵卡做了软硬件
 
 ## 快速开始
 
-### 1. 环境准备
+### 1. 环境准备与模型下载
 - **硬件**：4× RTX 2080 Ti 22GB（总显存 ≥ 88 GiB），主机内存 ≥ 160 GiB（推荐 256 GiB 以承载 118.2 GiB DDR4 Engram + 1M UVA KV）
 - **软件**：Linux、CUDA `>= 12.4`（已于 `12.8` 实测通过）、CMake `>= 3.24`、Ninja、GCC `>= 11`
-- **模型权重**：`Tencent-Hunyuan/Hy4.1-flash-INT4`（ModelScope / HuggingFace）
+
+| 模型 / 增量包 | 下载地址 | 体积 | 说明 |
+| :--- | :--- | :---: | :--- |
+| **官方基础权重（INT4，必选）** | [Hugging Face (`tencent/Hy4.1-flash-INT4`)](https://huggingface.co/tencent/Hy4.1-flash-INT4) · [魔搭 ModelScope（国内高速）](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash-INT4) | ~201 GB（132 分片） | 完整 63.5B MoE + 63.5B Engram + AnyRes-ViT + DFly2.1 |
+| **官方满精度参考（BF16）** | [Hugging Face (`tencent/Hy4.1-flash`)](https://huggingface.co/tencent/Hy4.1-flash) · [ModelScope](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash) | 全量 BF16 | 上游原版 BF16 权重 |
+| **无审查 INT4 权重（直替换 / 增量源，推荐）** | [Hugging Face (`0xMagnus/Hy4.1-flash-INT4-UNCENSORED`)](https://huggingface.co/0xMagnus/Hy4.1-flash-INT4-UNCENSORED) | INT4 直替换 | 仅对稠密输出投影做正交手术，路由专家/Engram/ViT/DFly2.1 与官方逐字节一致 |
+| **去审查 BF16 源权重** | [Hugging Face (`mazinb/Hy4.1-flash-Abliterated`)](https://huggingface.co/mazinb/Hy4.1-flash-Abliterated) | 全量 BF16 | Rank-2 正交定向去拒答（Lucid） |
+
+```bash
+# 方式 A：魔搭 ModelScope（国内推荐）
+modelscope download --model Tencent-Hunyuan/Hy4.1-flash-INT4 --local_dir /data/models/Hy4.1-flash-INT4
+
+# 方式 B：Hugging Face CLI
+hf download tencent/Hy4.1-flash-INT4 --local-dir /data/models/Hy4.1-flash-INT4
+```
 
 ### 2. 一键编译（0 警告 · 0 溢出）
 ```bash
@@ -162,13 +176,25 @@ sudo ./scripts/hw_tune.sh
 ./scripts/start_huateng.sh /data/models/Hy4.1-flash-INT4 8080 1048576
 
 # 如需挂载热切换 Rank-2 无审查增量权重（每卡仅占 3.94 MiB）：
-HUATENG_UNCENSOR_PATH=/data/adapters/hy41_uncensor_r2.safetensors \
+HUATENG_UNCENSOR_PATH=/data/adapters/hy41_uncensor_r2_magnus.safetensors \
   ./scripts/start_huateng.sh /data/models/Hy4.1-flash-INT4 8080 1048576
 ```
 
-### 4. 健康检查与 API 调用
+### 4. 无审查增量包格式与配置说明
+HuaTeng 通过 **`3.94 MiB/GPU`** 的 `safetensors` Rank-2 投影包实现**零重载热切换**（`--uncensor-pack` 显式指定，或 `--serve` 模式自动探测 `/data/adapters/hy41_uncensor_r2_magnus.safetensors` / `hy41_uncensor_r2.safetensors`；附加 `--uncensor-off` 可改为默认关闭），并可选联动 **`0.76 MiB`** DFly2.1 仅起草端对齐包（环境变量 `HUATENG_DFLY_UNC_PACK`）：
+
+| 文件类型 | 必需 Tensor（`safetensors`） | 数据类型与精确维度 | 配置要点 |
+| :--- | :--- | :--- | :--- |
+| **主模型 Rank-2 开关包（`3.94 MiB`）** | `u_attn`, `v_attn`, `u_ffn`, `v_ffn`, `scales` | `F32 [42, 2, 3072]` ×4 + `F32 [42, 3]` | `scales[l] = [attn, shared_ffn, routed_ffn]`；默认生效 `L05–L41`（`[1, 1, 0]`，74 writers），预折叠进 NVLink AR 内核零延迟 |
+| **可选 DFly2.1 起草对齐包（`0.76 MiB`）** | `dfly_unc_A`, `dfly_unc_B`, `dfly_unc_bias`（可选） | `F16/BF16 [R, 3072]`, `[3072, R]`, `[3072]`（`1 ≤ R ≤ 64`） | 仅作用于投机起草端（目标校验 `TVD = 0` 无损），随无审查开关自动同步启停 |
+
+- **Model ID 别名切换**（兼容任意 OpenAI 客户端）：`Hy4.1-flash-INT4`（默认开启）、`Hy4.1-flash-INT4+uncensored`（强制开启）、`Hy4.1-flash-INT4+base` / `+stock`（切回官方原版对齐）。
+- **运行时全局热切换**：`GET /v1/uncensor` 查询状态；`POST /v1/uncensor` 传入 `{"enabled": true|false}` 实时切换。
+- 完整字节布局、投影公式与 Python 构建脚本详见 **[docs/UNCENSOR_FORMAT.md](./docs/UNCENSOR_FORMAT.md)**。
+
+### 5. 健康检查与 API 调用
 ```bash
-# 1. 健康检查（返回 version: "1.0.0" 与全量运行遥测）
+# 1. 健康检查（返回 version: "1.2.0" 与全量运行遥测）
 curl -s http://127.0.0.1:8080/health | jq .
 
 # 2. OpenAI 兼容对话接口（支持流式、视觉、工具调用、思考模式与 JSON Schema）

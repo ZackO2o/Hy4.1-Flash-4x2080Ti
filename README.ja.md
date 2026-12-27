@@ -110,7 +110,21 @@
 
 ## クイックスタート
 
+### モデルダウンロード＆無検閲パック仕様
+
+| モデル / パック | ダウンロードリンク | サイズ / 用途 |
+| :--- | :--- | :--- |
+| **公式ベースモデル (INT4・必須)** | [Hugging Face (`tencent/Hy4.1-flash-INT4`)](https://huggingface.co/tencent/Hy4.1-flash-INT4) · [ModelScope](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash-INT4) | ~201 GB (132 shards, 63.5B MoE + Engram + ViT + DFly2.1) |
+| **公式ベースモデル (BF16 参照)** | [Hugging Face (`tencent/Hy4.1-flash`)](https://huggingface.co/tencent/Hy4.1-flash) · [ModelScope](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash) | フル BF16 参照ウェイト |
+| **無検閲 INT4 / Rank-2 ソース** | [Hugging Face (`0xMagnus/Hy4.1-flash-INT4-UNCENSORED`)](https://huggingface.co/0xMagnus/Hy4.1-flash-INT4-UNCENSORED) · [`mazinb/Hy4.1-flash-Abliterated`](https://huggingface.co/mazinb/Hy4.1-flash-Abliterated) | 直置換 INT4 または `3.94 MiB` Rank-2 スイッチ抽出元 |
+
+- **Rank-2 Uncensor パック形式 (`--uncensor-pack`, `3.94 MiB/GPU`)**: `safetensors` に 5 つの `F32` テンソル（`u_attn`, `v_attn`, `u_ffn`, `v_ffn` 各 `[42, 2, 3072]` および `scales [42, 3]` = `[attn, shared_ffn, routed_ffn]`）を格納（標準構成 `L05..L41 = [1, 1, 0]`）。任意のドラフト専用アダプタ `HUATENG_DFLY_UNC_PACK`（`dfly_unc_A [R, 3072]`, `dfly_unc_B [3072, R]`, `dfly_unc_bias [3072]`）にも対応。
+- **動的切替**: モデル名エイリアス（`+uncensored` / `+base` / `+stock`）、リクエスト毎の `"uncensored": true|false`、および `GET/POST /v1/uncensor` に対応。詳細仕様は **[docs/UNCENSOR_FORMAT.md](./docs/UNCENSOR_FORMAT.md)** を参照してください。
+
 ```bash
+# 0. 公式 INT4 モデルをダウンロード
+hf download tencent/Hy4.1-flash-INT4 --local-dir /data/models/Hy4.1-flash-INT4
+
 # 1. クローン＆ネイティブビルド（0 警告・0 スピル）
 git clone https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti.git
 cd Hy4.1-Flash-4x2080Ti
@@ -119,7 +133,8 @@ cmake --build build -j$(nproc)
 
 # 2. ハードウェア最適化（任意）＆ サーバー起動（1M コンテキスト）
 sudo ./scripts/hw_tune.sh
-./scripts/start_huateng.sh /data/models/Hy4.1-flash-INT4 8080 1048576
+HUATENG_UNCENSOR_PATH=/data/adapters/hy41_uncensor_r2_magnus.safetensors \
+  ./scripts/start_huateng.sh /data/models/Hy4.1-flash-INT4 8080 1048576
 
 # 3. 稼働確認
 curl -s http://127.0.0.1:8080/health | jq .
