@@ -26,13 +26,17 @@ int32_t TokenSampler::sample(std::vector<float>& logits,
         }
     }
 
-    // 1b. Zero-leak logit-level special-tag suppression (no-tools + no-think)
-    if (params.suppress_tool_tags || !params.enable_thinking) {
+    // 1b. Zero-leak logit-level special-tag & drifted-protocol suppression (always blocks <|调用|>/<|DSML|>)
+    {
         const int32_t* hptr = history.empty() ? nullptr : history.data();
         const size_t hsz = history.size();
         if (!params.enable_thinking) {
             if (120029 < V) logits[120029] = -1e9f;
             if (120030 < V) logits[120030] = -1e9f;
+        }
+        static const int32_t kDriftTids[12] = {5663, 1528, 4722, 66074, 3020, 3937, 6881, 24102, 8117, 29180, 3989, 2001};
+        for (int32_t dt : kDriftTids) {
+            if (dt < V && is_drifted_tool_drift_token(dt, hptr, hsz)) logits[dt] = -1e9f;
         }
         if (params.suppress_tool_tags) {
             for (int32_t id = 120033; id <= 120043 && id < V; ++id) {
@@ -40,7 +44,6 @@ int32_t TokenSampler::sample(std::vector<float>& logits,
             }
             if (is_suppressed_special_token(47807, true, params.enable_thinking, hptr, hsz) && 47807 < V) logits[47807] = -1e9f;
             if (is_suppressed_special_token(48304, true, params.enable_thinking, hptr, hsz) && 48304 < V) logits[48304] = -1e9f;
-            if (is_suppressed_special_token(5663, true, params.enable_thinking, hptr, hsz) && 5663 < V) logits[5663] = -1e9f;
         }
     }
 
@@ -143,8 +146,8 @@ int32_t TokenSampler::sample_top256_coupled_gumbel(
         }
     }
 
-    // 1b. Zero-leak logit-level special-tag suppression (no-tools + no-think)
-    if (params.suppress_tool_tags || !params.enable_thinking) {
+    // 1b. Zero-leak logit-level special-tag & drifted-protocol suppression (always blocks <|调用|>/<|DSML|>)
+    {
         const int32_t* hptr = history.empty() ? nullptr : history.data();
         const size_t hsz = history.size();
         // If top-1 before suppression was a native tool call while still early (<64 tok), also suppress

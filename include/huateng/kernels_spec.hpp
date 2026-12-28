@@ -163,7 +163,9 @@ void launch_sm75_mla_decode_multiseq(
     const half* kv_uva_opt = nullptr, const uint8_t* d_slot_in_uva_B = nullptr,
     const int32_t* d_vram_stride_opt = nullptr, int32_t uva_stride = 4096,
     const int32_t* d_uva_stride_opt = nullptr,
-    const half* draft_kv_tail_B576 = nullptr);
+    const half* draft_kv_tail_B576 = nullptr,
+    const int8_t* linear_gate_i8_opt = nullptr, const float* linear_gate_sc_opt = nullptr,
+    const int8_t* x_i8_MK_opt = nullptr, const float* x_sc_MG_opt = nullptr, int32_t gate_K = 0);
 
 // Multi-Sequence Batched DFly2.1 K=1 Drafter Helpers (C = 2..8 concurrent users!)
 void launch_dfly_mtp_fusion_batch_fp16h(

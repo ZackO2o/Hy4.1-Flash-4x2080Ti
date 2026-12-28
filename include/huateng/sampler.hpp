@@ -84,13 +84,60 @@ public:
         const SamplingParams& params,
         int32_t abs_pos);
 
-    // O(1) logit-level special-tag suppressor:
-    //   - When suppress_tool_tags=true: masks Hy4.1 native tool special tokens (120033..120038, 120040..120043)
-    //     and BPE pseudo-XML tool openings (`<tool_call`, `<function_calls`, `<functions.`) without touching HTML/SVG/C++.
+    // O(1) logit-level special-tag & drifted-protocol suppressor:
+    //   - ALWAYS blocks cross-template drifted tool openings (`<|调用|>`, `<｜调用｜>`, `＜｜调用｜＞`,
+    //     `< | 调用`, `<|DSML|`, `<｜DSML｜`, `< | DSML`) even when tools ARE enabled, keeping Hy4.1
+    //     strictly on its native `<tool_calls:opensource>` / `<tool_call:opensource>` protocol!
+    //   - When suppress_tool_tags=true: additionally masks Hy4.1 native tool special tokens (120033..120038,
+    //     120040..120043) and BPE pseudo-XML tool openings (`<tool_call`, `<function_calls`, `<functions.`)
+    //     without touching HTML/SVG/C++.
     //   - When enable_thinking=false: masks stray `<think:opensource>` (120029) and `</think:opensource>` (120030)
     //     so suppressed tool-tag fallbacks never bounce into repeated `</think:opensource>` loops.
     static inline bool is_native_tool_token(int32_t tid) {
         return (tid >= 120033 && tid <= 120038) || (tid >= 120040 && tid <= 120043);
+    }
+
+    static inline bool is_drifted_tool_drift_token(int32_t tid,
+                                                   const int32_t* prev_toks,
+                                                   size_t n_prev) {
+        // Fast O(1) reject for 99.99% of vocabulary tokens (only 12 target drift tokens exist).
+        const bool is_call_kw = (tid == 5663 || tid == 1528 || tid == 4722 || tid == 66074 || tid == 3020 || tid == 3937); // '调用','调','工具','函数调用','函数','参数'
+        const bool is_ds_kw   = (tid == 6881 || tid == 24102 || tid == 8117 || tid == 29180); // 'DS',' DS','ds',' ds'
+        const bool is_ml_kw   = (tid == 3989 || tid == 2001); // 'ML', 'ml'
+        if (!is_call_kw && !is_ds_kw && !is_ml_kw) return false;
+        if (!prev_toks || n_prev < 1) return false;
+
+        auto is_open_angle = [](int32_t t) {
+            return t == 27 || t == 676 || t == 358 || t == 2101 || t == 26203 || t == 108649; // <, ' <', </, ' </', ＜, ' ＜'
+        };
+        auto is_pipe_tok = [](int32_t t) {
+            return t == 91 || t == 368 || t == 32243 || t == 31215 || t == 43505; // |, ' |', ｜, │, ∣
+        };
+        auto is_ws_tok = [](int32_t t) {
+            return t == 220 || t == 256 || t == 197; // ' ', '  ', '\t'
+        };
+
+        auto has_angle_pipe_prefix = [&](size_t end_idx) -> bool {
+            if (end_idx == 0) return false;
+            size_t j = end_idx;
+            if (j > 0 && is_ws_tok(prev_toks[j - 1])) --j;
+            if (j == 0) return false;
+            if (prev_toks[j - 1] == 113735) return true; // '<|'
+            if (!is_pipe_tok(prev_toks[j - 1])) return false;
+            --j;
+            if (j > 0 && is_ws_tok(prev_toks[j - 1])) --j;
+            return (j > 0 && is_open_angle(prev_toks[j - 1]));
+        };
+
+        if (is_call_kw || is_ds_kw) {
+            return has_angle_pipe_prefix(n_prev);
+        }
+        // `ML` / `ml` immediately after `DS`/` DS`/`ds`/` ds` preceded by `<|` / `< |` / `<｜` / `＜｜`
+        const int32_t p1 = prev_toks[n_prev - 1];
+        if (p1 == 6881 || p1 == 24102 || p1 == 8117 || p1 == 29180) {
+            return has_angle_pipe_prefix(n_prev - 1);
+        }
+        return false;
     }
 
     static inline bool is_suppressed_special_token(int32_t tid,
@@ -99,21 +146,18 @@ public:
                                                    const int32_t* prev_toks,
                                                    size_t n_prev) {
         if (!enable_thinking && (tid == 120029 || tid == 120030)) return true;
+        if (is_drifted_tool_drift_token(tid, prev_toks, n_prev)) return true;
         if (!suppress_tools) return false;
         if (is_native_tool_token(tid)) return true;
         if (prev_toks && n_prev >= 1) {
             const int32_t p1 = prev_toks[n_prev - 1];
-            // '<' (27) + 'functions' (47807) -> blocks `<functions.pwsh>`
-            if (p1 == 27 && tid == 47807) return true;
-            // '<|' (113735) + '调用' (5663) -> blocks `<|调用|>`
-            if (p1 == 113735 && tid == 5663) return true;
+            // '<' (27) / ' <' (676) + 'functions' (47807) -> blocks `<functions.pwsh>`
+            if ((p1 == 27 || p1 == 676) && tid == 47807) return true;
             if (n_prev >= 2) {
                 const int32_t p2 = prev_toks[n_prev - 2];
-                // '<' (27) + 'tool' (23441) + '_call' (48304) -> blocks `<tool_call>` / `<tool_calls>`
-                // '<' (27) + 'function' (6703) + '_call' (48304) -> blocks `<function_calls>`
-                if (p2 == 27 && (p1 == 23441 || p1 == 6703) && tid == 48304) return true;
-                // '<' (27) + ('|' 91 / ' |' 368 / '｜' 32243) + '调用' (5663) -> blocks `< |调用` / `<｜调用`
-                if (p2 == 27 && (p1 == 91 || p1 == 368 || p1 == 32243) && tid == 5663) return true;
+                // '<' (27) / ' <' (676) + 'tool' (23441) + '_call' (48304) -> blocks `<tool_call>` / `<tool_calls>`
+                // '<' (27) / ' <' (676) + 'function' (6703) + '_call' (48304) -> blocks `<function_calls>`
+                if ((p2 == 27 || p2 == 676) && (p1 == 23441 || p1 == 6703) && tid == 48304) return true;
             }
         }
         return false;

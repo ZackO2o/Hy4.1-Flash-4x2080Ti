@@ -1004,32 +1004,33 @@ void Tp4Communicator::allreduce_batched_fp16(int32_t rank, float* d_buf_fp32, in
     pf_nv_signal_wait_kernel<<<1, 1, 0, stream>>>(&d_pf_nv_flags_[rank][0], &d_pf_nv_flags_[peer][0], ep);
 
     if ((my_off & 127) == 0 && (my_cnt & 127) == 0) {
-        // Zero-Switch Double-Buffered Group-128 INT8 Mapped-PCIe AllReduce (no DMA engine switch!)
+        // Zero-Switch Double-Buffered Group-128 INT8 Mapped-PCIe AllReduce:
+        // Posted PCIe Write into PEER NUMA + 100% Local-NUMA Read (eliminates slow cross-UPI non-posted PCIe reads!)
         const size_t slot_off = static_cast<size_t>(ep & 1u) * pf_i8_slot_stride_;
-        auto* my_sock_base = static_cast<uint8_t*>((rank < 2) ? h_pf_sock0_half_ : h_pf_sock1_half_) + slot_off;
-        auto* ot_sock_base = static_cast<uint8_t*>((rank < 2) ? h_pf_sock1_half_ : h_pf_sock0_half_) + slot_off;
-        auto* my_i8 = reinterpret_cast<int8_t*>(my_sock_base);
-        auto* my_sc = reinterpret_cast<half*>(my_sock_base + prefill_max_elems_);
-        auto* ot_i8 = reinterpret_cast<const int8_t*>(ot_sock_base);
-        auto* ot_sc = reinterpret_cast<const half*>(ot_sock_base + prefill_max_elems_);
+        auto* peer_sock_base = static_cast<uint8_t*>((rank < 2) ? h_pf_sock1_half_ : h_pf_sock0_half_) + slot_off;
+        auto* my_sock_base   = static_cast<uint8_t*>((rank < 2) ? h_pf_sock0_half_ : h_pf_sock1_half_) + slot_off;
+        auto* peer_i8 = reinterpret_cast<int8_t*>(peer_sock_base);
+        auto* peer_sc = reinterpret_cast<half*>(peer_sock_base + prefill_max_elems_);
+        auto* my_i8   = reinterpret_cast<const int8_t*>(my_sock_base);
+        auto* my_sc   = reinterpret_cast<const half*>(my_sock_base + prefill_max_elems_);
 
         pf_ar_stage1_nvlink_rs_g128i8_kernel<<<kBlocks, 256, 0, stream>>>(
-            my_h, peer_h, d_buf_fp32, my_i8, my_sc, my_off, my_cnt);
+            my_h, peer_h, d_buf_fp32, peer_i8, peer_sc, my_off, my_cnt);
         pf_ar_signal_wait_kernel<<<1, 1, 0, stream>>>(h_pf_flags_, 8 + rank, 8 + xpeer, ep);
 
         pf_ar_stage2_xsock_sum_g128i8_kernel<<<kBlocks, 256, 0, stream>>>(
-            ot_i8, ot_sc, my_h, d_buf_fp32, my_off, my_cnt);
+            my_i8, my_sc, my_h, d_buf_fp32, my_off, my_cnt);
         pf_nv_signal_wait_kernel<<<1, 1, 0, stream>>>(&d_pf_nv_flags_[rank][1], &d_pf_nv_flags_[peer][1], ep);
 
         pf_ar_stage3_nvlink_ag_kernel<<<kBlocks, 256, 0, stream>>>(peer_h, d_buf_fp32, peer_off, peer_cnt);
         pf_nv_signal_wait_kernel<<<1, 1, 0, stream>>>(&d_pf_nv_flags_[rank][2], &d_pf_nv_flags_[peer][2], ep);
     } else {
-        auto* my_sock = static_cast<half*>((rank < 2) ? h_pf_sock0_half_ : h_pf_sock1_half_);
-        auto* ot_sock = static_cast<half*>((rank < 2) ? h_pf_sock1_half_ : h_pf_sock0_half_);
-        pf_ar_stage1_nvlink_rs_kernel<<<kBlocks, 256, 0, stream>>>(my_h, peer_h, d_buf_fp32, my_sock, my_off, my_cnt);
+        auto* peer_sock = static_cast<half*>((rank < 2) ? h_pf_sock1_half_ : h_pf_sock0_half_);
+        auto* my_sock   = static_cast<half*>((rank < 2) ? h_pf_sock0_half_ : h_pf_sock1_half_);
+        pf_ar_stage1_nvlink_rs_kernel<<<kBlocks, 256, 0, stream>>>(my_h, peer_h, d_buf_fp32, peer_sock, my_off, my_cnt);
         pf_ar_signal_wait_kernel<<<1, 1, 0, stream>>>(h_pf_flags_, 8 + rank, 8 + xpeer, ep);
 
-        pf_ar_stage2_xsock_sum_kernel<<<kBlocks, 256, 0, stream>>>(ot_sock, my_h, d_buf_fp32, my_off, my_cnt);
+        pf_ar_stage2_xsock_sum_kernel<<<kBlocks, 256, 0, stream>>>(my_sock, my_h, d_buf_fp32, my_off, my_cnt);
         pf_nv_signal_wait_kernel<<<1, 1, 0, stream>>>(&d_pf_nv_flags_[rank][1], &d_pf_nv_flags_[peer][1], ep);
 
         pf_ar_stage3_nvlink_ag_kernel<<<kBlocks, 256, 0, stream>>>(peer_h, d_buf_fp32, peer_off, peer_cnt);
@@ -1058,20 +1059,21 @@ void Tp4Communicator::allreduce_batched_fp16_direct(
     // ZERO STAGE 0! Producer (o_proj / routed_up) already wrote FP16 directly to d_pf_peer_half_[rank]!
     pf_nv_signal_wait_kernel<<<1, 1, 0, stream>>>(&d_pf_nv_flags_[rank][0], &d_pf_nv_flags_[peer][0], ep);
 
+    // Posted PCIe Write into PEER NUMA + 100% Local-NUMA Read (eliminates slow cross-UPI PCIe reads!)
     const size_t slot_off = static_cast<size_t>(ep & 1u) * pf_i8_slot_stride_;
-    auto* my_sock_base = static_cast<uint8_t*>((rank < 2) ? h_pf_sock0_half_ : h_pf_sock1_half_) + slot_off;
-    auto* ot_sock_base = static_cast<uint8_t*>((rank < 2) ? h_pf_sock1_half_ : h_pf_sock0_half_) + slot_off;
-    auto* my_i8 = reinterpret_cast<int8_t*>(my_sock_base);
-    auto* my_sc = reinterpret_cast<half*>(my_sock_base + prefill_max_elems_);
-    auto* ot_i8 = reinterpret_cast<const int8_t*>(ot_sock_base);
-    auto* ot_sc = reinterpret_cast<const half*>(ot_sock_base + prefill_max_elems_);
+    auto* peer_sock_base = static_cast<uint8_t*>((rank < 2) ? h_pf_sock1_half_ : h_pf_sock0_half_) + slot_off;
+    auto* my_sock_base   = static_cast<uint8_t*>((rank < 2) ? h_pf_sock0_half_ : h_pf_sock1_half_) + slot_off;
+    auto* peer_i8 = reinterpret_cast<int8_t*>(peer_sock_base);
+    auto* peer_sc = reinterpret_cast<half*>(peer_sock_base + prefill_max_elems_);
+    auto* my_i8   = reinterpret_cast<const int8_t*>(my_sock_base);
+    auto* my_sc   = reinterpret_cast<const half*>(my_sock_base + prefill_max_elems_);
 
     pf_ar_stage1_nvlink_rs_g128i8_fp16_kernel<<<kBlocks, 256, 0, stream>>>(
-        my_h, peer_h, loc_h, my_i8, my_sc, my_off, my_cnt);
+        my_h, peer_h, loc_h, peer_i8, peer_sc, my_off, my_cnt);
     pf_ar_signal_wait_kernel<<<1, 1, 0, stream>>>(h_pf_flags_, 8 + rank, 8 + xpeer, ep);
 
     pf_ar_stage2_xsock_sum_g128i8_fp16_kernel<<<kBlocks, 256, 0, stream>>>(
-        ot_i8, ot_sc, loc_h, my_h, my_off, my_cnt);
+        my_i8, my_sc, loc_h, my_h, my_off, my_cnt);
     pf_nv_signal_wait_kernel<<<1, 1, 0, stream>>>(&d_pf_nv_flags_[rank][1], &d_pf_nv_flags_[peer][1], ep);
 
     pf_ar_stage3_nvlink_ag_fp16_kernel<<<kBlocks, 256, 0, stream>>>(
@@ -1097,20 +1099,21 @@ void Tp4Communicator::allreduce_batched_fp16_direct_rs(
 
     pf_nv_signal_wait_kernel<<<1, 1, 0, stream>>>(&d_pf_nv_flags_[rank][0], &d_pf_nv_flags_[peer][0], ep);
 
+    // Posted PCIe Write into PEER NUMA + 100% Local-NUMA Read (eliminates slow cross-UPI PCIe reads!)
     const size_t slot_off = static_cast<size_t>(ep & 1u) * pf_i8_slot_stride_;
-    auto* my_sock_base = static_cast<uint8_t*>((rank < 2) ? h_pf_sock0_half_ : h_pf_sock1_half_) + slot_off;
-    auto* ot_sock_base = static_cast<uint8_t*>((rank < 2) ? h_pf_sock1_half_ : h_pf_sock0_half_) + slot_off;
-    auto* my_i8 = reinterpret_cast<int8_t*>(my_sock_base);
-    auto* my_sc = reinterpret_cast<half*>(my_sock_base + prefill_max_elems_);
-    auto* ot_i8 = reinterpret_cast<const int8_t*>(ot_sock_base);
-    auto* ot_sc = reinterpret_cast<const half*>(ot_sock_base + prefill_max_elems_);
+    auto* peer_sock_base = static_cast<uint8_t*>((rank < 2) ? h_pf_sock1_half_ : h_pf_sock0_half_) + slot_off;
+    auto* my_sock_base   = static_cast<uint8_t*>((rank < 2) ? h_pf_sock0_half_ : h_pf_sock1_half_) + slot_off;
+    auto* peer_i8 = reinterpret_cast<int8_t*>(peer_sock_base);
+    auto* peer_sc = reinterpret_cast<half*>(peer_sock_base + prefill_max_elems_);
+    auto* my_i8   = reinterpret_cast<const int8_t*>(my_sock_base);
+    auto* my_sc   = reinterpret_cast<const half*>(my_sock_base + prefill_max_elems_);
 
     pf_ar_stage1_nvlink_rs_g128i8_fp16_kernel<<<kBlocks, 256, 0, stream>>>(
-        my_h, peer_h, loc_h, my_i8, my_sc, my_off, my_cnt);
+        my_h, peer_h, loc_h, peer_i8, peer_sc, my_off, my_cnt);
     pf_ar_signal_wait_kernel<<<1, 1, 0, stream>>>(h_pf_flags_, 8 + rank, 8 + xpeer, ep);
 
     pf_ar_stage2_xsock_sum_g128i8_fp16_kernel<<<kBlocks, 256, 0, stream>>>(
-        ot_i8, ot_sc, loc_h, my_h, my_off, my_cnt);
+        my_i8, my_sc, loc_h, my_h, my_off, my_cnt);
 }
 
 // -----------------------------------------------------------------------------
@@ -2139,17 +2142,10 @@ void Tp4Communicator::allreduce_fp16_fused_rmsnorm_ihc(
             rank, d_branch_MD, d_streams_M4D, d_h_post_M4, d_post_norm_w,
             d_peer_scratch_[rank], d_peer_scratch_[peer], my_ch, peer_ch, d_epoch_[rank], D, rms_eps,
             p0, b0, p1, b1, p2, b2, u_u, u_v, u_s, u_e, u_m);
-    } else if (M <= 4) {
-        tp4_hier_allreduce_smallM_fp16_kernel<<<ar_grid, 512, 0, stream>>>(
-            rank, d_branch_MD, d_peer_scratch_[rank], d_peer_scratch_[peer],
-            my_ch, peer_ch, d_epoch_[rank], M * D, p0, b0, p1, b1, p2, b2);
-        tp4_post_rmsnorm_ihc_multism_kernel<<<M, 256, 0, stream>>>(
-            d_branch_MD, d_streams_M4D, d_h_post_M4, d_post_norm_w, M, D, rms_eps,
-            u_u, u_v, u_s, u_e, u_m);
     } else {
         static const int32_t s_ar_i8_min_m = []() {
             const char* e = std::getenv("HUATENG_DECODE_AR_I8_MIN_M");
-            return (e && e[0]) ? std::atoi(e) : 0;
+            return (e && e[0]) ? std::atoi(e) : 16;
         }();
         if (s_ar_i8_min_m > 0 && M >= s_ar_i8_min_m && M <= 32 && ((M * D) & 255) == 0) {
             tp4_split2ch_g128i8_ar_kernel<<<ar_grid, 512, 0, stream>>>(

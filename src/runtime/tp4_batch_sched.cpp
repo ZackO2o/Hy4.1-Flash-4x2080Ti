@@ -16,7 +16,9 @@ namespace huateng {
 // =============================================================================
 // TRUE CONTINUOUS BATCHING (C = 1..8 Static CUDA Graph Concurrent Decode!)
 // =============================================================================
-void Hy41Tp4Runner::record_batch_step_on_rank(int32_t r, int32_t B) {
+void Hy41Tp4Runner::record_batch_step_on_rank(int32_t r, int32_t B,
+                                              int32_t l_begin, int32_t l_end,
+                                              bool do_embed, bool do_head) {
     auto& sp = spec_[r];
     auto stream = streams_[r];
     const float attn_scale = 1.0f / std::sqrt(256.0f);
@@ -29,9 +31,11 @@ void Hy41Tp4Runner::record_batch_step_on_rank(int32_t r, int32_t B) {
     const int32_t* d_slot_B  = d_batch_state_[r]->slot;
     const float*   d_temp    = &d_batch_state_[r]->temperature;
     const uint64_t* d_seed   = &d_batch_state_[r]->seed;
+    const int32_t l_lo = std::max<int32_t>(0, l_begin);
+    const int32_t l_hi = std::min<int32_t>(cfg_.num_hidden_layers, l_end);
 
     static const bool s_bprof_env = (std::getenv("HT_BATCH_PROF") != nullptr);
-    const bool do_bprof = (r == 0 && s_bprof_env);
+    const bool do_bprof = (r == 0 && s_bprof_env && do_embed && do_head);
     cudaEvent_t bev[12] = {};
     double bms[11] = {};
     if (do_bprof) { for (int i = 0; i < 12; ++i) cudaEventCreate(&bev[i]); }
@@ -42,10 +46,12 @@ void Hy41Tp4Runner::record_batch_step_on_rank(int32_t r, int32_t B) {
         for (int i = 0; i < n; ++i) { float dt = 0.0f; cudaEventElapsedTime(&dt, bev[i], bev[i + 1]); bms[i] += dt; }
     };
 
-    cuda_ops::launch_batched_embed_to_ihc4(
-        d_embed_ptr_[r], d_tok_ids, sp.streams_M4D, B, D, stream);
+    if (do_embed) {
+        cuda_ops::launch_batched_embed_to_ihc4(
+            d_embed_ptr_[r], d_tok_ids, sp.streams_M4D, B, D, stream);
+    }
 
-    for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
+    for (int l = l_lo; l < l_hi; ++l) {
         const auto& w = shards_[r][l];
         const int32_t H_loc = w.local_heads;
         const float rope_theta = (w.attn_type == LayerAttnType::DSA_MLA)
@@ -103,14 +109,11 @@ void Hy41Tp4Runner::record_batch_step_on_rank(int32_t r, int32_t B) {
             d_batch_state_[r]->slot_in_uva,
             &d_batch_state_[r]->slot_vram_stride,
             kBatchUvaStride,
-            &d_batch_state_[r]->slot_uva_stride);
+            &d_batch_state_[r]->slot_uva_stride,
+            nullptr,
+            w.linear_gate_i8, w.linear_gate_scales, sp.x_i8_MK, sp.x_sc_M, w.linear_gate_i8 ? D : 0);
         bmark(3);
 
-        if (w.linear_gate_i8) {
-            cuda_ops::launch_sm75_dp4a_gemm_smallM(
-                w.linear_gate_i8, w.linear_gate_scales, sp.x_i8_MK, sp.x_sc_M, nullptr, sp.attn_out,
-                B, H_loc * 256, D, 2, false, stream);
-        }
         cuda_ops::launch_quant_fp16_to_i8_smallM(sp.attn_out, sp.x_i8_MK, sp.x_sc_M, B, H_loc * 256, stream);
         cuda_ops::launch_sm75_dp4a_gemm_smallM(
             w.o_proj_i8, w.o_proj_scales, sp.x_i8_MK, sp.x_sc_M, sp.branch_MD, nullptr,
@@ -179,7 +182,7 @@ void Hy41Tp4Runner::record_batch_step_on_rank(int32_t r, int32_t B) {
                 B, cfg_.n_routed_experts / 2, cfg_.routed_expert_hidden_size / 2, inter_local, D, cfg_.swiglu_limit, stream,
                 pair_half * (cfg_.n_routed_experts / 2), cfg_.n_routed_experts,
                 pair_half * (cfg_.routed_expert_hidden_size / 2), cfg_.routed_expert_hidden_size);
-            if (B <= 2) {
+            if (B <= 3) {
                 comm_.nvlink_allgather_fp32_fp16_router_topk(
                     r, sp.router_logits, cfg_.n_routed_experts / 2,
                     sp.latent_fp16, cfg_.routed_expert_hidden_size / 2,
@@ -255,6 +258,8 @@ void Hy41Tp4Runner::record_batch_step_on_rank(int32_t r, int32_t B) {
         }
     }
 
+    if (!do_head) return;
+
     bmark(9);
     cuda_ops::launch_batched_hc_head_and_final_norm(
         sp.streams_M4D, d_hc_head_fn_[r], d_hc_head_base_[r], d_hc_head_scale_[r],
@@ -293,8 +298,10 @@ void Hy41Tp4Runner::evict_batch_graphs(int32_t keep_max) {
         if (old_b >= 1 && old_b <= 32 && batch_graphs_captured_[old_b]) {
             for (int r = 0; r < kRanks; ++r) {
                 cudaSetDevice(r);
-                if (batch_graph_execs_[old_b][r]) { cudaGraphExecDestroy(batch_graph_execs_[old_b][r]); batch_graph_execs_[old_b][r] = nullptr; }
-                if (batch_graphs_[old_b][r])      { cudaGraphDestroy(batch_graphs_[old_b][r]);          batch_graphs_[old_b][r] = nullptr; }
+                if (batch_graph_execs_[old_b][r])   { cudaGraphExecDestroy(batch_graph_execs_[old_b][r]);   batch_graph_execs_[old_b][r] = nullptr; }
+                if (batch_graphs_[old_b][r])        { cudaGraphDestroy(batch_graphs_[old_b][r]);            batch_graphs_[old_b][r] = nullptr; }
+                if (batch_graph_execs_b_[old_b][r]) { cudaGraphExecDestroy(batch_graph_execs_b_[old_b][r]); batch_graph_execs_b_[old_b][r] = nullptr; }
+                if (batch_graphs_b_[old_b][r])      { cudaGraphDestroy(batch_graphs_b_[old_b][r]);          batch_graphs_b_[old_b][r] = nullptr; }
             }
             batch_graphs_captured_[old_b] = false;
         }
@@ -304,15 +311,16 @@ void Hy41Tp4Runner::evict_batch_graphs(int32_t keep_max) {
 Status Hy41Tp4Runner::capture_batch_graphs(int32_t B) {
     if (B < 1 || B > 32) return Status::Error("Invalid batch B");
     if (batch_graphs_captured_[B]) return Status::OK();
-    // Keep up to 4 batch graphs resident AND auto-reclaim oversized prefill VRAM if < 140 MiB!
+    // Keep up to 4 batch graphs resident AND ALWAYS reclaim idle prefill scratch (any max_m!)
+    // if GPU 0 headroom dips below 180 MiB -> ZERO batch graph OOM warnings after 100K/12K prefills!
     evict_batch_graphs(3);
     {
         size_t free_b = 0, tot_b = 0;
         cudaSetDevice(0);
-        if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b < (140ULL * 1024 * 1024)) {
-            evict_verify_graphs(2);
+        if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b < (180ULL * 1024 * 1024)) {
+            evict_verify_graphs(0);
             cudaMemGetInfo(&free_b, &tot_b);
-            if (free_b < (140ULL * 1024 * 1024) && pf_allocated_ && pf_[0].max_m > 2048) {
+            if (free_b < (180ULL * 1024 * 1024) && pf_allocated_) {
                 for (int rr = 0; rr < kRanks; ++rr) pf_[rr].free_all(rr);
                 pf_allocated_ = false;
             }
@@ -322,29 +330,35 @@ Status Hy41Tp4Runner::capture_batch_graphs(int32_t B) {
         cudaSetDevice(r);
         cudaStreamSynchronize(streams_[r]);
     }
+    auto cleanup_b = [&](int max_r) {
+        for (int j = 0; j <= max_r; ++j) {
+            cudaSetDevice(j);
+            if (batch_graph_execs_[B][j])   { cudaGraphExecDestroy(batch_graph_execs_[B][j]);   batch_graph_execs_[B][j] = nullptr; }
+            if (batch_graphs_[B][j])        { cudaGraphDestroy(batch_graphs_[B][j]);            batch_graphs_[B][j] = nullptr; }
+            if (batch_graph_execs_b_[B][j]) { cudaGraphExecDestroy(batch_graph_execs_b_[B][j]); batch_graph_execs_b_[B][j] = nullptr; }
+            if (batch_graphs_b_[B][j])      { cudaGraphDestroy(batch_graphs_b_[B][j]);          batch_graphs_b_[B][j] = nullptr; }
+        }
+    };
+    const int32_t split_l = std::min<int32_t>(kEngramSegSplitLayer, cfg_.num_hidden_layers);
     for (int r = 0; r < kRanks; ++r) {
         cudaSetDevice(r);
+        // Segment A: Embed + Layers 0..10 (reads ONLY Engram ei=0 at Layer 1!)
         cudaError_t err = cudaStreamBeginCapture(streams_[r], cudaStreamCaptureModeRelaxed);
-        if (err != cudaSuccess) return Status::Error(cudaGetErrorString(err));
-        record_batch_step_on_rank(r, B);
+        if (err != cudaSuccess) { cleanup_b(r); return Status::Error(cudaGetErrorString(err)); }
+        record_batch_step_on_rank(r, B, 0, split_l, true, false);
         err = cudaStreamEndCapture(streams_[r], &batch_graphs_[B][r]);
-        if (err != cudaSuccess) {
-            for (int j = 0; j <= r; ++j) {
-                cudaSetDevice(j);
-                if (batch_graph_execs_[B][j]) { cudaGraphExecDestroy(batch_graph_execs_[B][j]); batch_graph_execs_[B][j] = nullptr; }
-                if (batch_graphs_[B][j])      { cudaGraphDestroy(batch_graphs_[B][j]);          batch_graphs_[B][j] = nullptr; }
-            }
-            return Status::Error(cudaGetErrorString(err));
-        }
+        if (err != cudaSuccess) { cleanup_b(r); return Status::Error(cudaGetErrorString(err)); }
         err = cudaGraphInstantiate(&batch_graph_execs_[B][r], batch_graphs_[B][r], nullptr, nullptr, 0);
-        if (err != cudaSuccess) {
-            for (int j = 0; j <= r; ++j) {
-                cudaSetDevice(j);
-                if (batch_graph_execs_[B][j]) { cudaGraphExecDestroy(batch_graph_execs_[B][j]); batch_graph_execs_[B][j] = nullptr; }
-                if (batch_graphs_[B][j])      { cudaGraphDestroy(batch_graphs_[B][j]);          batch_graphs_[B][j] = nullptr; }
-            }
-            return Status::Error(cudaGetErrorString(err));
-        }
+        if (err != cudaSuccess) { cleanup_b(r); return Status::Error(cudaGetErrorString(err)); }
+
+        // Segment B: Layers 11..41 + Head (reads Engram ei=1..3 computed concurrently on Xeon during SegA!)
+        err = cudaStreamBeginCapture(streams_[r], cudaStreamCaptureModeRelaxed);
+        if (err != cudaSuccess) { cleanup_b(r); return Status::Error(cudaGetErrorString(err)); }
+        record_batch_step_on_rank(r, B, split_l, cfg_.num_hidden_layers, false, true);
+        err = cudaStreamEndCapture(streams_[r], &batch_graphs_b_[B][r]);
+        if (err != cudaSuccess) { cleanup_b(r); return Status::Error(cudaGetErrorString(err)); }
+        err = cudaGraphInstantiate(&batch_graph_execs_b_[B][r], batch_graphs_b_[B][r], nullptr, nullptr, 0);
+        if (err != cudaSuccess) { cleanup_b(r); return Status::Error(cudaGetErrorString(err)); }
     }
     batch_graphs_captured_[B] = true;
     batch_graph_lru_.push_back(B);
@@ -396,27 +410,40 @@ void Hy41Tp4Runner::step_batch_tp4(int32_t B, const int32_t* tok_ids, const int3
     const bool use_per_slot_top256 = (sps_opt != nullptr);
     h_batch_state_->temperature = use_per_slot_top256 ? 0.0f : temperature;
     h_batch_state_->seed        = seed;
-    prepare_engram_batch(B, tok_ids, pos_B, hists_opt, slot_B);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
 
     static const bool force_eager_bprof = (std::getenv("HT_BATCH_PROF") != nullptr);
-    // Transient-tail guard: only pay ~85ms capture once batch size B has occurred >= 4 times
-    // (avoids wasting ~90ms capturing 1-step drain tails like B=7/6/5/3 at the end of a C=8 burst!).
+    // Transient-tail guard: capture steady-state B=8/16 on step 2 (saves 2 eager steps on C8/C16 bursts!),
+    // while requiring >= 4 occurrences for drain tails (B=7/6/5/3/etc.) to avoid wasting ~90ms on 1-step tails!
     ++batch_seen_cnt_[B];
-    if (!force_eager_bprof && !batch_graphs_captured_[B] && batch_seen_cnt_[B] >= 4) {
+    const int32_t cap_min = (B == 8 || B == 16) ? 2 : 4;
+    if (!force_eager_bprof && !batch_graphs_captured_[B] && batch_seen_cnt_[B] >= cap_min) {
         auto st = capture_batch_graphs(B);
         if (!st) std::fprintf(stderr, "[HuaTeng] Batch graph capture B=%d warn: %s\n", B, st.message.c_str());
     }
     if (!force_eager_bprof && batch_graphs_captured_[B]) {
+        // 2-Segment Async CPU-Engram Overlap (100% race-free via CUDA stream order, hides 75% CPU Engram!):
+        //   1. Compute ONLY ei=0 (Layer 1) before launching SegA (Layers 0..10).
+        //   2. Compute ei=1..3 (Layers 11,21,31) on 16 Xeon cores WHILE GPU executes Layers 0..10 (~5-7.5ms)!
+        //   3. Enqueue SegB (Layers 11..41 + Head) onto same stream -> 0 GPU bubble, -3 to -4.5 ms/step!
+        prepare_engram_batch(B, tok_ids, pos_B, hists_opt, slot_B, 0, 1);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
         for (int r = 0; r < kRanks; ++r) {
             cudaSetDevice(r);
-            check_cuda_watchdog(cudaGraphLaunch(batch_graph_execs_[B][r], streams_[r]), "batch_graph_launch", r);
+            check_cuda_watchdog(cudaGraphLaunch(batch_graph_execs_[B][r], streams_[r]), "batch_graph_a_launch", r);
+        }
+        prepare_engram_batch(B, tok_ids, pos_B, hists_opt, slot_B, 1, 4);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        for (int r = 0; r < kRanks; ++r) {
+            cudaSetDevice(r);
+            check_cuda_watchdog(cudaGraphLaunch(batch_graph_execs_b_[B][r], streams_[r]), "batch_graph_b_launch", r);
         }
         for (int r = 0; r < kRanks; ++r) {
             cudaSetDevice(r);
             check_cuda_watchdog(cudaStreamSynchronize(streams_[r]), "batch_graph_sync", r);
         }
     } else {
+        prepare_engram_batch(B, tok_ids, pos_B, hists_opt, slot_B, 0, 4);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
         std::vector<std::thread> ths;
         for (int r = 0; r < kRanks; ++r) {
             ths.emplace_back([&, r]() {
@@ -434,12 +461,30 @@ void Hy41Tp4Runner::step_batch_tp4(int32_t B, const int32_t* tok_ids, const int3
         std::pair<float, int32_t> cands[256];
         for (int b = 0; b < B; ++b) {
             const auto& bsp = *sps_opt[b];
+            const auto& hist = (hists_opt && hists_opt[b]) ? *hists_opt[b] : kEmptyHist;
             if (bsp.greedy || bsp.temperature <= 0.01f) {
                 float best_v = -1e30f;
                 int32_t best_i = 0;
                 for (int r = 0; r < kRanks; ++r) {
                     float v = h_spec_max_val_[r * cuda_ops::HT_SPEC_MAX_M + b];
                     if (v > best_v) { best_v = v; best_i = h_spec_max_idx_[r * cuda_ops::HT_SPEC_MAX_M + b]; }
+                }
+                const int32_t* hptr = hist.empty() ? nullptr : hist.data();
+                if (TokenSampler::is_suppressed_special_token(best_i, bsp.suppress_tool_tags, bsp.enable_thinking, hptr, hist.size())) {
+                    float fb_v = -1e30f;
+                    int32_t fb_i = best_i;
+                    for (int r = 0; r < kRanks; ++r) {
+                        for (int j = 0; j < 64; ++j) {
+                            const int32_t tid = h_batch_state_->top64_idx[r][b][j];
+                            const float val = h_batch_state_->top64_val[r][b][j];
+                            if (tid >= 0 && std::isfinite(val) && val > fb_v &&
+                                !TokenSampler::is_suppressed_special_token(tid, bsp.suppress_tool_tags, bsp.enable_thinking, hptr, hist.size())) {
+                                fb_v = val;
+                                fb_i = tid;
+                            }
+                        }
+                    }
+                    best_i = fb_i;
                 }
                 out_next_toks[b] = best_i;
             } else {
@@ -449,7 +494,6 @@ void Hy41Tp4Runner::step_batch_tp4(int32_t B, const int32_t* tok_ids, const int3
                         cands[n_c++] = {h_batch_state_->top64_val[r][b][j], h_batch_state_->top64_idx[r][b][j]};
                     }
                 }
-                const auto& hist = (hists_opt && hists_opt[b]) ? *hists_opt[b] : kEmptyHist;
                 out_next_toks[b] = TokenSampler::sample_top256_coupled_gumbel(cands, n_c, hist, bsp, pos_B[b]);
             }
         }
@@ -462,6 +506,27 @@ void Hy41Tp4Runner::step_batch_tp4(int32_t B, const int32_t* tok_ids, const int3
         for (int r = 0; r < kRanks; ++r) {
             float v = h_spec_max_val_[r * cuda_ops::HT_SPEC_MAX_M + b];
             if (v > best_v) { best_v = v; best_i = h_spec_max_idx_[r * cuda_ops::HT_SPEC_MAX_M + b]; }
+        }
+        if (hists_opt && hists_opt[b]) {
+            const auto& hist = *hists_opt[b];
+            const bool st = (sps_opt && sps_opt[b]) ? sps_opt[b]->suppress_tool_tags : false;
+            const bool et = (sps_opt && sps_opt[b]) ? sps_opt[b]->enable_thinking : true;
+            if (TokenSampler::is_suppressed_special_token(best_i, st, et, hist.data(), hist.size())) {
+                float fb_v = -1e30f;
+                int32_t fb_i = best_i;
+                for (int r = 0; r < kRanks; ++r) {
+                    for (int j = 0; j < 64; ++j) {
+                        const int32_t tid = h_batch_state_->top64_idx[r][b][j];
+                        const float val = h_batch_state_->top64_val[r][b][j];
+                        if (tid >= 0 && std::isfinite(val) && val > fb_v &&
+                            !TokenSampler::is_suppressed_special_token(tid, st, et, hist.data(), hist.size())) {
+                            fb_v = val;
+                            fb_i = tid;
+                        }
+                    }
+                }
+                best_i = fb_i;
+            }
         }
         out_next_toks[b] = best_i;
     }
@@ -881,12 +946,39 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                 }
                 qsz = pending_reqs_.size();
             }
-            // Brief 3 ms micro-coalesce window lets simultaneous C=2..16 bursts enter together cleanly.
-            if (qsz == 1) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(3));
-            } else if (qsz < 16) {
-                // Brief 4 ms sliding burst catch so all 8 or 16 concurrent HTTP threads land in the initial burst.
-                std::this_thread::sleep_for(std::chrono::milliseconds(4));
+            // Adaptive Burst-Settle Coalesce:
+            //   - Long solo prompts (>16 KiB) never enter batch -> 0 ms wait!
+            //   - Short solo prompt: brief 2 ms probe; if a concurrent burst (>=2) forms, wait in 1 ms ticks
+            //     up to 8 ms until queue size stabilizes for 2 ms (or hits 16) so ALL 8/16 concurrent clients
+            //     land together in ONE packed prefill AND C=16 gets all 16 slots in Hot-VRAM (0 PCIe UVA KV reads!).
+            bool solo_long = false;
+            {
+                std::lock_guard<std::mutex> lk(req_mu_);
+                solo_long = (qsz == 1 && !pending_reqs_.empty() && pending_reqs_[0]->prompt.size() > 16384);
+            }
+            if (!solo_long) {
+                if (qsz == 1) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    std::lock_guard<std::mutex> lk(req_mu_);
+                    qsz = pending_reqs_.size();
+                }
+                if (qsz >= 2 && qsz < 16) {
+                    int stable_ticks = 0;
+                    for (int tick = 0; tick < 12 && qsz < 16; ++tick) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        size_t nsz = 0;
+                        {
+                            std::lock_guard<std::mutex> lk(req_mu_);
+                            nsz = pending_reqs_.size();
+                        }
+                        if (nsz == qsz) {
+                            if (++stable_ticks >= 4) break;
+                        } else {
+                            qsz = nsz;
+                            stable_ticks = 0;
+                        }
+                    }
+                }
             }
             std::shared_ptr<PendingHttpReq> solo_req;
             size_t burst_sz = 0;
@@ -1151,11 +1243,14 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                                     sl.pf_done = true;
                                     sl.t_dec_start = now_dec;
                                     sl.dec_started = true;
-                                    sl.spec_mem = std::make_unique<SpecMemDrafter>();
-                                    sl.spec_mem->reset_sequence(sl.prompt_ids);
-                                    if (!sl.req->sp.prediction_text.empty()) {
-                                        auto pids = tokenizer_.encode(sl.req->sp.prediction_text, false);
-                                        if (!pids.empty()) sl.spec_mem->seed_prediction(pids);
+                                    // Skip 9.2 MB SpecMemDrafter alloc when active_count >= 7 (pure high-throughput batch!)
+                                    if (active_count <= 6) {
+                                        sl.spec_mem = std::make_unique<SpecMemDrafter>();
+                                        sl.spec_mem->reset_sequence(sl.prompt_ids);
+                                        if (!sl.req->sp.prediction_text.empty()) {
+                                            auto pids = tokenizer_.encode(sl.req->sp.prediction_text, false);
+                                            if (!pids.empty()) sl.spec_mem->seed_prediction(pids);
+                                        }
                                     }
                                 }
                                 decoding_count += static_cast<int32_t>(pack_slots.size());
@@ -1360,26 +1455,26 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
             static thread_local bool   nospec_seen[17]   = {};
             static thread_local int32_t bspec_burst_steps = 0;
             static thread_local int32_t bspec_prev_B = 0;
-            if (active_B != bspec_prev_B) {
-                bspec_prev_B = active_B;
+            // Only reset EMA when entering a larger/fresh burst (NEVER reset cooldown during drain B=16->15->...->2!)
+            if (active_B > bspec_prev_B) {
                 bspec_acc_ema = 0.65;
                 bspec_cooldown = 0;
                 bspec_burst_steps = 0;
             }
+            bspec_prev_B = active_B;
             const char* bspec_env = std::getenv("HUATENG_BATCH_SPEC");
             const bool bspec_allowed = (!bspec_env || std::atoi(bspec_env) != 0);
 
+            // Hardware-calibrated concurrency spec policy (from live HT_BPROF on 4x RTX 2080 Ti):
+            //   - B <= 6 (M_tot <= 12): Batched DFly2.1 K=1 + SpecMem has positive ROI.
+            //   - B = 7..16: Pure graphed B=8 / B=16 runs fastest without DFly overhead!
             bool dfly_allowed_now = dfly_[0].loaded && spec_[0].batch_anchor_h &&
-                                    bspec_allowed && active_B >= 2 && active_B <= 16;
+                                    bspec_allowed && active_B >= 2 && active_B <= 6;
             if (dfly_allowed_now && bspec_cooldown > 0) {
                 --bspec_cooldown;
                 dfly_allowed_now = false;
             }
 
-            // 1. Per-slot isolated SpecMem proposals with strict clean graph bucketing:
-            //    - Never emit irregular M_tot in 17..31 (avoids 2x dense weight reads & graph thrashing!).
-            //    - C=2..8: exact M_tot = 2*B (K=1, 1 single IMMA pass!) OR exact M_tot = 32 (K=3 when ALL slots hit SpecMem!).
-            //    - C=9..16: exact M_tot = 2*B (K=1 via SpecMem + Batched DFly2.1!).
             std::array<std::vector<int32_t>, 16> slot_drafts;
             std::array<SpecMemDrafter::ProposeHit, 16> slot_mem_hits{};
             std::array<bool, 16> slot_used_mem{};
@@ -1388,7 +1483,7 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
             int32_t n_dfly_need = 0;
             int32_t total_drafts = 0;
 
-            if (bspec_allowed && active_B >= 2 && active_B <= 16) {
+            if (bspec_allowed && active_B >= 2 && active_B <= 8) {
                 bool all_slots_safe_k1 = true;
                 bool all_slots_safe_k3 = (active_B <= 8 && active_B * 4 <= 32);
                 int32_t k3_mem_hits = 0;
@@ -1416,9 +1511,11 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                     }
                 }
 
-                // Use clean K=3 wide bucket (M_tot = 4 * active_B) ONLY when ALL active slots have 3-tok SpecMem hits!
-                const bool use_wide_k3 = all_slots_safe_k3 && (k3_mem_hits == active_B);
-                if (use_wide_k3) {
+                // Adaptive Mixed-Workload Per-Slot K_s Speculation (clean CUDA Graph buckets only!):
+                //   - Replaces rigid "all slots must hit SpecMem for K=3" with per-slot K_s in {1, 2, 3}:
+                //     Code/JSON/Skeleton slots get K_s = 2..3 while Prose slots run Batched DFly2.1 K_s = 1!
+                //   - Snaps total rows M_tot strictly to clean buckets {2*active_B, 24, 32} (<= 4 graphs -> 0 thrash!)
+                if (all_slots_safe_k3 && k3_mem_hits == active_B) {
                     for (int a = 0; a < active_B; ++a) {
                         slot_drafts[a] = std::move(cand_k3[a]);
                         if (slot_drafts[a].size() > 3) slot_drafts[a].resize(3);
@@ -1427,12 +1524,47 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                         total_drafts += static_cast<int32_t>(slot_drafts[a].size());
                     }
                 } else if (all_slots_safe_k1) {
-                    // Clean K=1 bucket (exact M_tot = 2 * active_B): SpecMem slots skip DFly (0ms), rest use Batched DFly!
                     int32_t n_mem_k1 = 0;
                     for (int a = 0; a < active_B; ++a) {
                         if (!cand_k3[a].empty()) ++n_mem_k1;
                     }
-                    if (dfly_allowed_now || n_mem_k1 == active_B) {
+                    const bool run_mixed_wide = all_slots_safe_k3 && (active_B >= 4) && (active_B <= 6) &&
+                                                (k3_mem_hits >= 2) && (dfly_allowed_now || n_mem_k1 == active_B);
+                    if (run_mixed_wide) {
+                        // Target clean graph bucket: M_tot = 24 (if active_B <= 8 and enough hits), else 2*active_B
+                        int32_t extra_budget = std::max<int32_t>(0, 24 - 2 * active_B);
+                        for (int a = 0; a < active_B; ++a) {
+                            if (!cand_k3[a].empty()) {
+                                int32_t take = 1;
+                                const int32_t avail = static_cast<int32_t>(cand_k3[a].size());
+                                if (avail >= 2 && extra_budget > 0) {
+                                    const int32_t add = std::min<int32_t>(std::min<int32_t>(2, avail - 1), extra_budget);
+                                    take += add;
+                                    extra_budget -= add;
+                                }
+                                slot_drafts[a].assign(cand_k3[a].begin(), cand_k3[a].begin() + take);
+                                slot_mem_hits[a] = cand_hits[a];
+                                slot_used_mem[a] = true;
+                                total_drafts += take;
+                            } else {
+                                dfly_idx[n_dfly_need]  = a;
+                                dfly_toks[n_dfly_need] = toks_in[a];
+                                dfly_pos[n_dfly_need]  = pos_in[a];
+                                dfly_slot[n_dfly_need] = slot_in[a];
+                                dfly_uva[n_dfly_need]  = uva_in[a];
+                                dfly_unc[n_dfly_need]  = unc_in[a];
+                                ++n_dfly_need;
+                            }
+                        }
+                        // If extra_budget wasn't fully consumed to hit exact M_tot=24, trim back cleanly to 2*active_B
+                        if (extra_budget > 0) {
+                            total_drafts = 0;
+                            for (int a = 0; a < active_B; ++a) {
+                                if (slot_used_mem[a] && slot_drafts[a].size() > 1) slot_drafts[a].resize(1);
+                                total_drafts += static_cast<int32_t>(slot_drafts[a].size());
+                            }
+                        }
+                    } else if (dfly_allowed_now || n_mem_k1 == active_B) {
                         for (int a = 0; a < active_B; ++a) {
                             if (!cand_k3[a].empty()) {
                                 slot_drafts[a].push_back(cand_k3[a][0]);
@@ -1567,7 +1699,7 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                                 sl.phase_tok_start = sl.gen.size();
                             }
                         }
-                        const bool loop_now = rsp.loop_guard && detect_repetition_loop(sl.gen, sl.in_thinking, sl.phase_tok_start);
+                        const bool loop_now = rsp.loop_guard && detect_repetition_loop(sl.gen, sl.in_thinking, sl.phase_tok_start, &tokenizer_);
                         if (sl.in_thinking && (sl.think_toks >= sl.think_budget || loop_now) && !think_end_toks_.empty()) {
                             sl.inject_think_end_next = true;
                             sl.in_thinking = false;
@@ -1605,9 +1737,11 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                     bspec_acc_ema = (bspec_burst_steps < 2) ? (0.50 * bspec_acc_ema + 0.50 * step_acc)
                                                             : (0.78 * bspec_acc_ema + 0.22 * step_acc);
                     ++bspec_burst_steps;
-                    const double break_even = std::max(0.28, (bspec_ms_ema[active_B] / std::max(nospec_ms_ema[active_B], 5.0)) - 1.0);
+                    // True measured break-even ratio (never artificially capped below actual M_tot/B overhead!)
+                    const double meas_ratio = (bspec_ms_ema[active_B] / std::max(nospec_ms_ema[active_B], 5.0)) - 1.0;
+                    const double break_even = std::min(0.72, std::max(0.24, meas_ratio));
                     if (bspec_burst_steps >= 3 && bspec_acc_ema < break_even && step_acc < break_even) {
-                        bspec_cooldown = 12;
+                        bspec_cooldown = (active_B >= 12) ? 16 : 8;
                     }
                 }
             } else {
@@ -1634,7 +1768,7 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                     }
                     win_rows[a] = a;
                 }
-                if (dfly_[0].loaded && spec_[0].batch_anchor_h) {
+                if (dfly_[0].loaded && spec_[0].batch_anchor_h && active_B <= 6) {
                     commit_batch_anchor_h_tp4(active_B, win_rows, slot_in);
                 }
             }

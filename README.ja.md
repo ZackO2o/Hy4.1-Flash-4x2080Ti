@@ -6,18 +6,18 @@
   <a href="./README.ja.md"><b>日本語</b></a>
 </p>
 
-<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.3.2 — 4× RTX 2080 Ti 22GB による Hy4.1-Flash 推論エンジン" width="100%"/>
+<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.4.0 — 4× RTX 2080 Ti 22GB による Hy4.1-Flash 推論エンジン" width="100%"/>
 
 <br/><br/>
 
-# HuaTeng (`v1.3.2`)
+# HuaTeng (`v1.4.0`)
 
-### **改造 RTX 2080 Ti 22GB ×4 枚で 63.5B MoE + 118 GiB DDR4 Engram + 100万トークン文脈 + 172 ms 100K ウォーム TTFT + 最大 504.5 tok/s！**
+### **改造 RTX 2080 Ti 22GB ×4 枚で 63.5B MoE + 118 GiB Engram + 1M 文脈 + 5,065 tok/s 100K Prefill + 130 ms ウォーム TTFT + 最大 350.5 冷 / 504.5 温 tok/s！**
 
 *`Tencent-Hunyuan/Hy4.1-flash-INT4` 専用にゼロから完全独自設計されたネイティブ C++20 / CUDA SM75 推論エンジン。Python 不要・PyTorch 不要・レジスタスピル 0・数学的ロスレス（TVD = 0）。*
 
 <p>
-  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.3.2"><img src="https://img.shields.io/badge/リリース-v1.3.2-00e5ff?style=for-the-badge" alt="Release v1.3.2"/></a>
+  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.4.0"><img src="https://img.shields.io/badge/リリース-v1.4.0-00e5ff?style=for-the-badge" alt="Release v1.4.0"/></a>
   <img src="https://img.shields.io/badge/CUDA-SM75_Turing-10d994?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA SM75"/>
   <img src="https://img.shields.io/badge/カーネル監査-0_Spills_|_0_警告-3898ff?style=for-the-badge" alt="0 Spills"/>
   <img src="https://img.shields.io/badge/投機検証-TVD%3D0_完全無劣化-a878ff?style=for-the-badge" alt="TVD=0 Lossless"/>
@@ -34,21 +34,19 @@
 
 **100% オリジナルの C++20 と手書き SM75 PTX CUDA カーネル**のみで構成された本エンジンは、22GB 改造 **RTX 2080 Ti × 4 枚**（計 `88 GiB VRAM` + `247 GiB ECC DDR4` + NVLink ペア接続）のハードウェア性能を限界まで引き出し、**`Tencent-Hunyuan/Hy4.1-flash-INT4`**（63.5B 全パラメータ + **118.2 GiB 4層 DDR4 Engram** + **27層 AnyRes-ViT + 3D M-RoPE** + **1,048,576 コンテキスト**）を**精度劣化ゼロ（TVD = 0）**・**100K ウォーム TTFT `172–201 ms`**・**過思考ループゼロ**で稼働させます。
 
-> **実測ハイライト（4× RTX 2080 Ti 22GB 実機計測）：**
-> - **シングルストリーム＆超長文脈生成**：コールド最大 **`315.6 tok/s`**（SpecMem ウォーム時 **`504.5 tok/s`**）／コード生成 **`138.8–180.2 tok/s`**（ウォーム **`401.9 tok/s`**）／**211K RULER `128.8 tok/s`（3/3 完全一致）**／**121K コールド `112.3 tok/s`・ウォーム `85.2 tok/s`**（H2 Split-K で `+34%`）／中英散文 **`91.1 / 85.6 tok/s`**
-> - **100K–1M 長文脈ブレイクスルー**：**`O(N)` Trie BPE** で 130K トークナイズを **`1,846×` 高速化**（`114.5 s → 62.1 ms`、記号分割は公式完全一致）；**L1 常駐ロスレス FP16 UVA** で 100K–121K KV 復元を **`107×` 高速化**（`308.2 ms → 2.86 ms`）し、**96K–121K ウォーム TTFT を `70–250 s → 172–201 ms`** へ短縮；**1M RULER（`pt=996,158`）**は `3,892.6 tok/s` Prefill（ピーク `4,988 tok/s`）で **3/3 完全一致**
-> - **過思考防止＆エージェント精度**：**L1 3/4-Gram 思考ループガード（`0.8 µs`）** ＋ **4 段階 `reasoning_effort`**（`low=512 / medium=1280 / high<=2048 / xhigh=8192`）で `Collatz 996` 思考時間を **`4.6×` 短縮**（`23.31 s → 5.04 s`）；**5 ターン自律バグ修正エージェントを `3.46 s`** で完走（厳格 JSON 型検証・**タグリーク 0%**）
-> - **高並列＆低遅延スケジューリング**：**C=8 で `355.8 tok/s`**・**C=16 で `432 tok/s`**／専用 `sched_thread_` により Staggered C=4 で **TTFT `401 ms`・完了 `2,185 ms`（7.7× 高速化）**
-> - **ネイティブ 27層 AnyRes-ViT + 3D M-RoPE**：GUI クリック座標 **`(750, 500)` 誤差 0 ピクセル**（初回 `20.6 ms`／SHA-256 キャッシュ **`0.15 ms`**）
-> - **単一デフォルト無検閲モデル API**：公開 API は **Rank-2 Uncensor（`3.94 MiB/GPU`・追加遅延 0）** を標準固定した `Hy4.1-flash-INT4` のみをシンプルに公開
-> - **外部ランタイム依存ゼロ**：単一ネイティブバイナリ、**コンパイル警告 0**、**レジスタスピル 0 カーネル**、**ウォッチドッグ障害 0**
+> **実測ハイライト（4× RTX 2080 Ti 22GB 実機計測 — `v1.4.0`）：**
+> - **シングルストリーム大幅更新（SpecMem v2 ＋ 2段階非同期 Engram）**：構造化 JSON コールド **`350.5 tok/s`（`+30.7%`・ウォーム `504.5 tok/s`）**／コードリファクタリング **`169.6 tok/s`（`+24.1%`）**／コード生成 **`126.6 tok/s`（`+14.3%`）**／英・中散文 **`99.0 / 97.6 tok/s`（`+9–14%`）**／`T=0.7` 散文 **`91.4 tok/s`**／**7トークン検証 `19.6 ms`（20ms 突破）**
+> - **100K–1M 長文脈ブレイクスルー**：**Posted-Write Cross-NUMA AllReduce** ＋ **128K 起動時 UVA** により **100K コールド Prefill** が **`+35.9%`（`3,726 → 5,065 tok/s`・`113.8 tok/s` 生成）**；**5,280 スロット Warm Hot-VRAM-INT8** で **100K ウォーム TTFT `130.5 ms`**・ウォーム生成 **`102.8 tok/s`（`+31.8%`）**；**256K（3/3）・1M（3/3）** 全件一致
+> - **共有システム文脈＆同時並列**：**HyStart 境界分割**で **2.5K 共有システム TTFT `48.2 ms`（`-44.9%`）**；**Burst-Settle 全 VRAM 配置 ＋ 4-Head L1 共有 MLA** で **C=16 混合 `420.8–435.0 tok/s`（`+38–43%`）**
+> - **トークンレベル・ドリフト遮断＆過思考防止**：無条件 `prev4` ロジット遮断により `<|调用|>` / `<|DSML|` タグリークを完全 0% 化（`/v1/responses` ツール対応含む）；`Collatz 996` を **`5.56 s`（`156.4 tok/s`）で厳密 `'49'`**、**5ターン自律修正エージェントを `3.50 s`** で完走
+> - **外部ランタイム依存ゼロ**：単一ネイティブバイナリ、**コンパイル警告 0**、**レジスタスピル 0**、**ウォッチドッグ障害 0**（93 連続リクエスト無障害）
 
 ---
 
 ## 実測パフォーマンス＆品質ダッシュボード
 
 <div align="center">
-  <img src="./docs/images/benchmarks.png" alt="HuaTeng v1.3.2 パフォーマンス＆品質ダッシュボード" width="100%"/>
+  <img src="./docs/images/benchmarks.png" alt="HuaTeng v1.4.0 パフォーマンス＆品質ダッシュボード" width="100%"/>
 </div>
 
 ### シングルストリーム＆長文脈生成速度（`TVD = 0` ロスレス投機）

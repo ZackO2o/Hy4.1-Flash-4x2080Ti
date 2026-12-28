@@ -949,6 +949,8 @@ void Tp4PrefillScratch::free_all(int32_t gpu_id) {
     fr(moe_ws.d_num_tiles); fr(moe_ws.x_lat_i8); fr(moe_ws.x_lat_scales);
     fr(moe_ws.mid_sorted_fp16); moe_ws.mid_sorted_i8 = nullptr; fr(moe_ws.mid_sorted_scales);
     fr(moe_ws.down_sorted_fp16); fr(moe_ws.tok_slot_map);
+    moe_ws.det_down_scratch = nullptr;
+    moe_ws.det_down_max_m = 0;
     max_m = 0;
 }
 
@@ -1017,8 +1019,10 @@ Hy41Tp4Runner::~Hy41Tp4Runner() {
         if (top64_graph_execs_[r]) { cudaGraphExecDestroy(top64_graph_execs_[r]); top64_graph_execs_[r] = nullptr; }
         if (top64_graphs_[r])      { cudaGraphDestroy(top64_graphs_[r]);          top64_graphs_[r] = nullptr; }
         for (int m = 1; m <= 16; ++m) {
-            if (verify_graph_execs_[m][r]) { cudaGraphExecDestroy(verify_graph_execs_[m][r]); verify_graph_execs_[m][r] = nullptr; }
-            if (verify_graphs_[m][r])      { cudaGraphDestroy(verify_graphs_[m][r]);          verify_graphs_[m][r] = nullptr; }
+            if (verify_graph_execs_[m][r])   { cudaGraphExecDestroy(verify_graph_execs_[m][r]);   verify_graph_execs_[m][r] = nullptr; }
+            if (verify_graphs_[m][r])        { cudaGraphDestroy(verify_graphs_[m][r]);            verify_graphs_[m][r] = nullptr; }
+            if (verify_graph_execs_b_[m][r]) { cudaGraphExecDestroy(verify_graph_execs_b_[m][r]); verify_graph_execs_b_[m][r] = nullptr; }
+            if (verify_graphs_b_[m][r])      { cudaGraphDestroy(verify_graphs_b_[m][r]);          verify_graphs_b_[m][r] = nullptr; }
         }
         for (int m = 1; m <= 7; ++m) {
             if (dfly_graph_execs_[m][r]) { cudaGraphExecDestroy(dfly_graph_execs_[m][r]); dfly_graph_execs_[m][r] = nullptr; }
@@ -1033,8 +1037,10 @@ Hy41Tp4Runner::~Hy41Tp4Runner() {
             if (dfly_batch_graphs_[b][r])      { cudaGraphDestroy(dfly_batch_graphs_[b][r]);          dfly_batch_graphs_[b][r] = nullptr; }
         }
         for (int b = 1; b <= 32; ++b) {
-            if (batch_graph_execs_[b][r]) { cudaGraphExecDestroy(batch_graph_execs_[b][r]); batch_graph_execs_[b][r] = nullptr; }
-            if (batch_graphs_[b][r])      { cudaGraphDestroy(batch_graphs_[b][r]);          batch_graphs_[b][r] = nullptr; }
+            if (batch_graph_execs_[b][r])   { cudaGraphExecDestroy(batch_graph_execs_[b][r]);   batch_graph_execs_[b][r] = nullptr; }
+            if (batch_graphs_[b][r])        { cudaGraphDestroy(batch_graphs_[b][r]);            batch_graphs_[b][r] = nullptr; }
+            if (batch_graph_execs_b_[b][r]) { cudaGraphExecDestroy(batch_graph_execs_b_[b][r]); batch_graph_execs_b_[b][r] = nullptr; }
+            if (batch_graphs_b_[b][r])      { cudaGraphDestroy(batch_graphs_b_[b][r]);          batch_graphs_b_[b][r] = nullptr; }
         }
         if (d_dsa_idx_scratch_[r])   { cudaFree(d_dsa_idx_scratch_[r]);   d_dsa_idx_scratch_[r] = nullptr; }
         if (d_kv_layer_ptrs_[r])     { cudaFree(d_kv_layer_ptrs_[r]);     d_kv_layer_ptrs_[r] = nullptr; }
@@ -1310,6 +1316,14 @@ Status Hy41Tp4Runner::load_model(const std::string& model_dir,
     if (!st) return st;
     st = tokenizer_.load_from_json(model_dir + "/tokenizer.json");
     if (!st) return st;
+    {
+        const size_t vsz = tokenizer_.vocab_size();
+        std::vector<std::string> pieces(vsz);
+        for (size_t id = 0; id < vsz; ++id) {
+            pieces[id] = tokenizer_.decode_token(static_cast<int32_t>(id));
+        }
+        SpecMemDrafter::init_vocab_syntax(pieces);
+    }
     st = loader_.open_safetensors_dir(model_dir);
     if (!st) return st;
 

@@ -620,12 +620,15 @@ private:
     void record_solo_tokens(int32_t start_pos, const int32_t* toks, int32_t n);
     int32_t get_solo_token(int32_t pos) const;
     void fill_engram_small_cpu(const int32_t* tok_curr, const int32_t* tok_prev1,
-                               const int32_t* tok_prev2, int32_t M);
+                               const int32_t* tok_prev2, int32_t M,
+                               int32_t ei_begin = 0, int32_t ei_end = 4);
     void prepare_engram_single(int32_t tok_curr, int32_t pos);
-    void prepare_engram_block(const int32_t* toks, int32_t M, int32_t start_pos);
+    void prepare_engram_block(const int32_t* toks, int32_t M, int32_t start_pos,
+                              int32_t ei_begin = 0, int32_t ei_end = 4);
     void prepare_engram_batch(int32_t B, const int32_t* toks, const int32_t* pos_B,
                               const std::vector<int32_t>* const* hists_opt,
-                              const int32_t* slot_B = nullptr);
+                              const int32_t* slot_B = nullptr,
+                              int32_t ei_begin = 0, int32_t ei_end = 4);
     void compute_engram_prefill_cpu(int32_t ei, const int32_t* toks, int32_t M,
                                     int32_t prev1, int32_t prev2,
                                     std::vector<half>& out_emb, std::vector<uint8_t>& out_mask) const;
@@ -647,7 +650,8 @@ private:
         float                 root_p0 = 0.0f;
     };
     void prepare_engram_root_slot0(int32_t tok_curr, int32_t pos);
-    void prepare_engram_tree(const SpecTree& tree, int32_t start_pos);
+    void prepare_engram_tree(const SpecTree& tree, int32_t start_pos,
+                             int32_t ei_begin = 0, int32_t ei_end = 4);
     void propose_dfly_tree_tp4(int32_t anchor_tok, int32_t anchor_pos, int32_t max_nodes,
                                int32_t fuse_mode, float temperature, uint64_t seed,
                                const std::vector<int32_t>& mem_branch,
@@ -682,9 +686,14 @@ private:
     void verify_block_tc_tp4(const std::vector<int32_t>& block_tokens, int32_t start_pos,
                              float temperature, uint64_t seed,
                              std::vector<int32_t>& out_target_tokens);
-    void record_verify_step_on_rank(int32_t r, int32_t M);
+    static constexpr int32_t kEngramSegSplitLayer = 11; // SegA=[0..10] (ei=0), SegB=[11..41+Head] (ei=1..3 overlapped!)
+    void record_verify_step_on_rank(int32_t r, int32_t M,
+                                    int32_t l_begin = 0, int32_t l_end = 42,
+                                    bool do_embed = true, bool do_head = true);
     Status capture_verify_graphs(int32_t M);
-    void record_batch_step_on_rank(int32_t r, int32_t B);
+    void record_batch_step_on_rank(int32_t r, int32_t B,
+                                   int32_t l_begin = 0, int32_t l_end = 42,
+                                   bool do_embed = true, bool do_head = true);
     Status capture_batch_graphs(int32_t B);
     void step_batch_tp4(int32_t B, const int32_t* tok_ids, const int32_t* pos_B, const int32_t* slot_B,
                         float temperature, uint64_t seed, int32_t* out_next_toks,
@@ -822,7 +831,7 @@ private:
     static constexpr size_t  kMaxTier3Slots          = 12;
     static constexpr size_t  kMaxTier3UvaBytes       = 16ULL * 1024 * 1024 * 1024; // 16 GiB DDR4 long-prefix budget
     static constexpr int32_t kMaxTier3UvaTokens      = 393216;                     // Hybrid-INT8: up to 384K/slot!
-    static constexpr int32_t kInitUvaSeqLen          = 65536;   // 64K default startup UVA pool (3.6 GiB RAM)
+    static constexpr int32_t kInitUvaSeqLen          = 131072;  // 128K startup UVA pool (~7.2 GiB / 384 GiB RAM -> 0 cold 100K realloc stall!)
     static constexpr int32_t kMaxUvaSeqLen           = 1048576; // 1M native context (aligned to config.json!)
     static constexpr int32_t kBatchVramStride        = 1024;    // Slots 0..7 in GDDR6 VRAM (8 * 1024 = 8192)
     static constexpr int32_t kBatchUvaStride         = 4096;    // Slots 0..15 in NUMA UVA (16 * 4096 = 65536)
@@ -951,7 +960,8 @@ private:
     void save_tier3_prefix(const std::vector<int32_t>& tokens, const std::string& adp_key, int32_t next_tok);
     bool restore_tier3_prefix(const std::vector<int32_t>& ids, const std::string& adp_key,
                               int32_t& out_matched, int32_t& out_next_tok);
-    static bool detect_repetition_loop(const std::vector<int32_t>& gen, bool in_thinking = false, size_t phase_start = 0);
+    static bool detect_repetition_loop(const std::vector<int32_t>& gen, bool in_thinking = false,
+                                       size_t phase_start = 0, const BpeTokenizer* tok_opt = nullptr);
 
     static constexpr int32_t kRanks = 4;
 
@@ -1064,9 +1074,11 @@ private:
     cudaGraphExec_t top64_graph_execs_[kRanks] = {};
     bool            top64_graphs_captured_ = false;
 
-    // Resident Static CUDA Graphs per M in 1..16 for verify_block_tp4 (zero graph thrashing!)
+    // 2-Segment Resident Static CUDA Graphs per M in 1..16 (SegA=L0..10, SegB=L11..41+Head -> hides 75% CPU Engram!)
     cudaGraph_t     verify_graphs_[17][kRanks] = {};
     cudaGraphExec_t verify_graph_execs_[17][kRanks] = {};
+    cudaGraph_t     verify_graphs_b_[17][kRanks] = {};
+    cudaGraphExec_t verify_graph_execs_b_[17][kRanks] = {};
     bool            verify_graphs_captured_[17] = {};
     std::vector<int32_t> verify_graph_lru_;
     void evict_verify_graphs(int32_t keep_max = 0);
@@ -1093,9 +1105,11 @@ private:
     cudaGraphExec_t dfly_batch_graph_execs_[17][kRanks] = {};
     bool            dfly_batch_graphs_captured_[17] = {};
 
-    // Bounded LRU Static CUDA Graphs (max 4 active B in 1..32 + transient-tail guard!)
+    // 2-Segment Bounded LRU Static CUDA Graphs (SegA=L0..10, SegB=L11..41+Head -> hides 75% CPU Engram on C=8/16!)
     cudaGraph_t     batch_graphs_[33][kRanks] = {};
     cudaGraphExec_t batch_graph_execs_[33][kRanks] = {};
+    cudaGraph_t     batch_graphs_b_[33][kRanks] = {};
+    cudaGraphExec_t batch_graph_execs_b_[33][kRanks] = {};
     bool            batch_graphs_captured_[33] = {};
     int32_t         batch_seen_cnt_[33] = {};
     std::vector<int32_t> batch_graph_lru_;

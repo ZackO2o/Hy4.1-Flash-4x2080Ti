@@ -615,6 +615,10 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
                 return true;
             }
 
+            std::vector<std::string> resp_tool_defs;
+            parse_tools_array(body, resp_tool_defs);
+            const ToolParamTypes resp_tool_param_types = extract_tool_param_types(resp_tool_defs);
+
             std::string req_model = top_json_str(body, "model", "Hy4.1-flash-INT4");
             SamplingParams rsp = default_sp;
             bool has_mot = false;
@@ -624,7 +628,7 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
             float t = top_json_float(body, "temperature", default_sp.greedy ? 0.0f : default_sp.temperature);
             rsp.temperature = std::clamp(std::isfinite(t) ? t : 0.0f, 0.0f, 4.0f);
             rsp.greedy = (rsp.temperature <= 1e-5f);
-            rsp.suppress_tool_tags = true;
+            rsp.suppress_tool_tags = resp_tool_defs.empty();
             rsp.cancel_check = make_cancel_probe();
             // Optional text.format JSON Schema (fail-closed HTTP 400 on missing/invalid schema!)
             {
@@ -643,7 +647,7 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
 
             const int32_t req_unc = -1;
             auto sel = AdapterManager::parse_model_spec(req_model);
-            std::string formatted = TokenSampler::format_hy41_messages(msgs, false, {});
+            std::string formatted = TokenSampler::format_hy41_messages(msgs, false, resp_tool_defs);
             std::string reply;
             double tps = 0.0;
             Hy41Tp4Runner::GenerateOutcome oc{};
@@ -653,9 +657,18 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
                 out_body = make_openai_error_json(gst.message);
                 return true;
             }
-            std::string reasoning_str, content_str;
+            std::string reasoning_str, content_str, clean_content;
             split_hy41_thinking(reply, false, reasoning_str, content_str);
-            content_str = strip_hy41_tool_blocks(content_str, true);
+            std::vector<ToolCallItem> parsed_calls;
+            bool tc_truncated = false;
+            const bool has_calls = !resp_tool_defs.empty() &&
+                                   parse_hy41_tool_calls(content_str, clean_content, parsed_calls,
+                                                         &resp_tool_param_types, &tc_truncated, true);
+            if (has_calls) {
+                content_str = clean_content;
+            } else {
+                content_str = strip_hy41_tool_blocks(content_str, true);
+            }
 
             const int64_t now_ts = std::chrono::duration_cast<std::chrono::seconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count();
@@ -663,18 +676,48 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
                                     std::to_string(req_id_seq.fetch_add(1, std::memory_order_relaxed));
             const std::string rstatus = oc.hit_length ? "incomplete" : "completed";
 
-            msgs.push_back({"assistant", content_str, reasoning_str, "", {}});
+            msgs.push_back({"assistant", content_str, reasoning_str, "", parsed_calls});
             resp_store->put({rid, req_model, now_ts, content_str, reasoning_str, msgs, oc.prompt_tokens, oc.completion_tokens, rstatus});
             total_requests.fetch_add(1, std::memory_order_relaxed);
             total_prompt_tokens.fetch_add(static_cast<uint64_t>(std::max(0, oc.prompt_tokens)), std::memory_order_relaxed);
             total_completion_tokens.fetch_add(static_cast<uint64_t>(std::max(0, oc.completion_tokens)), std::memory_order_relaxed);
 
+            std::ostringstream out_arr;
+            out_arr << "[";
+            bool first_out = true;
+            if (!content_str.empty() || !has_calls) {
+                out_arr << "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\""
+                        << json_escape(content_str) << "\"}]}";
+                first_out = false;
+            }
+            for (const auto& tc : parsed_calls) {
+                if (!first_out) out_arr << ",";
+                out_arr << "{\"type\":\"function_call\",\"id\":\"fc_" << json_escape(tc.id)
+                        << "\",\"call_id\":\"" << json_escape(tc.id)
+                        << "\",\"name\":\"" << json_escape(tc.name)
+                        << "\",\"arguments\":\"" << json_escape(tc.arguments_json) << "\"}";
+                first_out = false;
+            }
+            out_arr << "]";
+
             if (top_json_bool(body, "stream", false)) {
                 out_streamed = true;
-                (void)emit("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"" +
-                           json_escape(content_str) + "\"}\n\n");
+                if (!content_str.empty()) {
+                    (void)emit("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"" +
+                               json_escape(content_str) + "\"}\n\n");
+                }
+                for (size_t ci = 0; ci < parsed_calls.size(); ++ci) {
+                    const auto& tc = parsed_calls[ci];
+                    (void)emit("event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":" +
+                               std::to_string(ci + (content_str.empty() ? 0 : 1)) +
+                               ",\"item\":{\"type\":\"function_call\",\"id\":\"fc_" + json_escape(tc.id) +
+                               "\",\"call_id\":\"" + json_escape(tc.id) +
+                               "\",\"name\":\"" + json_escape(tc.name) +
+                               "\",\"arguments\":\"" + json_escape(tc.arguments_json) + "\"}}\n\n");
+                }
                 (void)emit("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"" +
-                           rid + "\",\"status\":\"" + rstatus + "\",\"output_text\":\"" + json_escape(content_str) + "\"}}\n\n");
+                           rid + "\",\"status\":\"" + rstatus + "\",\"output_text\":\"" + json_escape(content_str) +
+                           "\",\"output\":" + out_arr.str() + "}}\n\n");
                 return true;
             }
 
@@ -682,8 +725,7 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
             oss << "{\"id\":\"" << rid << "\",\"object\":\"response\",\"created_at\":" << now_ts
                 << ",\"status\":\"" << rstatus << "\",\"model\":\"" << json_escape(req_model)
                 << "\",\"output_text\":\"" << json_escape(content_str)
-                << "\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\""
-                << json_escape(content_str) << "\"}]}],\"usage\":{\"input_tokens\":" << oc.prompt_tokens
+                << "\",\"output\":" << out_arr.str() << ",\"usage\":{\"input_tokens\":" << oc.prompt_tokens
                 << ",\"output_tokens\":" << oc.completion_tokens << ",\"total_tokens\":" << (oc.prompt_tokens + oc.completion_tokens) << "}}";
             out_code = 200;
             out_body = oss.str();

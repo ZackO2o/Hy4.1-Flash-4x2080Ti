@@ -481,7 +481,8 @@ ToolParamTypes extract_tool_param_types(const std::vector<std::string>& tool_def
         if (tname.empty()) continue;
         auto& pmap = reg[tname];
         size_t ps = 0, pe = 0;
-        if (!find_top_level_json_val(td, "parameters", ps, pe) || ps >= pe || td[ps] != '{') continue;
+        if ((!find_top_level_json_val(td, "parameters", ps, pe) || ps >= pe || td[ps] != '{') &&
+            (!find_top_level_json_val(td, "input_schema", ps, pe) || ps >= pe || td[ps] != '{')) continue;
         std::string params_obj = td.substr(ps, pe - ps);
         size_t prs = 0, pre = 0;
         if (!find_top_level_json_val(params_obj, "properties", prs, pre) || prs >= pre || params_obj[prs] != '{') continue;
@@ -535,6 +536,50 @@ enum class DriftedTagKind : uint8_t {
     DSML_CLOSE = 3,  // </|DSML|..., </｜DSML｜..., </ | DSML |..., </dsml:...
 };
 
+inline bool match_open_angle_at(const std::string& s, size_t i, size_t& adv) {
+    if (i < s.size() && s[i] == '<') { adv = 1; return true; }
+    if (i + 3 <= s.size() && s.compare(i, 3, "\xef\xbc\x9c") == 0) { // ＜ U+FF1C
+        adv = 3;
+        return true;
+    }
+    return false;
+}
+
+inline bool match_close_angle_at(const std::string& s, size_t i, size_t& adv) {
+    if (i < s.size() && s[i] == '>') { adv = 1; return true; }
+    if (i + 3 <= s.size() && s.compare(i, 3, "\xef\xbc\x9e") == 0) { // ＞ U+FF1E
+        adv = 3;
+        return true;
+    }
+    return false;
+}
+
+inline bool is_open_angle_partial_at_end(const std::string& s, size_t i) {
+    const size_t rem = s.size() - i;
+    const unsigned char c0 = static_cast<unsigned char>(s[i]);
+    if (rem == 1 && c0 == 0xEF) return true;
+    if (rem == 2 && c0 == 0xEF && static_cast<unsigned char>(s[i + 1]) == 0xBC) return true;
+    return false;
+}
+
+inline bool is_close_angle_partial_at_end(const std::string& s, size_t i) {
+    return is_open_angle_partial_at_end(s, i);
+}
+
+inline void skip_drifted_ws(const std::string& s, size_t& i) {
+    const size_t n = s.size();
+    for (int sp = 0; sp < 4 && i < n; ++sp) {
+        if (s[i] == ' ' || s[i] == '\t') { ++i; continue; }
+        if (i + 2 <= n && s.compare(i, 2, "\xc2\xa0") == 0) { i += 2; continue; } // NBSP U+00A0
+        if (i + 3 <= n && (s.compare(i, 3, "\xe3\x80\x80") == 0 || // 　 U+3000
+                           s.compare(i, 3, "\xe2\x96\x81") == 0)) { // ▁ U+2581
+            i += 3;
+            continue;
+        }
+        break;
+    }
+}
+
 inline bool match_pipe_at(const std::string& s, size_t i, size_t& adv) {
     if (i < s.size() && s[i] == '|') { adv = 1; return true; }
     if (i + 3 <= s.size() &&
@@ -570,14 +615,23 @@ inline bool eq_ci_ascii(const std::string& s, size_t pos, const char* lit, size_
     return true;
 }
 
-// Universal deterministic matcher for ALL spacing / halfwidth-pipe `|` / fullwidth-pipe `｜`
-// variants of `<|调用|>`, `<|DSML|`, `</|DSML|`, `<dsml:`, `</dsml:`.
+inline size_t find_next_open_angle(const std::string& s, size_t from) {
+    size_t a = s.find('<', from);
+    size_t b = s.find("\xef\xbc\x9c", from);
+    if (a == std::string::npos) return b;
+    if (b == std::string::npos) return a;
+    return (a < b) ? a : b;
+}
+
+// Universal deterministic matcher for ALL spacing / halfwidth-or-fullwidth angle (`<`/`＜`, `>`/`＞`) /
+// halfwidth-or-fullwidth pipe (`|`/`｜`/`│`/`∣`) variants of `<|调用|>`, `<|DSML|`, `</|DSML|`, `<dsml:`, `</dsml:`.
 bool match_drifted_tag_at(const std::string& s, size_t pos, size_t& out_len, DriftedTagKind& out_kind) {
     out_len = 0;
     out_kind = DriftedTagKind::NONE;
     const size_t n = s.size();
-    if (pos >= n || s[pos] != '<') return false;
-    size_t i = pos + 1;
+    size_t aadv = 0;
+    if (!match_open_angle_at(s, pos, aadv)) return false;
+    size_t i = pos + aadv;
     bool is_close = false;
     if (i < n && s[i] == '/') { is_close = true; ++i; }
 
@@ -588,23 +642,23 @@ bool match_drifted_tag_at(const std::string& s, size_t pos, size_t& out_len, Dri
         return true;
     }
 
-    // Optional 0..3 spaces + pipe (`|` or `｜`) + optional 0..3 spaces
-    for (int sp = 0; sp < 3 && i < n && (s[i] == ' ' || s[i] == '\t'); ++sp) ++i;
+    skip_drifted_ws(s, i);
     size_t padv = 0;
     if (!match_pipe_at(s, i, padv)) return false;
     i += padv;
-    for (int sp = 0; sp < 3 && i < n && (s[i] == ' ' || s[i] == '\t'); ++sp) ++i;
+    skip_drifted_ws(s, i);
 
-    // Keyword 1: `调用` (6 UTF-8 bytes) -> optional spaces + closing pipe + optional spaces + `>`
+    // Keyword 1: `调用` (6 UTF-8 bytes) -> optional spaces + closing pipe + optional spaces + `>`/`＞`
     if (!is_close && i + 6 <= n && s.compare(i, 6, "\xe8\xb0\x83\xe7\x94\xa8") == 0) {
         i += 6;
-        for (int sp = 0; sp < 3 && i < n && (s[i] == ' ' || s[i] == '\t'); ++sp) ++i;
+        skip_drifted_ws(s, i);
         size_t padv2 = 0;
         if (!match_pipe_at(s, i, padv2)) return false;
         i += padv2;
-        for (int sp = 0; sp < 3 && i < n && (s[i] == ' ' || s[i] == '\t'); ++sp) ++i;
-        if (i >= n || s[i] != '>') return false;
-        ++i;
+        skip_drifted_ws(s, i);
+        size_t cadv = 0;
+        if (!match_close_angle_at(s, i, cadv)) return false;
+        i += cadv;
         out_len = i - pos;
         out_kind = DriftedTagKind::CALL_OPEN;
         return true;
@@ -613,7 +667,7 @@ bool match_drifted_tag_at(const std::string& s, size_t pos, size_t& out_len, Dri
     // Keyword 2: `DSML` (case-insensitive) -> optional spaces + closing pipe (`|` or `｜`)
     if (eq_ci_ascii(s, i, "dsml", 4)) {
         i += 4;
-        for (int sp = 0; sp < 3 && i < n && (s[i] == ' ' || s[i] == '\t'); ++sp) ++i;
+        skip_drifted_ws(s, i);
         size_t padv2 = 0;
         if (!match_pipe_at(s, i, padv2)) return false;
         i += padv2;
@@ -626,11 +680,14 @@ bool match_drifted_tag_at(const std::string& s, size_t pos, size_t& out_len, Dri
 }
 
 // Exact proper-prefix predicate for SSE streaming holdback: returns true iff `s[pos..end)`
-// can still extend into ANY drifted `<|调用|>` or `<|DSML|` marker (0 latency on normal prose!).
+// can still extend into ANY drifted `<|调用|>` / `＜｜调用｜＞` / `<|DSML|` marker (0 latency on normal prose!).
 bool is_drifted_tag_prefix_at(const std::string& s, size_t pos) {
     const size_t n = s.size();
-    if (pos >= n || s[pos] != '<') return false;
-    size_t i = pos + 1;
+    if (pos >= n) return false;
+    if (is_open_angle_partial_at_end(s, pos)) return true;
+    size_t aadv = 0;
+    if (!match_open_angle_at(s, pos, aadv)) return false;
+    size_t i = pos + aadv;
     if (i == n) return true;
     bool is_close = false;
     if (s[i] == '/') { is_close = true; ++i; if (i == n) return true; }
@@ -641,31 +698,31 @@ bool is_drifted_tag_prefix_at(const std::string& s, size_t pos) {
         if (rem < 5 && eq_ci_ascii(s, i, "dsml:", rem)) return true;
     }
 
-    for (int sp = 0; sp < 3 && i < n && (s[i] == ' ' || s[i] == '\t'); ++sp) ++i;
+    skip_drifted_ws(s, i);
     if (i == n) return true;
     if (is_pipe_partial_at_end(s, i)) return true;
     size_t padv = 0;
     if (!match_pipe_at(s, i, padv)) return false;
     i += padv;
     if (i == n) return true;
-    for (int sp = 0; sp < 3 && i < n && (s[i] == ' ' || s[i] == '\t'); ++sp) ++i;
+    skip_drifted_ws(s, i);
     if (i == n) return true;
 
     const size_t rem = n - i;
-    // Proper prefix of `调用` (6 UTF-8 bytes) or full `调用` awaiting closing pipe / `>`
+    // Proper prefix of `调用` (6 UTF-8 bytes) or full `调用` awaiting closing pipe / `>`/`＞`
     if (!is_close) {
         static const char kCallUtf8[] = "\xe8\xb0\x83\xe7\x94\xa8";
         if (rem < 6) {
             if (s.compare(i, rem, kCallUtf8, rem) == 0) return true;
         } else if (s.compare(i, 6, kCallUtf8, 6) == 0) {
             size_t j = i + 6;
-            for (int sp = 0; sp < 3 && j < n && (s[j] == ' ' || s[j] == '\t'); ++sp) ++j;
+            skip_drifted_ws(s, j);
             if (j == n || is_pipe_partial_at_end(s, j)) return true;
             size_t padv2 = 0;
             if (match_pipe_at(s, j, padv2)) {
                 j += padv2;
-                for (int sp = 0; sp < 3 && j < n && (s[j] == ' ' || s[j] == '\t'); ++sp) ++j;
-                if (j == n) return true;
+                skip_drifted_ws(s, j);
+                if (j == n || is_close_angle_partial_at_end(s, j)) return true;
             }
         }
     }
@@ -674,7 +731,7 @@ bool is_drifted_tag_prefix_at(const std::string& s, size_t pos) {
         if (eq_ci_ascii(s, i, "dsml", rem)) return true;
     } else if (eq_ci_ascii(s, i, "dsml", 4)) {
         size_t j = i + 4;
-        for (int sp = 0; sp < 3 && j < n && (s[j] == ' ' || s[j] == '\t'); ++sp) ++j;
+        skip_drifted_ws(s, j);
         if (j == n || is_pipe_partial_at_end(s, j)) return true;
     }
     return false;
@@ -711,8 +768,8 @@ size_t find_tool_tag_start(const std::string& s, size_t* out_match_len, bool inc
     if (include_generic_xml) {
         scan(kGenericXmlToolMarkers, sizeof(kGenericXmlToolMarkers) / sizeof(kGenericXmlToolMarkers[0]));
     }
-    // Universal scan for ALL drifted `<|调用|>` / `<|DSML|` / `</|DSML|` / `<dsml:` variants
-    for (size_t pos = s.find('<'); pos != std::string::npos; pos = s.find('<', pos + 1)) {
+    // Universal scan for ALL drifted `<|调用|>` / `＜｜调用｜＞` / `<|DSML|` / `</|DSML|` / `<dsml:` variants
+    for (size_t pos = find_next_open_angle(s, 0); pos != std::string::npos; pos = find_next_open_angle(s, pos + 1)) {
         if (best != std::string::npos && pos >= best) break;
         size_t mlen = 0;
         DriftedTagKind kind = DriftedTagKind::NONE;
@@ -730,22 +787,25 @@ size_t find_tool_tag_start(const std::string& s, size_t* out_match_len, bool inc
 // (or `s.size()` if no tail prefix matches), enabling zero-leak SSE holdback with 0 latency on normal prose.
 size_t tool_tag_prefix_holdback_pos(const std::string& s, bool include_generic_xml) {
     if (s.empty()) return 0;
-    constexpr size_t kMaxMarkerLen = 36;
+    constexpr size_t kMaxMarkerLen = 40;
     const size_t scan_from = (s.size() > kMaxMarkerLen) ? (s.size() - kMaxMarkerLen) : 0;
     for (size_t i = scan_from; i < s.size(); ++i) {
-        if (s[i] != '<') continue;
-        const size_t rem = s.size() - i;
-        for (const char* m : kToolOpenMarkers) {
-            const size_t mlen = std::strlen(m);
-            if (rem < mlen && s.compare(i, rem, m, rem) == 0) {
-                return i;
-            }
-        }
-        if (include_generic_xml) {
-            for (const char* m : kGenericXmlToolMarkers) {
+        const unsigned char uc = static_cast<unsigned char>(s[i]);
+        if (uc != '<' && uc != 0xEF) continue;
+        if (uc == '<') {
+            const size_t rem = s.size() - i;
+            for (const char* m : kToolOpenMarkers) {
                 const size_t mlen = std::strlen(m);
                 if (rem < mlen && s.compare(i, rem, m, rem) == 0) {
                     return i;
+                }
+            }
+            if (include_generic_xml) {
+                for (const char* m : kGenericXmlToolMarkers) {
+                    const size_t mlen = std::strlen(m);
+                    if (rem < mlen && s.compare(i, rem, m, rem) == 0) {
+                        return i;
+                    }
                 }
             }
         }
@@ -1510,15 +1570,22 @@ bool repair_drifted_json_tool_call_obj(const std::string& slice,
 
         if (idx > 0) oss << ",";
         oss << "\"" << json_escape(anchors[idx].name) << "\":";
-        // Repair drifted stray closing `}` appended right after a string value (e.g. `"command":"...""},"description":...`)
-        if (anchors[idx].type == "string" && raw_val.size() >= 3 && raw_val.front() == '"' &&
-            raw_val.back() == '}' && raw_val[raw_val.size() - 2] == '"') {
-            raw_val.pop_back();
-            if (raw_val.size() >= 3 && raw_val[raw_val.size() - 2] == '"') {
-                // Collapse stray doubled closing quote (`""}` -> `"`) when quote count is odd
+        // Repair drifted stray closing `}` or doubled/tripled quotes appended right after a string value
+        // (e.g. `"command":"...""},"description":...` or `"command":"...""","description":...`)
+        if (anchors[idx].type == "string" && raw_val.size() >= 3 && raw_val.front() == '"') {
+            if (raw_val.back() == '}' && raw_val[raw_val.size() - 2] == '"') {
+                raw_val.pop_back();
+            }
+            while (raw_val.size() >= 3 && raw_val.back() == '"' && raw_val[raw_val.size() - 2] == '"') {
                 size_t qcnt = 0;
-                for (char ch : raw_val) if (ch == '"') ++qcnt;
-                if (qcnt & 1U) raw_val.pop_back();
+                for (size_t qi = 0; qi < raw_val.size(); ++qi) {
+                    if (raw_val[qi] == '"' && (qi == 0 || raw_val[qi - 1] != '\\')) ++qcnt;
+                }
+                if ((qcnt & 1U) || (raw_val.size() >= 4 && raw_val[raw_val.size() - 3] == '"')) {
+                    raw_val.pop_back();
+                } else {
+                    break;
+                }
             }
         }
         const bool looks_quoted = (raw_val.size() >= 2 && raw_val.front() == '"' && raw_val.back() == '"');
@@ -1752,7 +1819,7 @@ bool parse_hy41_tool_calls(const std::string& content_in,
         while (pos < content_in.size()) {
             size_t hit = std::string::npos;
             size_t mlen = 0;
-            for (size_t scan = content_in.find('<', pos); scan != std::string::npos; scan = content_in.find('<', scan + 1)) {
+            for (size_t scan = find_next_open_angle(content_in, pos); scan != std::string::npos; scan = find_next_open_angle(content_in, scan + 1)) {
                 DriftedTagKind kind = DriftedTagKind::NONE;
                 size_t kl = 0;
                 if (match_drifted_tag_at(content_in, scan, kl, kind) && kind == DriftedTagKind::CALL_OPEN) {
@@ -1784,7 +1851,7 @@ bool parse_hy41_tool_calls(const std::string& content_in,
             if (!parsed_one) {
                 // Resilient declared-schema repair: slice up to next drifted tag (`<|DSML|`, `<|调用|>`) or end
                 size_t slice_end = content_in.size();
-                for (size_t scan = content_in.find('<', j + 1); scan != std::string::npos; scan = content_in.find('<', scan + 1)) {
+                for (size_t scan = find_next_open_angle(content_in, j + 1); scan != std::string::npos; scan = find_next_open_angle(content_in, scan + 1)) {
                     DriftedTagKind nk = DriftedTagKind::NONE;
                     size_t nkl = 0;
                     if (match_drifted_tag_at(content_in, scan, nkl, nk)) {
@@ -1818,7 +1885,7 @@ bool parse_hy41_tool_calls(const std::string& content_in,
     {
         auto find_dsml_tag = [](const std::string& s, bool want_close, const char* kw, size_t from, size_t& out_end) -> size_t {
             const size_t kw_len = std::strlen(kw);
-            for (size_t scan = s.find('<', from); scan != std::string::npos; scan = s.find('<', scan + 1)) {
+            for (size_t scan = find_next_open_angle(s, from); scan != std::string::npos; scan = find_next_open_angle(s, scan + 1)) {
                 DriftedTagKind k = DriftedTagKind::NONE;
                 size_t ml = 0;
                 if (!match_drifted_tag_at(s, scan, ml, k)) continue;
@@ -2012,14 +2079,19 @@ void split_hy41_thinking(const std::string& raw, bool enable_thinking,
                 out_reasoning.erase(p, tlen);
             }
         }
-        for (size_t pos = out_reasoning.find('<'); pos != std::string::npos; ) {
+        for (size_t pos = find_next_open_angle(out_reasoning, 0); pos != std::string::npos; ) {
             DriftedTagKind dk = DriftedTagKind::NONE;
             size_t dlen = 0;
             if (match_drifted_tag_at(out_reasoning, pos, dlen, dk)) {
-                out_reasoning.erase(pos, dlen);
-                pos = out_reasoning.find('<', pos);
+                size_t erase_len = dlen;
+                if (dk == DriftedTagKind::DSML_OPEN || dk == DriftedTagKind::DSML_CLOSE) {
+                    size_t gt = out_reasoning.find('>', pos + dlen);
+                    if (gt != std::string::npos && gt - pos <= 160) erase_len = (gt + 1) - pos;
+                }
+                out_reasoning.erase(pos, erase_len);
+                pos = find_next_open_angle(out_reasoning, pos);
             } else {
-                pos = out_reasoning.find('<', pos + 1);
+                pos = find_next_open_angle(out_reasoning, pos + 1);
             }
         }
     }
@@ -2247,9 +2319,9 @@ std::string strip_hy41_tool_blocks(const std::string& content_in, bool include_g
         "</arg_key:opensource>", "</arg_value:opensource>",
     };
     for (const char* sc : kStrayClosers) erase_literal(sc);
-    // Truncate any drifted DSML, mixed-width spacing, generic `<functions.`, or `<|调用|>` tail markup
+    // Truncate any drifted DSML, fullwidth `＜｜调用｜＞`, mixed-width spacing, generic `<functions.`, or `<|调用|>` tail markup
     size_t cut = std::string::npos;
-    for (size_t pos = out.find('<'); pos != std::string::npos; pos = out.find('<', pos + 1)) {
+    for (size_t pos = find_next_open_angle(out, 0); pos != std::string::npos; pos = find_next_open_angle(out, pos + 1)) {
         DriftedTagKind dk = DriftedTagKind::NONE;
         size_t dlen = 0;
         if (match_drifted_tag_at(out, pos, dlen, dk)) {

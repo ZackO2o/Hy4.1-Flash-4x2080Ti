@@ -425,7 +425,7 @@ __global__ void __launch_bounds__(128) sm75_dp4a_gate_up_swiglu_smallM_tpl(
     }
 }
 
-// 1: FP16 hc_fn (halves 33.03 MB -> 16.52 MB!) + 32-CTA SplitK=32 (2x SM occupancy across 84 calls/step!)
+// 1: FP16 hc_fn (192 KB fits 28x inside 5.5 MB L2 -> __ldg caches across all M blocks!) + 32-CTA SplitK=32!
 __global__ void __launch_bounds__(128) ihc_pre_stage1_multism_f16_kernel(
     const float* __restrict__ streams_M4D,
     const half*  __restrict__ hc_fn_f16_8x4D,
@@ -448,7 +448,7 @@ __global__ void __launch_bounds__(128) ihc_pre_stage1_multism_f16_kernel(
         sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sq))));
         const int g4 = start4 + tid;
         #define ACC_FN4_F16(IDX, ACC) do { \
-            uint2 pk = __ldcs(&reinterpret_cast<const uint2*>(hc_fn_f16_8x4D + static_cast<size_t>(IDX) * total)[g4]); \
+            uint2 pk = __ldg(&reinterpret_cast<const uint2*>(hc_fn_f16_8x4D + static_cast<size_t>(IDX) * total)[g4]); \
             const half2* h2 = reinterpret_cast<const half2*>(&pk); \
             float2 fa = __half22float2(h2[0]), fb = __half22float2(h2[1]); \
             ACC = fmaf(v.x, fa.x, fmaf(v.y, fa.y, fmaf(v.z, fb.x, fmaf(v.w, fb.y, ACC)))); \
@@ -3533,10 +3533,10 @@ void launch_sm75_dp4a_gemm_smallM(
     int32_t mode, bool accumulate, cudaStream_t stream) {
     // Native SM75 INT8 Tensor Core mma.m8n8k16!
     //   - M = 9..32: single-pass 16-row TC (2x weight reuse across lo/hi m8 tiles)
-    //   - M = tc_min..8 (default 9 = __dp4a wins at M<=8 on SM75, env HUATENG_TC_SMALLM_MIN):
+    //   - M = tc_min..8 (default 6 = TC wins on M=6,7,8 vs scalar __dp4a, env HUATENG_TC_SMALLM_MIN):
     static const int32_t s_tc_min = []() {
         const char* e = std::getenv("HUATENG_TC_SMALLM_MIN");
-        return e ? std::atoi(e) : 9;
+        return e ? std::atoi(e) : 6;
     }();
     if (M > 8 && (K & 127) == 0) {
         int tc_blocks = (N + 31) / 32;
@@ -5872,6 +5872,130 @@ __global__ void __launch_bounds__(256) mla_decode_step2_multiseq_kernel(
     dst[tid + 256] = out1 * inv_l;
 }
 
+// 4-Head Shared-KV Multiseq MLA Attention (B >= 5):
+//   Cooperatively loads 2 KV rows (2 x 1,152 B = 2.3 KB SMEM) and shares them across 4 heads x 2 k-splits
+//   (8 warps = 256 threads/CTA, 10.5 KB SMEM) -> 4.0x LESS KV cache HBM/L2 traffic on B=8 & B=16!
+__global__ void __launch_bounds__(256) mla_decode_step2_multiseq_4h_kernel(
+    const half* __restrict__ q_all_BH256,
+    const float* __restrict__ q_lat_BH512,
+    const half* __restrict__ kv_pool_576,
+    const float* __restrict__ sink_param_H,
+    float* __restrict__ c_out_BH512,
+    int32_t B, int32_t H_loc,
+    const int32_t* __restrict__ d_pos_B,
+    const int32_t* __restrict__ d_slot_B,
+    int32_t slot_stride, bool is_swa, int32_t swa_window, float scale,
+    const half* __restrict__ kv_uva_opt,
+    const uint8_t* __restrict__ d_slot_in_uva_B,
+    const int32_t* __restrict__ d_vram_stride_opt,
+    int32_t uva_stride,
+    const int32_t* __restrict__ d_uva_stride_opt,
+    const half* __restrict__ draft_kv_tail_B576) {
+    const int h_grp    = blockIdx.x;
+    const int b        = blockIdx.y;
+    const int tid      = threadIdx.x; // 0..255
+    const int lane     = tid & 31;
+    const int warp     = tid >> 5;    // 0..7
+    const int h_in_cta = warp & 3;    // 0..3
+    const int k_split  = warp >> 2;   // 0 or 1
+    const int h        = h_grp * 4 + h_in_cta;
+
+    const int32_t qpos = d_pos_B[b];
+    const int32_t slot = d_slot_B[b];
+    const bool use_uva = (!is_swa && kv_uva_opt != nullptr && d_slot_in_uva_B != nullptr && d_slot_in_uva_B[b] != 0);
+    const int32_t eff_uva_stride = (d_uva_stride_opt && *d_uva_stride_opt > 0) ? *d_uva_stride_opt : uva_stride;
+    const int32_t eff_stride = use_uva ? eff_uva_stride
+        : ((!is_swa && d_vram_stride_opt && *d_vram_stride_opt > 0) ? *d_vram_stride_opt : slot_stride);
+    const half* kv_base = use_uva ? kv_uva_opt : kv_pool_576;
+    const size_t  slot_base = static_cast<size_t>(slot) * eff_stride;
+    const int32_t k_begin = is_swa ? max(0, qpos - swa_window + 1) : 0;
+    const int32_t k_end   = is_swa ? (qpos + 1) : min(qpos + 1, eff_stride);
+
+    const float* ql_base = q_lat_BH512 + (static_cast<size_t>(b) * H_loc + h) * 512 + lane * 16;
+    float ql[16];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float4 qv = reinterpret_cast<const float4*>(ql_base)[i];
+        ql[i * 4 + 0] = qv.x; ql[i * 4 + 1] = qv.y;
+        ql[i * 4 + 2] = qv.z; ql[i * 4 + 3] = qv.w;
+    }
+    const half2* qr2 = reinterpret_cast<const half2*>(q_all_BH256 + (static_cast<size_t>(b) * H_loc + h) * 256 + 192);
+    float2 qr = __half22float2(__ldg(&qr2[lane]));
+    qr.x *= scale; qr.y *= scale;
+
+    float co[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) co[i] = 0.0f;
+
+    float m_w = (k_split == 0 && sink_param_H) ? sink_param_H[h] : -1e30f;
+    float l_w = (k_split == 0 && sink_param_H) ? 1.0f : 0.0f;
+
+    __shared__ float s_m[8];
+    __shared__ float s_l[8];
+    __shared__ float s_co[4 * 512]; // 8,192 B (0 loop barriers, 4 heads share L1 cache on same SM!)
+
+    for (int kpos = k_begin + k_split; kpos < k_end; kpos += 2) {
+        const half* kv_row = (draft_kv_tail_B576 && kpos == qpos)
+            ? (draft_kv_tail_B576 + static_cast<size_t>(b) * 576)
+            : (kv_base + (slot_base + (is_swa ? (kpos % eff_stride) : kpos)) * 576);
+        const uint4* kv4 = reinterpret_cast<const uint4*>(kv_row);
+        uint4 kva = __ldg(&kv4[lane * 2]);
+        uint4 kvb = __ldg(&kv4[lane * 2 + 1]);
+        const half2* ha = reinterpret_cast<const half2*>(&kva);
+        const half2* hb = reinterpret_cast<const half2*>(&kvb);
+
+        float kvf[16];
+        float dot = 0.0f;
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            float2 fa = __half22float2(ha[p]);
+            kvf[p * 2] = fa.x; kvf[p * 2 + 1] = fa.y;
+            dot = fmaf(ql[p * 2], fa.x, fmaf(ql[p * 2 + 1], fa.y, dot));
+            float2 fb = __half22float2(hb[p]);
+            kvf[8 + p * 2] = fb.x; kvf[8 + p * 2 + 1] = fb.y;
+            dot = fmaf(ql[8 + p * 2], fb.x, fmaf(ql[8 + p * 2 + 1], fb.y, dot));
+        }
+        const half2* kr2 = reinterpret_cast<const half2*>(kv_row + 512);
+        float2 kr = __half22float2(__ldg(&kr2[lane]));
+        dot = fmaf(qr.x, kr.x, fmaf(qr.y, kr.y, dot));
+
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+        float new_m = fmaxf(m_w, dot);
+        float e_old = __expf(m_w - new_m);
+        float e_cur = __expf(dot - new_m);
+        l_w = l_w * e_old + e_cur;
+        m_w = new_m;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) co[i] = fmaf(co[i], e_old, e_cur * kvf[i]);
+    }
+
+    if (lane == 0) { s_m[warp] = m_w; s_l[warp] = l_w; }
+    if (k_split == 1) {
+        float* w_dst = s_co + h_in_cta * 512 + lane * 16;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) w_dst[i] = co[i];
+    }
+    __syncthreads();
+
+    if (k_split == 0) {
+        const float m0 = m_w, l0 = l_w;
+        const float m1 = s_m[h_in_cta + 4];
+        const float l1 = s_l[h_in_cta + 4];
+        const float gm = fmaxf(m0, m1);
+        const float w0 = (l0 > 0.0f) ? __expf(m0 - gm) : 0.0f;
+        const float w1 = (l1 > 0.0f) ? __expf(m1 - gm) : 0.0f;
+        const float gl = l0 * w0 + l1 * w1;
+        const float inv_l = (gl > 1e-12f) ? (1.0f / gl) : 0.0f;
+        const float* co1 = s_co + h_in_cta * 512 + lane * 16;
+        float* dst = c_out_BH512 + (static_cast<size_t>(b) * H_loc + h) * 512 + lane * 16;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            dst[i] = fmaf(w0, co[i], w1 * co1[i]) * inv_l;
+        }
+    }
+}
+
 void launch_multiseq_kv_norm_mrope_store(
     const float* kv_a_B576, const float* kv_a_norm_w, half* q_buf_BH256,
     int32_t B, int32_t num_q_heads, half* kv_pool_576,
@@ -5898,7 +6022,9 @@ void launch_sm75_mla_decode_multiseq(
     const half* kv_uva_opt, const uint8_t* d_slot_in_uva_B,
     const int32_t* d_vram_stride_opt, int32_t uva_stride,
     const int32_t* d_uva_stride_opt,
-    const half* draft_kv_tail_B576) {
+    const half* draft_kv_tail_B576,
+    const int8_t* linear_gate_i8_opt, const float* linear_gate_sc_opt,
+    const int8_t* x_i8_MK_opt, const float* x_sc_MG_opt, int32_t gate_K) {
     dim3 g1(512 / 8, H_loc, 1);
     for (int32_t b0 = 0; b0 < B; b0 += 16) {
         int32_t cb = (B - b0 > 16) ? 16 : (B - b0);
@@ -5907,18 +6033,39 @@ void launch_sm75_mla_decode_multiseq(
             w_knope_T_i8_H512x192, w_knope_T_sc_H512,
             q_lat_BH512_scratch + static_cast<size_t>(b0) * H_loc * 512, cb, H_loc, scale);
     }
-    dim3 g2(H_loc, B, 1);
-    mla_decode_step2_multiseq_kernel<<<g2, 256, 0, stream>>>(
-        q_all_BH256, q_lat_BH512_scratch, kv_pool_576, sink_param_H,
-        c_out_BH512_scratch, B, H_loc, d_pos_B, d_slot_B, slot_stride, is_swa, swa_window, scale,
-        kv_uva_opt, d_slot_in_uva_B, d_vram_stride_opt, uva_stride, d_uva_stride_opt, draft_kv_tail_B576);
+    if (B >= 5 && (H_loc & 3) == 0) {
+        dim3 g2(H_loc / 4, B, 1);
+        mla_decode_step2_multiseq_4h_kernel<<<g2, 256, 0, stream>>>(
+            q_all_BH256, q_lat_BH512_scratch, kv_pool_576, sink_param_H,
+            c_out_BH512_scratch, B, H_loc, d_pos_B, d_slot_B, slot_stride, is_swa, swa_window, scale,
+            kv_uva_opt, d_slot_in_uva_B, d_vram_stride_opt, uva_stride, d_uva_stride_opt, draft_kv_tail_B576);
+    } else {
+        dim3 g2(H_loc, B, 1);
+        mla_decode_step2_multiseq_kernel<<<g2, 256, 0, stream>>>(
+            q_all_BH256, q_lat_BH512_scratch, kv_pool_576, sink_param_H,
+            c_out_BH512_scratch, B, H_loc, d_pos_B, d_slot_B, slot_stride, is_swa, swa_window, scale,
+            kv_uva_opt, d_slot_in_uva_B, d_vram_stride_opt, uva_stride, d_uva_stride_opt, draft_kv_tail_B576);
+    }
     dim3 g3(256 / 4, H_loc, 1);
-    for (int32_t b0 = 0; b0 < B; b0 += 16) {
-        int32_t cb = (B - b0 > 16) ? 16 : (B - b0);
-        mla_verify_step3_wv_smallM_kernel<<<g3, 128, 0, stream>>>(
-            w_v_i8_H256x512, w_v_sc_H256,
-            c_out_BH512_scratch + static_cast<size_t>(b0) * H_loc * 512,
-            out_all_BH256 + static_cast<size_t>(b0) * H_loc * 256, cb, H_loc);
+    if (B >= 1 && B <= 8 && linear_gate_i8_opt && linear_gate_sc_opt && x_i8_MK_opt && x_sc_MG_opt && gate_K > 0) {
+        #define LMLAF_B(MS) mla_verify_step3_wv_lg_fused_smallM_tpl<MS><<<g3, 128, 0, stream>>>( \
+            w_v_i8_H256x512, w_v_sc_H256, c_out_BH512_scratch, linear_gate_i8_opt, linear_gate_sc_opt, \
+            x_i8_MK_opt, x_sc_MG_opt, out_all_BH256, H_loc, gate_K)
+        DISPATCH_SMALL_M(B, LMLAF_B)
+        #undef LMLAF_B
+    } else {
+        for (int32_t b0 = 0; b0 < B; b0 += 16) {
+            int32_t cb = (B - b0 > 16) ? 16 : (B - b0);
+            mla_verify_step3_wv_smallM_kernel<<<g3, 128, 0, stream>>>(
+                w_v_i8_H256x512, w_v_sc_H256,
+                c_out_BH512_scratch + static_cast<size_t>(b0) * H_loc * 512,
+                out_all_BH256 + static_cast<size_t>(b0) * H_loc * 256, cb, H_loc);
+        }
+        if (linear_gate_i8_opt && linear_gate_sc_opt && x_i8_MK_opt && x_sc_MG_opt && gate_K > 0) {
+            launch_sm75_dp4a_gemm_smallM(
+                linear_gate_i8_opt, linear_gate_sc_opt, x_i8_MK_opt, x_sc_MG_opt,
+                nullptr, out_all_BH256, B, H_loc * 256, gate_K, 2, false, stream);
+        }
     }
 }
 
@@ -6140,13 +6287,13 @@ void launch_sm75_tp4_moe_verify_smallM(
     quant_fp16_g128_lane_packed_kernel<<<g_qm, 128, 0, stream>>>(
         ws.mid_compact, ws.mid_g128_packed, ws.mid_g128_sc, ws.mid_g128_sum8, max_u, mid_groups);
 
-    // 4. 2-Pass Zero-Atomic CSR Down for M>=3..10 & M>16;
-    //    6KB-SMEM single-pass m1_kernel for M=1..2 and M=11..16 (saves 41 launches + 16MB HBM on M=2!)
+    // 4. 2-Pass Zero-Atomic Deduplicated CSR Down for ALL M >= 3 (including M=11..16 where ws.dn_compact holds 512*1536!);
+    //    6KB-SMEM single-pass m1_kernel for M=1..2 (saves 41 launches + 16MB HBM on M=2!)
     static const int32_t s_csr_dn_min = []() {
         const char* e = std::getenv("HUATENG_MOE_CSR_DN_MIN");
         return e ? std::atoi(e) : 3;
     }();
-    if (((M >= s_csr_dn_min && M <= 10) || M > 16) && ws.dn_compact != nullptr) {
+    if (M >= s_csr_dn_min && ws.dn_compact != nullptr) {
         dim3 g_dn((dim + 15) / 16, max_u, 1);
         spec_moe_dn_w4a8_csr_noatomic_kernel<<<g_dn, 256, 0, stream>>>(
             vram_slab_base, bytes_per_shard, layer_slot_offset,
