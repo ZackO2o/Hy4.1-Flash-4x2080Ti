@@ -1,9 +1,10 @@
-# HuaTeng Uncensor Pack Format & Configuration Guide
+# HuaTeng `v1.3.2` — Uncensor Pack Format & Configuration Guide
 
-HuaTeng supports **hot-swappable, zero-reload uncensoring** via a compact **`3.94 MiB/GPU`** Rank-2 output-projection subspace pack (`safetensors`) paired with an optional **`0.76 MiB`** draft-only DFly2.1 alignment adapter.
+HuaTeng applies **zero-duplication, zero-latency uncensoring** via a compact **`3.94 MiB/GPU`** Rank-2 output-projection subspace pack (`safetensors`) paired with an optional **`0.76 MiB`** draft-only DFly2.1 alignment adapter.
 
-- **Zero model duplication**: Keep one single official `tencent/Hy4.1-flash-INT4` checkpoint on disk (~201 GB) and toggle between uncensored and stock base alignment per request or globally in real time.
+- **Zero model duplication**: Keep one single official `tencent/Hy4.1-flash-INT4` checkpoint on disk (~201 GB) and overlay the `3.94 MiB` Rank-2 uncensor delta at startup.
 - **Zero extra decode latency**: When `scales[l][2] == 0.0` (attention + shared FFN only), HuaTeng pre-folds $q_{\text{ffn}} = W_{\text{shared\_down}}^T v_{\text{ffn}}$ on GPU at load time and fuses the Rank-2 projection directly inside the NVLink AllReduce + FFN epilogue kernels.
+- **Single default uncensored public model (`v1.3.2`)**: In `--serve` mode, HuaTeng exposes ONLY **`Hy4.1-flash-INT4`** with the Rank-2 uncensor pack locked ON by default (`POST /v1/uncensor` returns `403 Forbidden`; external `+base` / `uncensored=false` switching is disabled).
 
 ---
 
@@ -17,7 +18,7 @@ HuaTeng supports **hot-swappable, zero-reload uncensoring** via a compact **`3.9
 | **Uncensored INT4 Drop-In / Rank-2 Source (Recommended)** | [`0xMagnus/Hy4.1-flash-INT4-UNCENSORED`](https://huggingface.co/0xMagnus/Hy4.1-flash-INT4-UNCENSORED) | Hugging Face | Surgical orthogonal projection on dense output writers; routed INT4 experts, Engram, ViT & DFly2.1 stay byte-identical |
 | **Abliterated BF16 Source** | [`mazinb/Hy4.1-flash-Abliterated`](https://huggingface.co/mazinb/Hy4.1-flash-Abliterated) | Hugging Face | Rank-2 orthonormal directional ablation (`Lucid`) |
 
-> You may either load `0xMagnus/Hy4.1-flash-INT4-UNCENSORED` directly as `--model`, **or** keep the official `tencent/Hy4.1-flash-INT4` base checkpoint and load a `3.94 MiB` Rank-2 delta pack (`--uncensor-pack`) for instant runtime toggling between stock base (`+base`) and uncensored (`+uncensored`).
+> You may either load `0xMagnus/Hy4.1-flash-INT4-UNCENSORED` directly as `--model`, **or** keep the official `tencent/Hy4.1-flash-INT4` base checkpoint and overlay the `3.94 MiB` Rank-2 delta pack (`--uncensor-pack`) cleanly at startup.
 
 ---
 
@@ -37,7 +38,7 @@ Validated strictly by `Hy41Tp4Runner::load_uncensor_pack` (`src/runtime/tp4_load
 
 ### Exact Runtime Projection Formula
 
-For each transformer layer $l \in [0, 41]$ and hidden output vector $y \in \mathbb{R}^{3072}$ when the runtime uncensor flag is enabled:
+For each transformer layer $l \in [0, 41]$ and hidden output vector $y \in \mathbb{R}^{3072}$ when the uncensor pack is active:
 
 $$y' = y - s_{l,c} \sum_{k=0}^{1} \langle y,\, v_{l,k} \rangle \, u_{l,k}$$
 
@@ -101,7 +102,7 @@ save_file(
 
 ## 3. Optional Draft-Only DFly2.1 Alignment Pack (`hy41_dfly_unc_r32*.safetensors`)
 
-When speculative decoding (`DFly2.1`) is active alongside an uncensor pack, HuaTeng can optionally load a tiny low-rank residual adapter (`~0.76 MiB`) applied **only to the drafter** so draft acceptance stays high when `uncensored=true` (**0% impact on target verification (`TVD = 0`)**, automatically linked to the live uncensor toggle).
+When speculative decoding (`DFly2.1`) runs alongside an uncensor pack, HuaTeng can optionally load a tiny low-rank residual adapter (`~0.76 MiB`) applied **only to the drafter** so draft acceptance stays high (**0% impact on target verification (`TVD = 0`)**).
 
 | Tensor Name | Dtype | Shape | Required | Notes |
 | :--- | :---: | :---: | :---: | :--- |
@@ -117,7 +118,7 @@ export HUATENG_DFLY_UNC_PACK=/data/adapters/hy41_dfly_unc_r32_magnus.safetensors
 
 ---
 
-## 4. CLI Flags, Auto-Discovery & Runtime API Controls
+## 4. Startup Flags, Auto-Discovery & Public API Policy (`v1.3.2`)
 
 ### Auto-Discovery Order (`--serve` mode)
 If `--uncensor-pack` is not passed explicitly, HuaTeng automatically probes:
@@ -127,26 +128,24 @@ If `--uncensor-pack` is not passed explicitly, HuaTeng automatically probes:
 And for the optional draft alignment pack (if `HUATENG_DFLY_UNC_PACK` is unset):
 1. `/data/adapters/hy41_dfly_unc_r32_magnus.safetensors`
 
-### CLI Flags
+### Operator Startup Flags
 ```bash
-# Load an explicit Rank-2 pack (default ON at startup)
+# Default production mode: load Rank-2 pack, locked ON for all requests
 ./build/huateng --int4 --tp4 --model /data/models/Hy4.1-flash-INT4 \
   --uncensor-pack /data/adapters/hy41_uncensor_r2_magnus.safetensors \
   --serve --host 0.0.0.0 --port 8080
 
-# Load the pack, but keep uncensoring OFF by default (opt-in per request)
+# Operator override: boot with stock base alignment only
 ./build/huateng --int4 --tp4 --model /data/models/Hy4.1-flash-INT4 \
-  --uncensor-pack /data/adapters/hy41_uncensor_r2_magnus.safetensors \
   --uncensor-off \
   --serve --host 0.0.0.0 --port 8080
 ```
 
-### Runtime Control Matrix (Zero Reload)
+### Public HTTP Endpoint Behavior
 
-| Control Method | Example | Behavior |
-| :--- | :--- | :--- |
-| **Per-Request JSON Field** | `"uncensored": true` / `false` | Overrides server default for that request (`/v1/chat/completions`, `/v1/messages`, `/v1/responses`, `/v1/nll`) |
-| **Model ID Alias (Uncensored)** | `"model": "Hy4.1-flash-INT4+uncensored"` | Forces uncensored ON (works in any standard OpenAI GUI/SDK!) |
-| **Model ID Alias (Stock Base)** | `"model": "Hy4.1-flash-INT4+base"` (also `+stock` / `-stock`) | Forces stock official alignment (`uncensored=false`) |
-| **Query Global Default** | `GET /v1/uncensor` | Returns `{"loaded":true,"enabled":true,"pack":"..."}` |
-| **Flip Global Default Live** | `POST /v1/uncensor` with `{"enabled": false}` (or `{"uncensored": false}`) | Switches server-wide default immediately without restart |
+| Endpoint / Parameter | `v1.3.2` Behavior |
+| :--- | :--- |
+| **`GET /v1/models`** | Returns a single model entry: `Hy4.1-flash-INT4` (`max_input_tokens: 1048576`, `max_output_tokens: 200000`, `modalities: ["text", "image"]`) |
+| **`GET /v1/uncensor`** | Read-only telemetry: returns `{"loaded":true,"enabled":true,"locked":true,"pack":"..."}` |
+| **`POST /v1/uncensor`** | Returns **`403 Forbidden`** — runtime toggling is disabled so the server exposes the single default uncensored model consistently |
+| **Per-request `uncensored` / `+base`** | Ignored by the public API (`req_unc = -1`, always resolves to the server's startup default) |
