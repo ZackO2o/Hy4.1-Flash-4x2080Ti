@@ -110,18 +110,21 @@ void Hy41Tp4Runner::record_dfly_stage1_on_rank(int32_t r, int32_t M, bool use_lc
     const int32_t eff_v = use_hot ? df.hot_vocab_local : local_vocab_;
     const uint32_t* lm_i4 = use_hot ? df.hot_lm_head_i4   : d_lm_head_i4_[r];
     const half*     lm_s  = use_hot ? df.hot_lm_head_i4_s : d_lm_head_i4_s_[r];
+    // Stage-1 HeadScreen MUST compute all M rows so Slots 1..M-1 supply exact Y_base logits for LC-Head;
+    // Top-32 FP16/Cert-INT8 rescore only needs Slot 0 when use_lc=true (saves (M-1) rescore launches)!
     cuda_ops::launch_sm75_headscreen_stage1_only_smallM(
         lm_i4, lm_s, sp.normed_MD, sp.local_logits, sp.moe_ws,
         M, eff_v, D, stream);
-    // ~12 us Top-32 Exact Cert-INT8 / FP16 In-Place Rescore (eliminates INT4 prose argmax flips!)
+    const int32_t rescore_m = use_lc ? 1 : M;
+    // ~12 us Top-32 Exact Cert-INT8 / FP16 In-Place Rescore on Slot 0 (eliminates INT4 prose argmax flips!)
     if (use_hot && df.hot_lm_head_i8 && df.hot_lm_head_i8_sc) {
         cuda_ops::launch_sm75_dfly_rescore_top32(
             sp.local_logits, sp.normed_MD, df.hot_lm_head_i8, df.hot_lm_head_i8_sc, nullptr,
-            M, eff_v, D, stream);
+            rescore_m, eff_v, D, stream);
     } else if (!use_hot && d_lm_head_fp16_[r]) {
         cuda_ops::launch_sm75_dfly_rescore_top32(
             sp.local_logits, sp.normed_MD, nullptr, nullptr, d_lm_head_fp16_[r],
-            M, eff_v, D, stream);
+            rescore_m, eff_v, D, stream);
     }
 
     if (use_lc) {
@@ -696,7 +699,7 @@ void Hy41Tp4Runner::record_verify_step_on_rank(int32_t r, int32_t M,
             d_spec_state_[r]->tree_pos_off, d_spec_state_[r]->tree_mask, &d_spec_state_[r]->use_tree_mask,
             &d_spec_state_[r]->hot_kv_i8,
             w.linear_gate_i8, w.linear_gate_scales, sp.x_i8_MK, sp.x_sc_M, w.linear_gate_i8 ? D : 0,
-            is_swa ? nullptr : sp.mla_split_co, is_swa ? nullptr : sp.mla_split_ml);
+            sp.mla_split_co, sp.mla_split_ml);
 
         // o_proj via 480 GB/s __dp4a!
         cuda_ops::launch_quant_fp16_to_i8_smallM(sp.attn_out, sp.x_i8_MK, sp.x_sc_M, M, H_loc * 256, stream);
@@ -708,6 +711,7 @@ void Hy41Tp4Runner::record_verify_step_on_rank(int32_t r, int32_t M,
         if (w.is_moe) {
             pf_attn.ptr[0] = w.router_weight_fp16; pf_attn.bytes[0] = static_cast<size_t>(cfg_.n_routed_experts / 2) * D * sizeof(half);
             pf_attn.ptr[1] = w.routed_down_i8;     pf_attn.bytes[1] = static_cast<size_t>(cfg_.routed_expert_hidden_size / 2) * D;
+            pf_attn.ptr[2] = w.shared_gate_i8;     pf_attn.bytes[2] = static_cast<size_t>(inter_local) * D;
         } else {
             pf_attn.ptr[0] = w.dense_gate_i8;      pf_attn.bytes[0] = 4ULL * 1024 * 1024;
         }
@@ -1242,10 +1246,14 @@ void Hy41Tp4Runner::propose_dfly_tree_tp4(int32_t anchor_tok, int32_t anchor_pos
     out_tree.root_p0 = 0.5f;
 
     const int32_t cap = std::clamp(max_nodes, 2, 16);
-    // Ultra-Lean TP=4 W4A8 Stage-1 width (M=3 for Creative Prose allows 3-deep bursts at ~0 extra HBM!):
+    // Ultra-Lean TP=4 W4A8 Stage-1 width:
+    //   - p0 < 0.28 (flat T=0.7 prose): M=1 causal-exact Slot-0 only (-50% DFly cost)
+    //   - 0.28 <= p0 < 0.52 (CN/EN Prose): M=2 supplies Slot 0 + Slot 1 (a0->a1 collocations!)
+    //   - 0.52 <= p0 < 0.72: M=4; p0 >= 0.72 (Code/Refactor/JSON): M=6
     const int32_t M_stage1 = (dfly_gate_.seq_steps < 3) ? 5
-                           : ((dfly_gate_.p0_ema < 0.50) ? 3
-                           : ((dfly_gate_.p0_ema < 0.72) ? 4 : 6));
+                           : ((dfly_gate_.p0_ema < 0.28) ? 1
+                           : ((dfly_gate_.p0_ema < 0.52) ? 2
+                           : ((dfly_gate_.p0_ema < 0.72) ? 4 : 6)));
     h_spec_state_->tok_ids[0] = anchor_tok;
     for (int i = 1; i < M_stage1; ++i) h_spec_state_->tok_ids[i] = dfly_[0].mask_token_id;
     h_spec_state_->start_pos   = anchor_pos;
@@ -1433,13 +1441,16 @@ void Hy41Tp4Runner::propose_dfly_tree_tp4(int32_t anchor_tok, int32_t anchor_pos
     out_tree.root_p0 = p0;
 
     // Calibrated root Top-1 probability via online depth_bias[0] (adapts to Uncensor & T>0 automatically!).
-    // Probability conservation: when b0 < 0 shifts mass off Top-1 (p0 -> cp0), that mass spreads to siblings
-    // r0[1..3] rather than vanishing — never double-penalize p1/p2/p3 with b0!
+    // Strict probability conservation: when b0 < 0 shifts mass off an overconfident Top-1 (p0 -> cp0),
+    // redistribute that shifted mass proportionally onto siblings r0[1..3] so wide/sibling trees compete fairly!
     const double cp0 = dfly_gate_.calibrate_prob(p0, 0);
     const double rem_mass = std::max(0.0, 1.0 - cp0);
-    const double cp1 = std::min(static_cast<double>(p1), rem_mass);
-    const double cp2 = std::min(static_cast<double>(p2), std::max(0.0, rem_mass - cp1));
-    const double cp3 = std::min(static_cast<double>(p3), std::max(0.0, rem_mass - cp1 - cp2));
+    const double raw_tail = std::max(1.0 - static_cast<double>(p0), 1e-3);
+    const double mass_scale = (cp0 < static_cast<double>(p0))
+        ? std::clamp(rem_mass / raw_tail, 1.0, 2.2) : 1.0;
+    const double cp1 = std::min(static_cast<double>(p1) * mass_scale, rem_mass);
+    const double cp2 = std::min(static_cast<double>(p2) * mass_scale, std::max(0.0, rem_mass - cp1));
+    const double cp3 = std::min(static_cast<double>(p3) * mass_scale, std::max(0.0, rem_mass - cp1 - cp2));
 
     // 2. Exact Measured-Cost Width & EcoSpec Embedding-Cosine Sibling Selector (M in {2, 3, 4, 7})!
     //    - Fairly competes M=2, M=3 Sibling, M=3 Chain, M=4 (Balanced & 3-Root Fan), and M=7 Wide Prose Bush
@@ -1449,7 +1460,7 @@ void Hy41Tp4Runner::propose_dfly_tree_tp4(int32_t anchor_tok, int32_t anchor_pos
     const double v3 = dfly_gate_.estimate_verify_ms(3);
     const double v4 = dfly_gate_.estimate_verify_ms(4);
     const double v7 = dfly_gate_.estimate_verify_ms(7);
-    const double d0_ms  = std::clamp(dfly_gate_.draft_ms_ema * 0.72, 0.55, 1.80);
+    const double d0_ms  = std::clamp(dfly_gate_.draft_ms_ema * 0.78, 0.45, 1.60);
     const double lc1_ms = 0.14; // Graphed TP=4 Native INT4 LC (6.70 MB L2-resident!)
 
     if (cp0 < 0.56 || M_stage1 <= 3 || cap <= 4) {
@@ -1472,13 +1483,15 @@ void Hy41Tp4Runner::propose_dfly_tree_tp4(int32_t anchor_tok, int32_t anchor_pos
         const double rate4 = (M_stage1 >= 2 && cap >= 4 && (cp0 >= 0.30 || cp0 + cp1 >= 0.45))
             ? ((1.0 + cp0 * (1.0 + p_next_est) + cp1) / (d0_ms + lc1_ms + v4)) : 0.0;
 
-        // M=7 Wide Prose Bush (1 graphed M=2 LC + opt 1 M=1 LC): covers a0->a1/a1_alt/a2, b0->b1, c0, d0!
+        // M=7 Wide Prose Bush (works cleanly with M_stage1 >= 2 using 1 graphed M=2 LC!):
+        const double d3_bonus = (M_stage1 >= 3) ? (0.55 * p_next_est) : 0.0;
         const double exp7 = 1.0
-            + cp0 * (1.0 + p_next_est * (1.0 + 0.55 * p_next_est) + 0.22 * p_next_est)
+            + cp0 * (1.0 + p_next_est * (1.0 + d3_bonus) + 0.22 * p_next_est)
             + cp1 * (1.0 + 0.85 * p_next_est)
             + cp2 + 0.6 * cp3;
-        const double rate7 = (M_stage1 >= 3 && cap >= 7)
-            ? (exp7 / (d0_ms + 1.8 * lc1_ms + v7)) : 0.0;
+        const double lc_cost7 = (M_stage1 >= 3) ? (1.8 * lc1_ms) : (1.1 * lc1_ms);
+        const double rate7 = (M_stage1 >= 2 && cap >= 7)
+            ? (exp7 / (d0_ms + lc_cost7 + v7)) : 0.0;
 
         const double best_small = std::max(std::max(rate2, rate3_sib), std::max(std::max(rate3_ch, rate4), rate4_fan));
         // Marginal M=1 Bypass for flat high-entropy tokens (e.g. T=0.7 creative prose):
@@ -1494,7 +1507,7 @@ void Hy41Tp4Runner::propose_dfly_tree_tp4(int32_t anchor_tok, int32_t anchor_pos
                 return; // out_tree.toks.size() == 1 -> triggers exact graphed M=1 bypass!
             }
         }
-        if (best_small > rate7 || cap < 7 || M_stage1 < 3) {
+        if (best_small > rate7 || cap < 7 || M_stage1 < 2) {
             // Pick best ultra-light verify width M in {2, 3, 4} (0..1 Graphed LC call!)
             if (rate2 >= rate3_sib && rate2 >= rate3_ch && rate2 >= rate4 && rate2 >= rate4_fan && mem_branch.empty()) {
                 add_node(0, r0[0].second, 2);
@@ -1558,8 +1571,8 @@ void Hy41Tp4Runner::propose_dfly_tree_tp4(int32_t anchor_tok, int32_t anchor_pos
         std::vector<Cand> cands;
         cands.reserve(12);
         cands.push_back({0, r0[1].second, static_cast<float>(cp1)});
-        cands.push_back({1, r0[2].second, p2});
-        cands.push_back({2, r0[3].second, p3});
+        cands.push_back({1, r0[2].second, static_cast<float>(cp2)});
+        cands.push_back({2, r0[3].second, static_cast<float>(cp3)});
         if (has_r1) {
             cands.push_back({3, r1_a[0].second, static_cast<float>(cp0) * qa[0]});
             cands.push_back({4, r1_a[1].second, static_cast<float>(cp0) * qa[1]});
@@ -2069,7 +2082,7 @@ void Hy41Tp4Runner::warmup_decode_graphs() {
         const bool swap_lc     = (dfly_fuse_mode_ == 2 || dfly_fuse_mode_ == 4);
         const bool normed_h_lc = (dfly_fuse_mode_ == 3 || dfly_fuse_mode_ == 4);
         const bool use_conf    = dfly_[0].has_conf_head;
-        for (int32_t m : {3, 4, 5, 6}) {
+        for (int32_t m : {1, 2, 3, 4, 5, 6}) {
             if (!dfly_graphs_captured_[m]) (void)capture_dfly_graphs(m, use_lc);
         }
         if (use_lc && !dfly_lc_graphs_captured_) {
@@ -2078,7 +2091,7 @@ void Hy41Tp4Runner::warmup_decode_graphs() {
     }
     auto t1 = std::chrono::steady_clock::now();
     double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    std::printf("[HuaTeng B6] Pre-captured Verify{2,3,4,6,7} + DFly{3,4,5,6,LC} CUDA Graphs in %.0f ms (0 live stalls, max VRAM headroom!)\n", ms);
+    std::printf("[HuaTeng B6] Pre-captured Verify{2,3,4,6,7,10} + DFly{1,2,3,4,5,6,LC} CUDA Graphs in %.0f ms (0 live stalls, max VRAM headroom!)\n", ms);
     std::fflush(stdout);
 }
 
@@ -2134,14 +2147,23 @@ Status Hy41Tp4Runner::benchmark_spec_parity(const std::string& prompt, int32_t m
 
 double Hy41Tp4Runner::OnlineDflyGate::estimate_verify_ms(int32_t M) const {
     const int32_t m = std::clamp(M, 1, 16);
-    if (verify_seen[m]) return verify_ms_ema[m];
-    // Physically calibrated SM75 prior for fused M=2/3 & TC M=5..8 before first live observation!
     if (m == 1) return single_ms_ema;
-    if (verify_seen[7]) {
+    double est = 0.0;
+    if (verify_seen[m]) {
+        est = verify_ms_ema[m];
+    } else if (verify_seen[7]) {
         const double slope = std::max(0.5, (verify_ms_ema[7] - single_ms_ema) / 6.0);
-        return single_ms_ema + slope * static_cast<double>(m - 1);
+        est = single_ms_ema + slope * static_cast<double>(m - 1);
+    } else {
+        est = single_ms_ema + 1.15 * static_cast<double>(m - 1);
     }
-    return single_ms_ema + 1.15 * static_cast<double>(m - 1);
+    // Enforce physical monotonicity across widths so stale long-context EMAs can NEVER lock out M=3/M=4!
+    if (m == 3 && verify_seen[2] && verify_seen[4] && est >= verify_ms_ema[4] - 0.15) {
+        est = 0.5 * (verify_ms_ema[2] + verify_ms_ema[4]);
+    } else if (m == 4 && verify_seen[2] && verify_seen[7] && est >= verify_ms_ema[7] - 0.5) {
+        est = verify_ms_ema[2] + 0.40 * (verify_ms_ema[7] - verify_ms_ema[2]);
+    }
+    return est;
 }
 
 int32_t Hy41Tp4Runner::OnlineDflyGate::select_verify_depth(const std::vector<float>& raw_confs,
@@ -2209,7 +2231,8 @@ void Hy41Tp4Runner::OnlineDflyGate::observe_tree_step(int32_t M_tree, double roo
         draft_ms_ema = 0.85 * draft_ms_ema + 0.15 * draft_ms;
     }
     const int32_t m = std::clamp(M_tree, 1, 16);
-    if (verify_ms > 0.5 && verify_ms < 45.0) {
+    const double max_clean_ms = (m <= 4) ? 26.0 : 40.0;
+    if (verify_ms > 0.5 && verify_ms < max_clean_ms) {
         verify_ms_ema[m] = verify_seen[m] ? (0.85 * verify_ms_ema[m] + 0.15 * verify_ms) : verify_ms;
         verify_seen[m] = true;
     }
@@ -3355,7 +3378,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                 ++spec_steps;
                 spec_total_accepted += accepted;
                 const bool primary_hit = (win_path.size() >= 2 && win_path[1] == 1);
-                const bool clean_short_timing = (was_vgraph_hot && !hot_vram_active_ && pos < 2048);
+                const bool clean_short_timing = (was_vgraph_hot && !hot_vram_active_ && pos < 1024);
                 dfly_gate_.observe_tree_step(M_tree, tree.root_p0, primary_hit, accepted > 0,
                                              draft_ms, clean_short_timing ? verify_ms : 0.0);
 

@@ -534,6 +534,7 @@ enum class DriftedTagKind : uint8_t {
     CALL_OPEN = 1,   // <|调用|>, <｜调用｜>, < | 调用 | >, < ｜ 调用 ｜ >, etc.
     DSML_OPEN = 2,   // <|DSML|..., <｜DSML｜..., < | DSML |..., <dsml:...
     DSML_CLOSE = 3,  // </|DSML|..., </｜DSML｜..., </ | DSML |..., </dsml:...
+    CALL_CLOSE = 4,  // </|调用|>, </｜调用｜>, </ | 调用 | >, etc.
 };
 
 inline bool match_open_angle_at(const std::string& s, size_t i, size_t& adv) {
@@ -582,9 +583,14 @@ inline void skip_drifted_ws(const std::string& s, size_t& i) {
 
 inline bool match_pipe_at(const std::string& s, size_t i, size_t& adv) {
     if (i < s.size() && s[i] == '|') { adv = 1; return true; }
+    if (i + 2 <= s.size() && s.compare(i, 2, "\xc2\xa6") == 0) { // ¦ U+00A6
+        adv = 2;
+        return true;
+    }
     if (i + 3 <= s.size() &&
         (s.compare(i, 3, "\xef\xbd\x9c") == 0 || // ｜ U+FF5C
          s.compare(i, 3, "\xe2\x94\x82") == 0 || // │ U+2502
+         s.compare(i, 3, "\xe2\x94\x83") == 0 || // ┃ U+2503
          s.compare(i, 3, "\xe2\x88\xa3") == 0)) { // ∣ U+2223
         adv = 3;
         return true;
@@ -595,7 +601,7 @@ inline bool match_pipe_at(const std::string& s, size_t i, size_t& adv) {
 inline bool is_pipe_partial_at_end(const std::string& s, size_t i) {
     const size_t rem = s.size() - i;
     const unsigned char c0 = static_cast<unsigned char>(s[i]);
-    if (rem == 1 && (c0 == 0xEF || c0 == 0xE2)) return true;
+    if (rem == 1 && (c0 == 0xEF || c0 == 0xE2 || c0 == 0xC2)) return true;
     if (rem == 2) {
         const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
         if ((c0 == 0xEF && c1 == 0xBD) || (c0 == 0xE2 && (c1 == 0x94 || c1 == 0x88))) return true;
@@ -649,7 +655,7 @@ bool match_drifted_tag_at(const std::string& s, size_t pos, size_t& out_len, Dri
     skip_drifted_ws(s, i);
 
     // Keyword 1: `调用` (6 UTF-8 bytes) -> optional spaces + closing pipe + optional spaces + `>`/`＞`
-    if (!is_close && i + 6 <= n && s.compare(i, 6, "\xe8\xb0\x83\xe7\x94\xa8") == 0) {
+    if (i + 6 <= n && s.compare(i, 6, "\xe8\xb0\x83\xe7\x94\xa8") == 0) {
         i += 6;
         skip_drifted_ws(s, i);
         size_t padv2 = 0;
@@ -660,7 +666,7 @@ bool match_drifted_tag_at(const std::string& s, size_t pos, size_t& out_len, Dri
         if (!match_close_angle_at(s, i, cadv)) return false;
         i += cadv;
         out_len = i - pos;
-        out_kind = DriftedTagKind::CALL_OPEN;
+        out_kind = is_close ? DriftedTagKind::CALL_CLOSE : DriftedTagKind::CALL_OPEN;
         return true;
     }
 
@@ -689,8 +695,7 @@ bool is_drifted_tag_prefix_at(const std::string& s, size_t pos) {
     if (!match_open_angle_at(s, pos, aadv)) return false;
     size_t i = pos + aadv;
     if (i == n) return true;
-    bool is_close = false;
-    if (s[i] == '/') { is_close = true; ++i; if (i == n) return true; }
+    if (s[i] == '/') { ++i; if (i == n) return true; }
 
     // Prefix of `dsml:`
     {
@@ -710,7 +715,7 @@ bool is_drifted_tag_prefix_at(const std::string& s, size_t pos) {
 
     const size_t rem = n - i;
     // Proper prefix of `调用` (6 UTF-8 bytes) or full `调用` awaiting closing pipe / `>`/`＞`
-    if (!is_close) {
+    {
         static const char kCallUtf8[] = "\xe8\xb0\x83\xe7\x94\xa8";
         if (rem < 6) {
             if (s.compare(i, rem, kCallUtf8, rem) == 0) return true;
@@ -1543,6 +1548,51 @@ bool repair_drifted_json_tool_call_obj(const std::string& slice,
                 }
             }
             p += pat.size();
+        }
+    }
+    // Also discover undeclared/extra top-level JSON keys (e.g. partial schema omitting optional `timeoutMs`/`workdir`)
+    // matching strict boundary: (<value-end>) `,` ws `"<ident>"` ws `:` ws (<json-val-start>)
+    {
+        const size_t an = abody.size();
+        for (size_t p = 0; p + 4 < an; ++p) {
+            if (abody[p] != '"') continue;
+            size_t prev = p;
+            while (prev > 0 && (abody[prev - 1] == ' ' || abody[prev - 1] == '\t' || abody[prev - 1] == '\n' || abody[prev - 1] == '\r')) --prev;
+            if (prev > 0) {
+                if (abody[prev - 1] != ',') continue;
+                size_t bv = prev - 1;
+                while (bv > 0 && (abody[bv - 1] == ' ' || abody[bv - 1] == '\t' || abody[bv - 1] == '\n' || abody[bv - 1] == '\r')) --bv;
+                if (bv == 0) continue;
+                const char vc = abody[bv - 1];
+                const bool valid_val_end = (vc == '"' || vc == '}' || vc == ']' || (vc >= '0' && vc <= '9') || vc == 'e' || vc == 'l');
+                if (!valid_val_end) continue;
+            }
+            size_t ke = p + 1;
+            if (ke >= an || !(std::isalpha(static_cast<unsigned char>(abody[ke])) || abody[ke] == '_')) continue;
+            while (ke < an && (std::isalnum(static_cast<unsigned char>(abody[ke])) || abody[ke] == '_' || abody[ke] == '-')) ++ke;
+            const size_t klen = ke - (p + 1);
+            if (klen == 0 || klen > 64 || ke >= an || abody[ke] != '"') continue;
+            size_t q = ke + 1;
+            while (q < an && (abody[q] == ' ' || abody[q] == '\t' || abody[q] == '\n' || abody[q] == '\r')) ++q;
+            if (q >= an || abody[q] != ':') continue;
+            size_t vs = q + 1;
+            while (vs < an && (abody[vs] == ' ' || abody[vs] == '\t' || abody[vs] == '\n' || abody[vs] == '\r')) ++vs;
+            if (vs >= an) continue;
+            const char sc = abody[vs];
+            const bool valid_val_start = (sc == '"' || sc == '{' || sc == '[' || sc == '-' || (sc >= '0' && sc <= '9') || sc == 't' || sc == 'f' || sc == 'n');
+            if (!valid_val_start) continue;
+            std::string kname = abody.substr(p + 1, klen);
+            bool dup = false;
+            for (const auto& a : anchors) {
+                if (a.key_pos == p || a.name == kname) { dup = true; break; }
+            }
+            if (!dup) {
+                std::string ktype;
+                auto it = pmap.find(kname);
+                if (it != pmap.end()) ktype = it->second;
+                else if (sc == '"') ktype = "string";
+                anchors.push_back({p, q + 1, std::move(kname), std::move(ktype)});
+            }
         }
     }
     if (anchors.empty()) {

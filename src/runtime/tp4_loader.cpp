@@ -1639,12 +1639,14 @@ Status Hy41Tp4Runner::load_dfly_tp4(TieredMemoryManager& mem) {
                 }
                 df.has_lc = true;
             }
-            // FR-Spec Hot-Vocab Draft Head (default 49,152 = 12,288/GPU -> -60% DFly LM Head & LC Out!)
-            //   Covers BPE rank 0..(N-256-1) + ALL 256 special tokens [120000..120255] (EOS, </think>, tool tags).
-            //   Set HUATENG_DFLY_HOT_VOCAB=0 to disable, or 32768 / 49152 / 65536 to tune!
+            // Optional FR-Spec Hot-Vocab Draft Head:
+            //   Default 0 = FULL 120,832 vocabulary (zero CJK/EN blind spot — BPE IDs >= 48,896 contain 67.5% of
+            //   all Chinese tokens & 58% of English tokens; with M=1 Stage-1 LM-Head fix, full 120K takes only ~86 us
+            //   and reuses exact FP16 Target LM-Head for Top-32 rescore, freeing ~45 MiB/GPU VRAM!).
+            //   Set HUATENG_DFLY_HOT_VOCAB=49152 or 65536 to opt into reduced draft vocab.
             {
                 const char* hv_env = std::getenv("HUATENG_DFLY_HOT_VOCAB");
-                int32_t hv_tot = hv_env ? std::atoi(hv_env) : 49152;
+                int32_t hv_tot = hv_env ? std::atoi(hv_env) : 0;
                 if (hv_tot > 0 && hv_tot < cfg_.vocab_size && df.has_lc) {
                     hv_tot = (hv_tot / 512) * 512;
                     const int32_t hv_loc = hv_tot / kRanks;

@@ -361,7 +361,7 @@ int main(int argc, char** argv) {
                 auto uptime_s = std::chrono::duration_cast<std::chrono::seconds>(
                     std::chrono::steady_clock::now() - server_start_tp).count();
                 std::ostringstream oss;
-                oss << "{\"status\":\"ok\",\"engine\":\"HuaTeng\",\"version\":\"1.4.1\""
+                oss << "{\"status\":\"ok\",\"engine\":\"HuaTeng\",\"version\":\"1.5.0\""
                     << ",\"engram_63b\":" << (tp4.engram_loaded() ? "true" : "false")
                     << ",\"fp16_master_router\":true,\"hybrid_kv_i8\":true,\"json_schema_fsm\":true"
                     << ",\"anthropic_messages\":true,\"responses_api\":true,\"swarm_fanout\":true"
@@ -966,9 +966,13 @@ int main(int argc, char** argv) {
                     }
                     if (tok_id == 120030) { // </think:opensource>
                         if (!pending_utf8.empty()) {
-                            std::string clean_tail = (pending_utf8.find('<') != std::string::npos)
-                                ? strip_hy41_tool_blocks(pending_utf8, true)
-                                : pending_utf8;
+                            std::string clean_tail =
+                                (pending_utf8.find('<') != std::string::npos ||
+                                 pending_utf8.find("\xef\xbc\x9c") != std::string::npos)
+                                    ? strip_hy41_tool_blocks(pending_utf8, true)
+                                    : pending_utf8;
+                            size_t hold_tail = tool_tag_prefix_holdback_pos(clean_tail, true);
+                            if (hold_tail < clean_tail.size()) clean_tail.erase(hold_tail);
                             if (!clean_tail.empty() && !flush_delta(clean_tail, in_think)) return false;
                             pending_utf8.clear();
                         }
@@ -1130,8 +1134,13 @@ int main(int argc, char** argv) {
 
                 if (!hit_stop_seq && !in_tool_call_span) {
                     if (!pending_utf8.empty()) {
-                        if (in_think) (void)flush_delta(pending_utf8, true);
-                        else          (void)emit_content_with_stop(pending_utf8);
+                        // Never flush a truncated/partial tool-call or drifted DSML/调用 prefix at EOS/max_tokens!
+                        size_t hold_eos = tool_tag_prefix_holdback_pos(pending_utf8, true);
+                        if (hold_eos < pending_utf8.size()) pending_utf8.erase(hold_eos);
+                        if (!pending_utf8.empty()) {
+                            if (in_think) (void)flush_delta(pending_utf8, true);
+                            else          (void)emit_content_with_stop(pending_utf8);
+                        }
                         pending_utf8.clear();
                     }
                     if (!hit_stop_seq && !stop_holdback.empty()) {
