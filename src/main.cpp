@@ -361,7 +361,7 @@ int main(int argc, char** argv) {
                 auto uptime_s = std::chrono::duration_cast<std::chrono::seconds>(
                     std::chrono::steady_clock::now() - server_start_tp).count();
                 std::ostringstream oss;
-                oss << "{\"status\":\"ok\",\"engine\":\"HuaTeng\",\"version\":\"1.4.0\""
+                oss << "{\"status\":\"ok\",\"engine\":\"HuaTeng\",\"version\":\"1.4.1\""
                     << ",\"engram_63b\":" << (tp4.engram_loaded() ? "true" : "false")
                     << ",\"fp16_master_router\":true,\"hybrid_kv_i8\":true,\"json_schema_fsm\":true"
                     << ",\"anthropic_messages\":true,\"responses_api\":true,\"swarm_fanout\":true"
@@ -747,7 +747,8 @@ int main(int argc, char** argv) {
                 // Complete Thinking Parameter Matrix:
                 //   - reasoning_effort: high/xhigh/medium/low (ON) | none/no_think/off (OFF)
                 //   - enable_thinking: true/false
-                //   - chat_template_kwargs.enable_thinking: true/false
+                //   - chat_template_kwargs.enable_thinking / chat_template_kwargs.thinking: true/false
+                //   - thinking_mode: "on"/"enabled"/"true" | "off"/"disabled"/"false"
                 //   - thinking: bool (true/false) OR {"type": "enabled"|"disabled", "budget_tokens": N}
                 //   - max_thinking_tokens / thinking_budget / thinking.budget_tokens
                 std::string effort = jidx.str("reasoning_effort", "");
@@ -756,8 +757,17 @@ int main(int argc, char** argv) {
                     size_t ctks = 0, ctke = 0;
                     if (jidx.find("chat_template_kwargs", ctks, ctke) &&
                         ctks < ctke && req_body[ctks] == '{') {
-                        ethink = top_json_tristate_bool(req_body.substr(ctks, ctke - ctks), "enable_thinking");
+                        std::string ctk_obj = req_body.substr(ctks, ctke - ctks);
+                        ethink = top_json_tristate_bool(ctk_obj, "enable_thinking");
+                        if (ethink < 0) {
+                            ethink = top_json_tristate_bool(ctk_obj, "thinking");
+                        }
                     }
+                }
+                if (ethink < 0) {
+                    std::string tmode = jidx.str("thinking_mode", "");
+                    if (tmode == "on" || tmode == "enabled" || tmode == "true") ethink = 1;
+                    else if (tmode == "off" || tmode == "disabled" || tmode == "false") ethink = 0;
                 }
                 int32_t think_obj_budget = 0;
                 {
@@ -1174,9 +1184,12 @@ int main(int argc, char** argv) {
                     << ",\"completion_tokens\":" << exact_comp
                     << ",\"total_tokens\":" << (exact_prompt + exact_comp)
                     << ",\"prompt_tokens_details\":{\"cached_tokens\":" << outcome.cached_tokens << "}"
+                    << ",\"completion_tokens_details\":{\"reasoning_tokens\":" << outcome.reasoning_tokens << "}"
                     << ",\"tok_per_sec\":" << tps << "},"
                     << "\"huateng_metrics\":{\"decode_tok_s\":" << tps
                     << ",\"cached_tokens\":" << outcome.cached_tokens
+                    << ",\"reasoning_tokens\":" << outcome.reasoning_tokens
+                    << ",\"thinking_forced_closed\":" << (outcome.thinking_forced_closed ? "true" : "false")
                     << ",\"uncensored\":" << (pr.eff_unc ? "true" : "false")
                     << ",\"thinking\":" << (pr.enable_thinking ? "true" : "false") << "}}\n\n"
                     << "data: [DONE]\n\n";
@@ -1334,9 +1347,12 @@ int main(int argc, char** argv) {
                         << ",\"completion_tokens\":" << comp_toks
                         << ",\"total_tokens\":" << (exact_prompt + comp_toks)
                         << ",\"prompt_tokens_details\":{\"cached_tokens\":" << outcome.cached_tokens << "}"
+                        << ",\"completion_tokens_details\":{\"reasoning_tokens\":" << outcome.reasoning_tokens << "}"
                         << ",\"tok_per_sec\":" << tps
                         << "},\"huateng_metrics\":{\"decode_tok_s\":" << tps
                         << ",\"cached_tokens\":" << outcome.cached_tokens
+                        << ",\"reasoning_tokens\":" << outcome.reasoning_tokens
+                        << ",\"thinking_forced_closed\":" << (outcome.thinking_forced_closed ? "true" : "false")
                         << ",\"uncensored\":" << (pr.eff_unc ? "true" : "false")
                         << ",\"thinking\":" << (pr.enable_thinking ? "true" : "false") << "}";
                     if (pr.req_sp.confidence_audit && !reply.empty()) {

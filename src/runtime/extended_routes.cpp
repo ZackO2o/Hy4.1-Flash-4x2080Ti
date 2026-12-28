@@ -396,6 +396,12 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
             rsp.temperature = std::clamp(std::isfinite(t) ? t : 0.0f, 0.0f, 4.0f);
             rsp.greedy = (rsp.temperature <= 1e-5f);
             rsp.enable_thinking = enable_think;
+            if (think_budget > 0 && rsp.max_new_tokens > 1) {
+                const int32_t reserve_ans = std::min<int32_t>(
+                    std::max<int32_t>(64, (rsp.max_new_tokens * 25) / 100),
+                    std::max<int32_t>(1, rsp.max_new_tokens / 2));
+                think_budget = std::min(think_budget, std::max<int32_t>(1, rsp.max_new_tokens - reserve_ans));
+            }
             rsp.max_thinking_tokens = think_budget;
             rsp.suppress_tool_tags = tool_defs.empty();
             rsp.priority = parse_priority_str(top_json_str(body, "priority", "interactive"));
@@ -628,6 +634,41 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
             float t = top_json_float(body, "temperature", default_sp.greedy ? 0.0f : default_sp.temperature);
             rsp.temperature = std::clamp(std::isfinite(t) ? t : 0.0f, 0.0f, 4.0f);
             rsp.greedy = (rsp.temperature <= 1e-5f);
+            // Support OpenAI Responses API `reasoning: {"effort": ...}` + thinking aliases
+            std::string resp_effort = top_json_str(body, "reasoning_effort", "");
+            {
+                size_t rs = 0, re = 0;
+                if (find_top_level_json_val(body, "reasoning", rs, re) && rs < re && body[rs] == '{') {
+                    std::string r_eff = top_json_str(body.substr(rs, re - rs), "effort", "");
+                    if (!r_eff.empty()) resp_effort = r_eff;
+                }
+            }
+            int32_t resp_ethink = top_json_tristate_bool(body, "enable_thinking");
+            if (resp_ethink < 0) {
+                std::string tm = top_json_str(body, "thinking_mode", "");
+                if (tm == "on" || tm == "enabled" || tm == "true") resp_ethink = 1;
+                else if (tm == "off" || tm == "disabled" || tm == "false") resp_ethink = 0;
+            }
+            bool resp_enable_think = (resp_effort == "xhigh" || resp_effort == "high" ||
+                                      resp_effort == "medium" || resp_effort == "low" || resp_ethink == 1);
+            if (resp_effort == "none" || resp_effort == "off" || resp_effort == "no_think" || resp_ethink == 0) {
+                resp_enable_think = false;
+            }
+            int32_t resp_think_budget = std::max(0, top_json_int(body, "max_thinking_tokens", 0));
+            if (resp_think_budget <= 0) resp_think_budget = std::max(0, top_json_int(body, "thinking_budget", 0));
+            if (resp_think_budget <= 0 && resp_enable_think) {
+                if (resp_effort == "low") resp_think_budget = 512;
+                else if (resp_effort == "medium") resp_think_budget = 1280;
+                else if (resp_effort == "xhigh") resp_think_budget = 8192;
+            }
+            if (resp_think_budget > 0 && rsp.max_new_tokens > 1) {
+                const int32_t reserve_ans = std::min<int32_t>(
+                    std::max<int32_t>(64, (rsp.max_new_tokens * 25) / 100),
+                    std::max<int32_t>(1, rsp.max_new_tokens / 2));
+                resp_think_budget = std::min(resp_think_budget, std::max<int32_t>(1, rsp.max_new_tokens - reserve_ans));
+            }
+            rsp.enable_thinking = resp_enable_think;
+            rsp.max_thinking_tokens = resp_think_budget;
             rsp.suppress_tool_tags = resp_tool_defs.empty();
             rsp.cancel_check = make_cancel_probe();
             // Optional text.format JSON Schema (fail-closed HTTP 400 on missing/invalid schema!)
@@ -647,7 +688,7 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
 
             const int32_t req_unc = -1;
             auto sel = AdapterManager::parse_model_spec(req_model);
-            std::string formatted = TokenSampler::format_hy41_messages(msgs, false, resp_tool_defs);
+            std::string formatted = TokenSampler::format_hy41_messages(msgs, resp_enable_think, resp_tool_defs);
             std::string reply;
             double tps = 0.0;
             Hy41Tp4Runner::GenerateOutcome oc{};
@@ -658,7 +699,7 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
                 return true;
             }
             std::string reasoning_str, content_str, clean_content;
-            split_hy41_thinking(reply, false, reasoning_str, content_str);
+            split_hy41_thinking(reply, resp_enable_think, reasoning_str, content_str);
             std::vector<ToolCallItem> parsed_calls;
             bool tc_truncated = false;
             const bool has_calls = !resp_tool_defs.empty() &&
@@ -726,7 +767,9 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
                 << ",\"status\":\"" << rstatus << "\",\"model\":\"" << json_escape(req_model)
                 << "\",\"output_text\":\"" << json_escape(content_str)
                 << "\",\"output\":" << out_arr.str() << ",\"usage\":{\"input_tokens\":" << oc.prompt_tokens
-                << ",\"output_tokens\":" << oc.completion_tokens << ",\"total_tokens\":" << (oc.prompt_tokens + oc.completion_tokens) << "}}";
+                << ",\"output_tokens\":" << oc.completion_tokens
+                << ",\"output_tokens_details\":{\"reasoning_tokens\":" << oc.reasoning_tokens << "}"
+                << ",\"total_tokens\":" << (oc.prompt_tokens + oc.completion_tokens) << "}}";
             out_code = 200;
             out_body = oss.str();
             return true;

@@ -2233,11 +2233,13 @@ bool Hy41Tp4Runner::detect_repetition_loop(const std::vector<int32_t>& gen, bool
     const int32_t n = static_cast<int32_t>(gen.size() - phase_start);
     if (n < 64) return false;
     // 1. Exact consecutive periodic repeat:
-    //    - short period p in 1..8 repeated 4x (thinking) or 5x (content, protects nested </g> / indentation)
-    //    - medium period p in 9..64 repeated 3x consecutively (catches verbatim phrase/sentence loops;
-    //      never triggers on SVG spokes / numbered lists whose angles or indices vary!)
-    const int32_t short_reps = in_thinking ? 4 : 5;
-    for (int32_t p = 1; p <= 8 && short_reps * p <= n; ++p) {
+    //    - In thinking mode: tight thresholds (p=1..8 x4, p=9..64 x3) to catch reasoning spirals early.
+    //    - In content mode: immune to legitimate SVG indentation, nested </g>, Markdown dividers,
+    //      tables, and 3..4 repeating SVG spokes/elements (p=1..8 requires >=24 repeated tokens & >=12 reps;
+    //      p=9..64 requires 5 consecutive identical blocks!).
+    for (int32_t p = 1; p <= 8; ++p) {
+        const int32_t short_reps = in_thinking ? 4 : std::max<int32_t>(12, (24 + p - 1) / p);
+        if (short_reps * p > n) continue;
         const int32_t* a = &base[n - p];
         bool all_eq = true;
         for (int32_t k = 2; k <= short_reps; ++k) {
@@ -2248,14 +2250,17 @@ bool Hy41Tp4Runner::detect_repetition_loop(const std::vector<int32_t>& gen, bool
         }
         if (all_eq) return true;
     }
-    for (int32_t p = 9; p <= 64 && 3 * p <= n; ++p) {
+    const int32_t med_reps = in_thinking ? 3 : 5;
+    for (int32_t p = 9; p <= 64 && med_reps * p <= n; ++p) {
         const int32_t* a = &base[n - p];
-        const int32_t* b = &base[n - 2 * p];
-        const int32_t* c = &base[n - 3 * p];
-        if (std::memcmp(a, b, static_cast<size_t>(p) * sizeof(int32_t)) == 0 &&
-            std::memcmp(b, c, static_cast<size_t>(p) * sizeof(int32_t)) == 0) {
-            return true;
+        bool all_eq = true;
+        for (int32_t k = 2; k <= med_reps; ++k) {
+            if (std::memcmp(a, &base[n - k * p], static_cast<size_t>(p) * sizeof(int32_t)) != 0) {
+                all_eq = false;
+                break;
+            }
         }
+        if (all_eq) return true;
     }
     // 2. Sustained degenerative n-gram loop inside sliding window (strictly scoped to current phase!):
     const int32_t kG      = in_thinking ? 16 : 32;
@@ -3093,7 +3098,17 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
         double draft_ms_sum = 0.0, verify_ms_sum = 0.0;
 
         while (!stream_canceled && static_cast<int32_t>(generated.size()) < eff_sp.max_new_tokens) {
-            if (next_tok == cfg_.eos_token_id) { hit_eos_flag = true; break; }
+            if (next_tok == cfg_.eos_token_id) {
+                if (in_thinking && think_end_toks_.size() == 1 &&
+                    static_cast<int32_t>(generated.size()) + 16 < eff_sp.max_new_tokens) {
+                    forced_close_think_flag = true;
+                    thinking_forced_closes_telemetry_.fetch_add(1, std::memory_order_relaxed);
+                    next_tok = think_end_toks_[0];
+                } else {
+                    hit_eos_flag = true;
+                    break;
+                }
+            }
             generated.push_back(next_tok);
             history.push_back(next_tok);
             if (!emit_tok(next_tok)) break;
@@ -3477,6 +3492,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                 out_outcome->prompt_tokens = static_cast<int32_t>(ids.size());
                 out_outcome->cached_tokens = reported_cached_toks;
                 out_outcome->completion_tokens = static_cast<int32_t>(generated.size());
+                out_outcome->reasoning_tokens = think_toks;
                 out_outcome->hit_eos    = hit_eos_flag;
                 out_outcome->hit_loop   = hit_loop_flag;
                 out_outcome->thinking_forced_closed = forced_close_think_flag;
@@ -3496,7 +3512,17 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
         if (logits.size() < static_cast<size_t>(cfg_.vocab_size)) logits.resize(cfg_.vocab_size, -1e9f);
         next_tok = fsm.pick_best_legal_token(logits, vocab_fsm_idx_);
         while (!stream_canceled && static_cast<int32_t>(generated.size()) < eff_sp.max_new_tokens) {
-            if (next_tok == cfg_.eos_token_id) { hit_eos_flag = true; break; }
+            if (next_tok == cfg_.eos_token_id) {
+                if (in_thinking && think_end_toks_.size() == 1 &&
+                    static_cast<int32_t>(generated.size()) + 16 < eff_sp.max_new_tokens) {
+                    forced_close_think_flag = true;
+                    thinking_forced_closes_telemetry_.fetch_add(1, std::memory_order_relaxed);
+                    next_tok = think_end_toks_[0];
+                } else {
+                    hit_eos_flag = true;
+                    break;
+                }
+            }
             generated.push_back(next_tok);
             history.push_back(next_tok);
             fsm.advance(vocab_fsm_idx_.token_bytes(next_tok));
@@ -3506,7 +3532,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                 if (check_closed_thinking(generated)) { in_thinking = false; phase_tok_start = generated.size(); }
             }
             if (fsm.is_complete()) { hit_eos_flag = true; break; }
-            const bool loop_now = eff_sp.loop_guard && detect_repetition_loop(generated, in_thinking, phase_tok_start);
+            const bool loop_now = eff_sp.loop_guard && detect_repetition_loop(generated, in_thinking, phase_tok_start, &tokenizer_);
             if (in_thinking && (should_close_think_budget(next_tok, generated) || loop_now) && !think_end_toks_.empty()) {
                 forced_close_think_flag = true;
                 thinking_forced_closes_telemetry_.fetch_add(1, std::memory_order_relaxed);
@@ -3559,7 +3585,17 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
             next_tok = run_single_token_top64(next_tok, pos++, sampler, generated, eff_sp);
         }
         while (!stream_canceled && static_cast<int32_t>(generated.size()) < eff_sp.max_new_tokens) {
-            if (next_tok == cfg_.eos_token_id) { hit_eos_flag = true; break; }
+            if (next_tok == cfg_.eos_token_id) {
+                if (in_thinking && think_end_toks_.size() == 1 &&
+                    static_cast<int32_t>(generated.size()) + 16 < eff_sp.max_new_tokens) {
+                    forced_close_think_flag = true;
+                    thinking_forced_closes_telemetry_.fetch_add(1, std::memory_order_relaxed);
+                    next_tok = think_end_toks_[0];
+                } else {
+                    hit_eos_flag = true;
+                    break;
+                }
+            }
             generated.push_back(next_tok);
             history.push_back(next_tok);
             if (!emit_tok(next_tok)) break;
@@ -3567,7 +3603,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                 ++think_toks;
                 if (check_closed_thinking(generated)) { in_thinking = false; phase_tok_start = generated.size(); }
             }
-            const bool loop_now = eff_sp.loop_guard && detect_repetition_loop(generated, in_thinking, phase_tok_start);
+            const bool loop_now = eff_sp.loop_guard && detect_repetition_loop(generated, in_thinking, phase_tok_start, &tokenizer_);
             if (in_thinking && (should_close_think_budget(next_tok, generated) || loop_now) && !think_end_toks_.empty()) {
                 forced_close_think_flag = true;
                 thinking_forced_closes_telemetry_.fetch_add(1, std::memory_order_relaxed);
@@ -3617,7 +3653,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                 ++think_toks;
                 if (check_closed_thinking(generated)) { in_thinking = false; phase_tok_start = generated.size(); }
             }
-            const bool loop_now = eff_sp.loop_guard && detect_repetition_loop(generated, in_thinking, phase_tok_start);
+            const bool loop_now = eff_sp.loop_guard && detect_repetition_loop(generated, in_thinking, phase_tok_start, &tokenizer_);
             if (in_thinking && (should_close_think_budget(next_tok, generated) || loop_now) && !think_end_toks_.empty()) {
                 forced_close_think_flag = true;
                 thinking_forced_closes_telemetry_.fetch_add(1, std::memory_order_relaxed);
@@ -3692,6 +3728,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
         out_outcome->prompt_tokens = static_cast<int32_t>(ids.size());
         out_outcome->cached_tokens = reported_cached_toks;
         out_outcome->completion_tokens = static_cast<int32_t>(generated.size());
+        out_outcome->reasoning_tokens = think_toks;
         out_outcome->hit_eos    = hit_eos_flag;
         out_outcome->hit_loop   = hit_loop_flag;
         out_outcome->thinking_forced_closed = forced_close_think_flag;

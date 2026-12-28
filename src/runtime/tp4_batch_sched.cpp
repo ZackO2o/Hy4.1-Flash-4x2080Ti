@@ -880,6 +880,7 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
         uint8_t unc_flag = 0;
         bool in_thinking = false;
         bool inject_think_end_next = false;
+        bool thinking_forced_closed = false;
         int32_t think_toks = 0;
         int32_t think_budget = 0;
         size_t  phase_tok_start = 0;
@@ -912,9 +913,11 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
         GenerateOutcome oc;
         oc.prompt_tokens = static_cast<int32_t>(sl.prompt_ids.size());
         oc.completion_tokens = static_cast<int32_t>(sl.gen.size());
+        oc.reasoning_tokens = sl.think_toks;
         oc.hit_eos = hit_eos;
         oc.hit_length = hit_len;
         oc.hit_loop = hit_loop;
+        oc.thinking_forced_closed = sl.thinking_forced_closed;
         std::string txt = st ? tokenizer_.decode(sl.gen) : std::string{};
         sl.req->prom.set_value({st, std::move(txt), tps, oc});
         sl = ContinuousSlot{};
@@ -1369,8 +1372,17 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                     continue;
                 }
                 if (sl.cur_tok == cfg_.eos_token_id) {
-                    finish_slot(sl, Status::OK(), true, false, false);
-                    continue;
+                    if (sl.in_thinking && !think_end_toks_.empty() &&
+                        static_cast<int32_t>(sl.gen.size()) + static_cast<int32_t>(think_end_toks_.size()) + 16 < rsp.max_new_tokens) {
+                        sl.cur_tok = think_end_toks_[0];
+                        sl.in_thinking = false;
+                        sl.thinking_forced_closed = true;
+                        sl.phase_tok_start = sl.gen.size();
+                        thinking_forced_closes_telemetry_.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        finish_slot(sl, Status::OK(), true, false, false);
+                        continue;
+                    }
                 }
                 if (static_cast<int32_t>(sl.gen.size()) >= rsp.max_new_tokens ||
                     sl.cur_pos >= cur_uva_stride - 1) {
@@ -1408,10 +1420,11 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                         sl.phase_tok_start = sl.gen.size();
                     }
                 }
-                const bool loop_now = rsp.loop_guard && detect_repetition_loop(sl.gen, sl.in_thinking, sl.phase_tok_start);
+                const bool loop_now = rsp.loop_guard && detect_repetition_loop(sl.gen, sl.in_thinking, sl.phase_tok_start, &tokenizer_);
                 if (sl.in_thinking && (sl.think_toks >= sl.think_budget || loop_now) && !think_end_toks_.empty()) {
                     sl.inject_think_end_next = true;
                     sl.in_thinking = false;
+                    sl.thinking_forced_closed = true;
                     sl.phase_tok_start = sl.gen.size();
                     thinking_forced_closes_telemetry_.fetch_add(1, std::memory_order_relaxed);
                     if (loop_now) loop_breaks_telemetry_.fetch_add(1, std::memory_order_relaxed);
@@ -1703,6 +1716,7 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                         if (sl.in_thinking && (sl.think_toks >= sl.think_budget || loop_now) && !think_end_toks_.empty()) {
                             sl.inject_think_end_next = true;
                             sl.in_thinking = false;
+                            sl.thinking_forced_closed = true;
                             sl.phase_tok_start = sl.gen.size();
                             thinking_forced_closes_telemetry_.fetch_add(1, std::memory_order_relaxed);
                             if (loop_now) loop_breaks_telemetry_.fetch_add(1, std::memory_order_relaxed);

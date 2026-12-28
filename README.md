@@ -6,18 +6,18 @@
   <a href="./README.ja.md">日本語</a>
 </p>
 
-<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.4.0 — Hy4.1-Flash on 4x RTX 2080 Ti 22GB" width="100%"/>
+<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.4.1 — Hy4.1-Flash on 4x RTX 2080 Ti 22GB" width="100%"/>
 
 <br/><br/>
 
-# HuaTeng (`v1.4.0`)
+# HuaTeng (`v1.4.1`)
 
 ### **63.5B MoE + 118 GiB DDR4 Engram · 1M Context · 5,065 tok/s 100K Prefill · 130 ms Warm TTFT · 350.5 Cold / 504.5 Warm tok/s — on 4× Modded RTX 2080 Ti 22GB**
 
 *100% Clean-Room Native C++20 & CUDA SM75 Inference Engine for `Tencent-Hunyuan/Hy4.1-flash-INT4`. Zero Python. Zero PyTorch. Zero Register Spills.*
 
 <p>
-  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.4.0"><img src="https://img.shields.io/badge/Release-v1.4.0-00e5ff?style=for-the-badge" alt="Release v1.4.0"/></a>
+  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.4.1"><img src="https://img.shields.io/badge/Release-v1.4.1-00e5ff?style=for-the-badge" alt="Release v1.4.1"/></a>
   <img src="https://img.shields.io/badge/CUDA-SM75_Turing-10d994?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA SM75"/>
   <img src="https://img.shields.io/badge/Kernel_Audit-0_Spills_|_0_Warns-3898ff?style=for-the-badge" alt="0 Spills"/>
   <img src="https://img.shields.io/badge/Spec_Verify-TVD%3D0_Lossless-a878ff?style=for-the-badge" alt="TVD=0 Lossless"/>
@@ -32,13 +32,13 @@
 
 Everyone told you **2018 Turing GPUs are obsolete** for frontier MoE models with **1M context**, **multimodal vision**, **long-horizon coding agents**, and **real-time multi-user serving**.
 
-**HuaTeng `v1.4.0` proves them wrong.** Built from the ground up in **100% original C++20 and hand-tuned CUDA SM75 PTX**, HuaTeng squeezes every drop out of four 22GB-modded **RTX 2080 Ti** cards (`88 GiB VRAM` + `247 GiB ECC DDR4`) to serve the full **63.5B `Tencent-Hunyuan/Hy4.1-flash-INT4`** (including its **118.2 GiB 4-layer DDR4 Engram**, **27-layer AnyRes-ViT + 3D M-RoPE**, and **1,048,576-token context**) at datacenter-class speed — with **zero accuracy degradation (`TVD = 0`)**, **sub-150 ms 100K warm agent TTFT**, **sub-20 ms 7-token spec verify**, and **token-level zero-leak tool calling**.
+**HuaTeng `v1.4.1` proves them wrong.** Built from the ground up in **100% original C++20 and hand-tuned CUDA SM75 PTX**, HuaTeng squeezes every drop out of four 22GB-modded **RTX 2080 Ti** cards (`88 GiB VRAM` + `247 GiB ECC DDR4`) to serve the full **63.5B `Tencent-Hunyuan/Hy4.1-flash-INT4`** (including its **118.2 GiB 4-layer DDR4 Engram**, **27-layer AnyRes-ViT + 3D M-RoPE**, and **1,048,576-token context**) at datacenter-class speed — with **zero accuracy degradation (`TVD = 0`)**, **sub-150 ms 100K warm agent TTFT**, **sub-20 ms 7-token spec verify**, **0/14 overthinking truncations across 8K–32K SVG stress tests**, and **token-level zero-leak tool calling**.
 
-> **TL;DR Highlights (100% Live Measured on 4× RTX 2080 Ti 22GB — `v1.4.0`):**
+> **TL;DR Highlights (100% Live Measured on 4× RTX 2080 Ti 22GB — `v1.4.1`):**
 > - **Extreme Single-Stream Decode (`TVD = 0` + SpecMem v2 + 2-Seg Async Engram)**: **`350.5 tok/s`** cold structured JSON (**`+30.7%`**, `504.5 tok/s` warm) · **`169.6 tok/s`** cold code refactoring (**`+24.1%`**) · **`126.6 tok/s`** cold codegen (**`+14.3%`**) · **`99.0 / 97.6 tok/s`** EN/CN prose (`T=0.0`, **`+9–14%`**) · **`91.4 tok/s`** creative prose (`T=0.7`) · **Sub-20 ms 7-token Verify (`v7 = 19.6 ms`, `v2 = 13.2 ms`)**
 > - **100K–1M Long-Context Breakthroughs**: **Posted-Write Cross-NUMA Prefill AllReduce** + **128K Startup UVA** + **Deferred Tier-3 Save** lifts **100K Cold Prefill** **`+35.9%`** (`3,726 → 5,065 tok/s`, `15.99 s`, `2/2` exact, **`113.8 tok/s`** decode); **5,280-Slot Warm Hot-VRAM-INT8** + **Incremental SpecMem** drops **100K Warm Turn-2 TTFT** to **`130.5 ms`** (`60K Repo: 127 ms`) and lifts warm decode **`+31.8%`** (`78 → 102.8 tok/s`); **256K (`245K`, `3/3` exact)** and **1M RULER (`996K`, `3/3` exact)** run via live `128K→256K→1M` UVA growth
 > - **Shared-System Instant TTFT & Multi-User Scaling**: **HyStart (`<｜hy_start:opensource｜>`) Boundary Split** cuts **Shared 2.5K System+Tools Warm TTFT** **`-44.9%`** (`87.5 ms → 48.2 ms`); **Burst-Settle All-in-VRAM Partitioning + 4-Head L1-Shared Multiseq MLA** boosts **C=16 Mixed Burst** **`+38–43%`** (`304 → 420.8–435.0 tok/s`) with **`0`** graph OOM warnings
-> - **Token-Level Drift Immunity & Anti-Overthinking**: Unconditional `prev4` O(1) logit mask blocks drifted `< | 调用 | >`, `< | 工具 | >`, and `< | DSML |` tags at token generation time across `/v1/chat/completions`, `/v1/responses` (full tool support), and `/v1/messages`; `Collatz 996` solves exact **`49`** in **`5.56 s`** (`156.4 tok/s`, `0` degenerate loops); **5-turn autonomous bug-fix agent** passes in **`3.50 s`**
+> - **Token-Level Drift Immunity, 16/16 Thinking Matrix & Anti-Overthinking (`v1.4.1`)**: Unconditional `prev4` O(1) logit mask blocks drifted `< | 调用 | >`, `< | 工具 | >`, and `< | DSML |` tags at token generation time across `/v1/chat/completions`, `/v1/responses` (full tool + `reasoning.effort` support), and `/v1/messages`; **16/16 thinking parameter aliases** (`reasoning_effort`, `enable_thinking`, `thinking`, `thinking_mode`, `chat_template_kwargs.thinking`, `max_thinking_tokens`, `thinking_budget`), uniform **`<= 2,048` auto-CoT cap across 8K–200K `max_tokens`**, **content-mode zero-false-positive SVG loop guard (`14/14` valid XML across `8K/16K/32K`, `pelican high @8K: 35.9–39.3s`, `cat+bike: 40.4s`, `32K: 35.95s`)**, per-request **`completion_tokens_details.reasoning_tokens`** & **`thinking_forced_closed`** telemetry, and `Collatz 996` exact **`49`** (`0` degenerate loops)
 > - **Native 27-Layer AnyRes-ViT + 3D M-RoPE**: **`0-px`** GUI click grounding `(751, 500)` + 100% dashboard chart OCR & multi-turn visual math
 > - **Single Locked Uncensored Model & Zero-Defect Build**: Exposes `Hy4.1-flash-INT4` with Rank-2 Uncensor Delta (`3.94 MiB/GPU`) locked ON by default; **`BUILD_RC=0`**, **`0` compiler warnings**, **`0` register-spill CUDA kernels**, **`0` watchdog faults** across 93 consecutive live requests
 
@@ -47,12 +47,12 @@ Everyone told you **2018 Turing GPUs are obsolete** for frontier MoE models with
 ## Live Performance & Quality Dashboard
 
 <div align="center">
-  <img src="./docs/images/benchmarks.png" alt="HuaTeng v1.4.0 Measured Performance & Quality Dashboard" width="100%"/>
+  <img src="./docs/images/benchmarks.png" alt="HuaTeng v1.4.1 Measured Performance & Quality Dashboard" width="100%"/>
 </div>
 
-### `v1.3.2 → v1.4.0` Verified 5-Pillar Progression (Same 4× RTX 2080 Ti 22GB Hardware)
+### `v1.3.2 → v1.4.1` Verified 5-Pillar Progression (Same 4× RTX 2080 Ti 22GB Hardware)
 
-| Benchmark (5-Pillar Suite) | `v1.3.2` Baseline | `v1.4.0` Measured | Delta | Key `v1.4.0` Mechanism |
+| Benchmark (5-Pillar Suite) | `v1.3.2` Baseline | `v1.4.1` Measured | Delta | Key `v1.4.x` Mechanism |
 | :--- | :---: | :---: | :---: | :--- |
 | **EN Prose (`T=0.0`, 512 tok)** | `90.5 tok/s` | **`99.0 tok/s`** | **`+9.4%`** | 2-Seg Async CPU-Engram Graph (`SegA/SegB`) + L2-Cached `iHC` |
 | **CN Prose (`T=0.0`, 512 tok)** | `85.8 tok/s` | **`96.6 – 97.6 tok/s`** | **`+13.8%`** | `v2: 14.9→13.2ms`, `v3: 18.3→15.1ms`, `v4: 18.8→15.9ms` |
@@ -81,16 +81,16 @@ Everyone told you **2018 Turing GPUs are obsolete** for frontier MoE models with
 | **Concurrent C=8 Burst** | **`355.8 tok/s`** aggregate | `~44.5 tok/s` per active user |
 | **Concurrent C=16 Burst** | **`432.0 tok/s`** aggregate | `~27.0 tok/s` per user · `M >= 16` Group-128 INT8 2× Cross-PCIe AR |
 
-### Production & User-Perspective Verification (`v1.3.2` Live Audited)
+### Production & User-Perspective Verification (`v1.4.1` Live Audited)
 
 | Suite | Scenarios Verified | Result |
 | :--- | :--- | :---: |
-| **Long-Context Retrieval (26K–1M)** | 26K, 52K, 121K, 142K, 211K, and 1M (`996K`) 3-Needle RULER cross-reference | **PASS (3/3 Exact on All Tiers)** |
-| **Anti-Overthinking & Reasoning Tiers** | `none=0`, `low=512`, `medium=1280`, `high<=2048`, `xhigh=8192`; `Collatz 996` `5.04 s` (`4.6×`); ambiguous CN `7.05 s` (`-79%`) | **PASS (0 Degenerate Loops)** |
-| **Autonomous Coding & Tool Agents** | 5-turn bug-fix agent (`3.46 s`), parallel tools (`0.84 s`), Windows backslash & PS1/Bash, schema-strict arg typing, No-Tools guard | **PASS (0% Tag Leak)** |
-| **Multimodal Vision & Computer-Use** | 9/9 visual QA + GUI click grounding `(750, 500)` (`0-px` error, `20.6 ms` cold / `0.15 ms` SHA-256 hit) | **PASS (0-px Error)** |
-| **Codegen & Long Structured SVG** | `TTLLRUCache` passes `python3` directly (`138.8 tok/s`); `Pelican SVG` `high/medium/none` `3/3` closed `</svg>` | **PASS (100% Valid)** |
-| **Engineering & Runtime Hygiene** | `BUILD_RC=0`, `WARNINGS=0`, `SPILL_KERNELS=0`, `watchdog_faults=0`, single locked uncensored model | **PASS** |
+| **Long-Context Retrieval (26K–1M)** | 26K, 52K, 121K, 142K, 211K, 256K (`245K`), and 1M (`996K`) 3-Needle RULER cross-reference | **PASS (3/3 Exact on All Tiers)** |
+| **Anti-Overthinking & 16/16 Thinking Matrix** | 16/16 param aliases (`thinking_mode`, `ctk.thinking`, `/v1/responses` `reasoning.effort`); `pelican high` `8K/16K/32K` (`35.9–42.2s`, `rz<=2080`) & `cat+bike` (`40.4s`); `Collatz 996` exact `'49'`; per-request `reasoning_tokens` & `thinking_forced_closed` | **PASS (`14/14` Valid XML, `0` Loops)** |
+| **Autonomous Coding & Tool Agents** | 5-turn bug-fix agent (`3.50 s`), parallel tools (`0.84 s`), adversarial `<\|调用\|>`/`<\|DSML\|` token-level block, schema-strict arg typing, `/v1/responses` tools | **PASS (`0%` Tag Leak)** |
+| **Multimodal Vision & Computer-Use** | 9/9 visual QA + GUI click grounding `(751, 500)` (`0-px` error, `20.6 ms` cold / `0.15 ms` SHA-256 hit) + chart OCR | **PASS (`0-px` Error)** |
+| **Codegen & Long Structured SVG** | `TTLLRUCache` passes `python3` directly; `Pelican SVG` `8K/16K/32K` & `off/low/medium/high/xhigh` `100%` closed `</svg>` (`0` content loop false positives) | **PASS (`100%` Valid)** |
+| **Engineering & Runtime Hygiene** | `BUILD_RC=0`, `WARNINGS=0`, `SPILL_KERNELS=0`, `watchdog_faults=0`, single locked uncensored model (`POST /v1/uncensor -> 403`) | **PASS** |
 
 ---
 
@@ -112,10 +112,10 @@ HuaTeng is co-designed for commodity dual-socket servers equipped with modded 22
 ## System Architecture & Execution Logic
 
 <div align="center">
-  <img src="./docs/images/architecture.png" alt="HuaTeng v1.3.2 Hardware Topology and Execution Pipeline" width="100%"/>
+  <img src="./docs/images/architecture.png" alt="HuaTeng v1.4.1 Hardware Topology and Execution Pipeline" width="100%"/>
 </div>
 
-### How Every Request Flows (6-Stage `v1.3.2` Execution Logic)
+### How Every Request Flows (6-Stage `v1.4.1` Execution Logic)
 
 1. **Stage 1 — Zero-Copy Ingress, `O(N)` Trie BPE & AnyRes-ViT Frontend**
    Parses OpenAI (`/v1/chat/completions`, `/v1/responses`) and Anthropic (`/v1/messages`) requests in a **single pass** via zero-allocation `TopLevelJsonIndex` (replacing ~25 full-body JSON scans). Text encodes through a flat **`O(N)` Trie + zero-alloc integer-pair BPE tokenizer** (`62.1 ms` on 130K tokens, **`1,846×` faster**, 100% bit-exact with canonical greedy punctuation such as `://`, `::`, `->`, `":"`, `="`). Images run through the native **27-layer AnyRes-ViT + 3D M-RoPE** (`20.6 ms` cold, `0.15 ms` SHA-256 hit, **`0-px`** GUI click error). The public API serves a single default uncensored model (`Hy4.1-flash-INT4`) with its **Rank-2 Uncensor Delta (`3.94 MiB/GPU`)** locked ON.
@@ -200,7 +200,7 @@ In production (`--serve`), HuaTeng exposes **one single default uncensored model
 
 ### 5. Verify Health & Query APIs
 ```bash
-# 1. Health check (returns version "1.3.2", cache/watchdog telemetry & capabilities)
+# 1. Health check (returns version "1.4.1", cache/watchdog telemetry & capabilities)
 curl -s http://127.0.0.1:8080/health | jq .
 
 # 2. List exposed model (single default uncensored model: Hy4.1-flash-INT4)

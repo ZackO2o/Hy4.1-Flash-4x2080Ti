@@ -417,6 +417,7 @@ public:
         int32_t prompt_tokens = 0;
         int32_t cached_tokens = 0;
         int32_t completion_tokens = 0;
+        int32_t reasoning_tokens = 0;
         bool hit_eos = false;
         bool hit_length = false;
         bool hit_loop = false;

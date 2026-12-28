@@ -695,6 +695,7 @@ Status Hy41Tp4Runner::generate_multimodal(const std::string& prompt,
     int32_t pos = M;
     bool hit_eos = false;
     bool hit_loop = false;
+    bool forced_close_think_flag = false;
     bool stream_canceled = false;
     // Full thinking-budget, phase-scoped loop guard, and soft </think:opensource> recovery parity with solo/batch!
     bool in_thinking = eff_sp.enable_thinking;
@@ -719,6 +720,7 @@ Status Hy41Tp4Runner::generate_multimodal(const std::string& prompt,
             if (in_thinking && !think_end_toks_.empty() &&
                 static_cast<int32_t>(generated.size()) + static_cast<int32_t>(think_end_toks_.size()) + 16 < eff_sp.max_new_tokens) {
                 in_thinking = false;
+                forced_close_think_flag = true;
                 phase_tok_start = generated.size();
                 thinking_forced_closes_telemetry_.fetch_add(1, std::memory_order_relaxed);
                 for (int32_t et : think_end_toks_) {
@@ -744,9 +746,10 @@ Status Hy41Tp4Runner::generate_multimodal(const std::string& prompt,
                 phase_tok_start = generated.size();
             }
         }
-        const bool loop_now = eff_sp.loop_guard && detect_repetition_loop(generated, in_thinking, phase_tok_start);
+        const bool loop_now = eff_sp.loop_guard && detect_repetition_loop(generated, in_thinking, phase_tok_start, &tokenizer_);
         if (in_thinking && (think_toks >= think_budget || loop_now) && !think_end_toks_.empty()) {
             in_thinking = false;
+            forced_close_think_flag = true;
             phase_tok_start = generated.size();
             thinking_forced_closes_telemetry_.fetch_add(1, std::memory_order_relaxed);
             if (loop_now) loop_breaks_telemetry_.fetch_add(1, std::memory_order_relaxed);
@@ -796,10 +799,12 @@ Status Hy41Tp4Runner::generate_multimodal(const std::string& prompt,
         out_outcome->prompt_tokens = M;
         out_outcome->cached_tokens = mm_cached_toks;
         out_outcome->completion_tokens = static_cast<int32_t>(generated.size());
+        out_outcome->reasoning_tokens = think_toks;
         out_outcome->hit_eos = hit_eos;
         out_outcome->hit_length = (!hit_eos && !hit_loop && !stream_canceled &&
                                    static_cast<int32_t>(generated.size()) >= eff_sp.max_new_tokens);
         out_outcome->hit_loop = hit_loop;
+        out_outcome->thinking_forced_closed = forced_close_think_flag;
     }
     std::printf("[HuaTeng AnyRes-ViT + 3D M-RoPE] %zu img(s) (%d vis tok, vit_hit=%llu) | ViT=%.2f ms | MM-Prefill %d/%d tok (cached=%d)=%.1f ms | Decode %zu tok (%.1f tok/s)\n",
                 images.size(), total_vis, static_cast<unsigned long long>(vit_hits_this),
