@@ -361,7 +361,7 @@ int main(int argc, char** argv) {
                 auto uptime_s = std::chrono::duration_cast<std::chrono::seconds>(
                     std::chrono::steady_clock::now() - server_start_tp).count();
                 std::ostringstream oss;
-                oss << "{\"status\":\"ok\",\"engine\":\"HuaTeng\",\"version\":\"1.3.1\""
+                oss << "{\"status\":\"ok\",\"engine\":\"HuaTeng\",\"version\":\"1.3.2\""
                     << ",\"engram_63b\":" << (tp4.engram_loaded() ? "true" : "false")
                     << ",\"fp16_master_router\":true,\"hybrid_kv_i8\":true,\"json_schema_fsm\":true"
                     << ",\"anthropic_messages\":true,\"responses_api\":true,\"swarm_fanout\":true"
@@ -689,12 +689,12 @@ int main(int argc, char** argv) {
                 if (req_think_budget <= 0) req_think_budget = std::max(0, jidx.i32("thinking_budget", 0));
                 if (req_think_budget <= 0) req_think_budget = think_obj_budget;
                 // Honor distinct reasoning_effort tiers when no explicit token budget was provided:
-                //   low=512 (snappy agent/browser/GUI steps), medium=1536 (balanced), high=auto(<=3072), xhigh=8192!
+                //   low=512 (snappy agent/browser/GUI steps), medium=1280 (balanced), high=auto(<=2048), xhigh=8192!
                 if (req_think_budget <= 0 && pr.enable_thinking) {
                     if (effort == "low") {
                         req_think_budget = 512;
                     } else if (effort == "medium") {
-                        req_think_budget = 1536;
+                        req_think_budget = 1280;
                     } else if (effort == "xhigh") {
                         req_think_budget = 8192;
                     }

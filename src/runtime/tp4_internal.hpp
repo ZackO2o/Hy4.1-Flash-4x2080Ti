@@ -39,8 +39,8 @@ inline bool has_svg_markup_hint(const std::string& hay) {
 }
 
 // Single source of truth for proportional thinking budget (shared by solo, batch & multimodal).
-// Reserves ~30% for the final answer (2,868 CoT at 4096) and caps auto-CoT at 3,072 for
-// max_new_tokens <= 16384 (preventing 5K+ self-doubt loops unless max_thinking_tokens is explicit);
+// Reserves ~30% for the final answer and caps auto-CoT at 2,048 for max_new_tokens <= 16384
+// (eliminating 35s+ double-drafting stalls in high mode unless xhigh / max_thinking_tokens is explicit);
 // standalone SVG/HTML markup generation under 2K..6K caps reserves 90% (409 CoT at 4096) so
 // complex SVGs always close cleanly with </svg> and finish_reason="stop".
 inline int32_t compute_think_budget(int32_t max_new_tokens, int32_t max_thinking_tokens,
@@ -55,7 +55,7 @@ inline int32_t compute_think_budget(int32_t max_new_tokens, int32_t max_thinking
                 : std::min<int32_t>(6144, max_new_tokens / 3);
     int32_t budget = std::min<int32_t>(32768, std::max<int32_t>(8, max_new_tokens - reserve_ans));
     if (max_new_tokens <= 16384) {
-        budget = std::min<int32_t>(budget, 3072);
+        budget = std::min<int32_t>(budget, 2048);
     }
     if (prompt_opt && max_new_tokens >= 2048 && max_new_tokens <= 6144 && has_svg_markup_hint(*prompt_opt)) {
         budget = std::min<int32_t>(budget, max_new_tokens / 10);

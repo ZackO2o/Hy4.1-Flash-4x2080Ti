@@ -2193,23 +2193,42 @@ bool Hy41Tp4Runner::detect_repetition_loop(const std::vector<int32_t>& gen, bool
             }
         }
     }
-    // 3. Thinking-only degenerative phrase guard:
-    //    - 10-gram repeated >= 10x OR 6-gram repeated >= 12x in last 360 tokens
-    //      (catches short repeating CoT stems like "Need maybe process level sets." without touching content).
-    if (in_thinking && n >= 200) {
-        const int32_t swin = std::max(0, n - 360);
-        auto check_stem = [&](int32_t kStem, int32_t min_prior) -> bool {
-            const int32_t* stail = &base[n - kStem];
-            int32_t hits = 0;
-            for (int32_t i = swin; i + kStem <= n - kStem; ++i) {
-                if (base[i] == stail[0] &&
-                    std::memcmp(&base[i], stail, static_cast<size_t>(kStem) * sizeof(int32_t)) == 0) {
-                    if (++hits >= min_prior) return true;
+    // 3. Thinking-only template-stem loop guard (immune to multi-token speculative jumps!):
+    //    Catches "Need maybe include <X>. Need maybe include <Y>." / "Wait, let me check <X>."
+    //    paraphrased brain-loops where a 3-5 token template repeats while the trailing noun varies!
+    //    Uses a 5 KB L1-resident open-addressed stack table (~0.8 us, 0 heap allocs):
+    //      - Any 4-gram appearing >= 10x in the last 256 thinking tokens -> loop!
+    //      - Any 3-gram appearing >= 16x in the last 220 thinking tokens -> loop!
+    if (in_thinking && n >= 160) {
+        auto has_hot_ngram = [&](int32_t k_len, int32_t win_sz, int32_t thresh) -> bool {
+            const int32_t beg = std::max<int32_t>(0, n - win_sz);
+            const int32_t lim = n - k_len + 1;
+            if (lim <= beg) return false;
+            constexpr uint32_t kMask = 511u; // 512 slots (> 2x max 256 entries -> fast L1 lookup)
+            uint64_t keys[512];
+            uint16_t cnts[512];
+            std::memset(cnts, 0, sizeof(cnts));
+            for (int32_t i = beg; i < lim; ++i) {
+                uint64_t h = 0xCBF29CE484222325ULL;
+                for (int32_t k = 0; k < k_len; ++k) {
+                    h ^= static_cast<uint64_t>(static_cast<uint32_t>(base[i + k])) + 0x9E3779B97F4A7C15ULL;
+                    h *= 0x100000001B3ULL;
+                }
+                if (h == 0) h = 1;
+                uint32_t slot = static_cast<uint32_t>(h ^ (h >> 32)) & kMask;
+                while (cnts[slot] != 0 && keys[slot] != h) {
+                    slot = (slot + 1u) & kMask;
+                }
+                if (cnts[slot] == 0) {
+                    keys[slot] = h;
+                    cnts[slot] = 1;
+                } else {
+                    if (++cnts[slot] >= thresh) return true;
                 }
             }
             return false;
         };
-        if (check_stem(10, 9) || check_stem(8, 12)) return true;
+        if (has_hot_ngram(4, 256, 10) || has_hot_ngram(3, 220, 16)) return true;
     }
     // 4. Long-output content degeneration guard (strictly gated at n >= 900):
     //    Catches runaway enumeration loops (e.g. 9-gram repeated >= 18x or 12-gram >= 12x in 512 tokens)
