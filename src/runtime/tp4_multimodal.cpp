@@ -318,10 +318,25 @@ Status Hy41Tp4Runner::generate_multimodal(const std::string& prompt,
         }
     }
 
-    // Serialize exclusive GPU access against concurrent text requests & drain any text arrivals on exit.
+    if (sp.cancel_check && sp.cancel_check()) {
+        disconnect_cancels_telemetry_.fetch_add(1, std::memory_order_relaxed);
+        out_text.clear();
+        return Status::OK();
+    }
+
+    // Serialize exclusive GPU access against concurrent text requests; poll cancel/keepalive while queued
+    // so disconnected CLOSE-WAIT clients never pile up or burn GPU cycles after timing out!
     {
         std::unique_lock<std::mutex> lk(req_mu_);
-        req_cv_.wait(lk, [&]() { return !engine_busy_; });
+        while (engine_busy_) {
+            req_cv_.wait_for(lk, std::chrono::milliseconds(500), [&]() { return !engine_busy_; });
+            if (sp.cancel_check && sp.cancel_check()) {
+                disconnect_cancels_telemetry_.fetch_add(1, std::memory_order_relaxed);
+                out_text.clear();
+                return Status::OK();
+            }
+            if (sp.keepalive_tick) sp.keepalive_tick();
+        }
         engine_busy_ = true;
         active_slots_telemetry_.store(1);
     }
@@ -543,10 +558,17 @@ Status Hy41Tp4Runner::generate_multimodal(const std::string& prompt,
     std::vector<float> logits(need_full_mm_first_logits ? cfg_.vocab_size : 0);
 
     auto pf0 = std::chrono::steady_clock::now();
+    bool mm_prefill_canceled = false;
     int32_t vis_consumed = 0;
     for (int32_t j = 0; j < mm_start_off; ++j) if (mm_ids[j] == kImgTok) ++vis_consumed;
     for (int32_t off = mm_start_off; off < M; off += kMmChunk) {
         touch_progress();
+        if (eff_sp.keepalive_tick) eff_sp.keepalive_tick();
+        if (eff_sp.cancel_check && eff_sp.cancel_check()) {
+            disconnect_cancels_telemetry_.fetch_add(1, std::memory_order_relaxed);
+            mm_prefill_canceled = true;
+            break;
+        }
         const int32_t cm = std::min(kMmChunk, M - off);
         const bool is_last_chunk = (off + cm == M);
         int32_t vis_in_chunk = 0;
@@ -631,18 +653,49 @@ Status Hy41Tp4Runner::generate_multimodal(const std::string& prompt,
                             cm, off, kv.uva_max_tokens / 4, cfg_.rms_norm_eps, stream);
                     }
 
+                    // Sparse 1M-Context DSA Staging (matches text prefill O(M) scaling instead of O(M^2) PCIe UVA reads!)
                     const half* attn_kv_ptr = kv_ptr;
-                    if (uva_dsa && kv.kv_latent_uva_host != nullptr && (off + cm) <= 24000) {
-                        half* stage_vram = reinterpret_cast<half*>(pf.mlp_gate);
-                        cudaMemcpyAsync(stage_vram, kv.kv_latent_uva_host,
-                                        static_cast<size_t>(off + cm) * 576 * sizeof(half),
-                                        cudaMemcpyHostToDevice, stream);
-                        attn_kv_ptr = stage_vram;
+                    int32_t attn_start_pos = off;
+                    int32_t attn_kv_cap = kv_cap;
+                    int32_t attn_lin_base = -1;
+                    const size_t total_stage_bytes = static_cast<size_t>(std::min(pf.max_m, 2048)) * 2ULL * 3456ULL * sizeof(float);
+                    const int32_t stage_cap_toks = static_cast<int32_t>(total_stage_bytes / (576ULL * sizeof(half)));
+                    const int32_t dense_stage_cap = std::min(stage_cap_toks, 8192);
+                    const int32_t kv_end_tok = off + cm;
+                    if (uva_dsa && !is_swa && kv.kv_latent_uva_host != nullptr && kv_end_tok <= kv_cap) {
+                        if (kv_end_tok <= dense_stage_cap || !need_dsa_idx || kv.indexer_k_uva_dev == nullptr ||
+                            total_stage_bytes <= (24ULL * 1024 * 1024)) {
+                            if (kv_end_tok <= stage_cap_toks) {
+                                half* stage_vram = reinterpret_cast<half*>(pf.mlp_gate);
+                                cudaMemcpyAsync(stage_vram, kv.kv_latent_uva_host,
+                                                static_cast<size_t>(kv_end_tok) * 576 * sizeof(half),
+                                                cudaMemcpyHostToDevice, stream);
+                                attn_kv_ptr = stage_vram;
+                            }
+                        } else {
+                            uint8_t* stage_u8 = reinterpret_cast<uint8_t*>(pf.mlp_gate);
+                            half*    stage_vram = reinterpret_cast<half*>(pf.mlp_gate);
+                            float*   d_tmp_scores = reinterpret_cast<float*>(stage_u8 + total_stage_bytes - 2097152);
+                            int32_t* d_sel_toks   = reinterpret_cast<int32_t*>(stage_u8 + total_stage_bytes - 131072);
+                            half*    d_qa_probe   = reinterpret_cast<half*>(stage_u8 + total_stage_bytes - 4096);
+                            const int32_t hist_budget = std::min(off, 2560);
+                            const int32_t s_hist = cuda_ops::launch_dsa_prefill_gather_kv(
+                                w.dsa_idx, pf.normed_MD, pf.q_a_fp32, w.q_a_layernorm,
+                                static_cast<const half*>(kv.indexer_k_uva_dev),
+                                static_cast<const half*>(kv.kv_latent_uva_dev),
+                                d_dsa_idx_scratch_[r], stage_vram, d_sel_toks, d_qa_probe, d_tmp_scores,
+                                cm, off, kv.uva_max_tokens / 4, hist_budget, cfg_.rms_norm_eps, stream);
+                            attn_kv_ptr = stage_vram;
+                            attn_start_pos = s_hist;
+                            attn_kv_cap = s_hist + cm;
+                            attn_lin_base = 0;
+                        }
                     }
                     cuda_ops::launch_sm75_mla_prefill_attention(
                         pf.q_buf, w.w_knope_T_i8, w.w_knope_T_scales, w.w_v_i8, w.w_v_scales, attn_kv_ptr,
                         w.learnable_sink, pf.q_lat, pf.c_out, pf.attn_out,
-                        cm, H_loc, off, kv_cap, is_swa, cfg_.sliding_window, attn_scale, stream, std::min(pf.max_m, 2048));
+                        cm, H_loc, attn_start_pos, attn_kv_cap, is_swa, cfg_.sliding_window, attn_scale, stream,
+                        std::min(pf.max_m, 2048), attn_lin_base, pf.branch_out_MD);
 
                     // Shared unsplit post-attention + Dense/MoE + Uncensor + AllReduce + iHC-post-add body
                     run_prefill_attn_out_and_mlp_on_rank(r, l, cm, false, false);
@@ -679,6 +732,13 @@ Status Hy41Tp4Runner::generate_multimodal(const std::string& prompt,
     }
     for (int r = 0; r < kRanks; ++r) { cudaSetDevice(r); cudaFree(d_vis[r]); }
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (mm_prefill_canceled) {
+        cached_mm_prefix_keys_.clear();
+        cached_mm_kv_end_pos_ = 0;
+        use_uva_kv_ = false;
+        out_text.clear();
+        return Status::OK();
+    }
 
     auto pf1 = std::chrono::steady_clock::now();
     double pf_ms = std::chrono::duration<double, std::milli>(pf1 - pf0).count();
