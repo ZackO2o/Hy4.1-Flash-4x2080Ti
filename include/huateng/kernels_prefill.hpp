@@ -74,6 +74,16 @@ void launch_sm75_w8a8_shared_gate_up_swiglu_quant(
     int8_t* out_mid_i8, float* out_mid_scales,
     int32_t M, int32_t inter_local, int32_t K, float swiglu_limit, cudaStream_t stream);
 
+struct PackedSeqDesc {
+    int32_t B;
+    int32_t off[16];
+    int32_t len[16];
+    int32_t slot[16];
+    int32_t stride[16];
+    int32_t tile_off[17];
+    uint8_t use_uva[16];
+};
+
 // Batched KV_a norm + Interleaved RoPE on Q_rope[M, H, 64] & K_rope[M, 64] + Store KV[start_pos..start_pos+M-1]
 // When is_swa && swa_linear_kv_opt != nullptr (e.g. M > 528): copies past [k_base, start_pos) from 528-ring into
 // swa_linear_kv_opt, writes all M tokens linearly without wrap-overwrite, and updates the 528-ring tail for decode!
@@ -83,6 +93,12 @@ void launch_batched_kv_norm_mrope_store(
     half* kv_pool_576, int32_t start_pos, int32_t max_tokens, bool is_swa,
     float rope_theta, float rms_eps, cudaStream_t stream,
     half* swa_linear_kv_opt = nullptr, int32_t swa_window = 512);
+
+void launch_batched_kv_norm_mrope_store_packed(
+    const float* kv_a_M576, const float* kv_a_norm_w,
+    half* q_buf_MH256, int32_t M_tot, int32_t num_q_heads,
+    half* kv_vram_base, half* kv_uva_base, const PackedSeqDesc& desc,
+    bool is_swa, float rope_theta, float rms_eps, cudaStream_t stream);
 
 // Batched Sigmoid Top-16 Router for M tokens
 void launch_batched_sigmoid_topk_router(
@@ -162,6 +178,34 @@ void launch_sm75_mla_prefill_attention(
     int32_t scratch_max_m = 0,
     int32_t kv_linear_base = -1,
     void* c_kv_i8_scratch_opt = nullptr);
+
+void launch_sm75_mla_prefill_attention_packed(
+    const half* q_all_MH256,
+    const int8_t* w_knope_T_i8_H512x192,
+    const float*  w_knope_T_sc_H512,
+    const int8_t* w_v_i8_H256x512,
+    const float*  w_v_sc_H256,
+    const half* kv_vram_base,
+    const half* kv_uva_base,
+    const PackedSeqDesc& desc,
+    const float* sink_param_H,
+    half* q_lat_MH512_scratch,
+    half* c_out_MH512_scratch,
+    half* out_all_MH256,
+    int32_t M_tot,
+    int32_t H_loc,
+    bool is_swa,
+    int32_t swa_window,
+    float scale,
+    cudaStream_t stream);
+
+void launch_gather_packed_tail_states(
+    const float* pf_streams_M4D, float* sp_streams_B4D,
+    const PackedSeqDesc& desc, int32_t D, cudaStream_t stream);
+
+void launch_scatter_packed_anchor_h(
+    const half* normed_BD, half* batch_anchor_h,
+    const PackedSeqDesc& desc, int32_t D, cudaStream_t stream);
 
 // SM75 W4A8 INT8 TENSOR CORE GROUPED LATENT-MOE PREFILL (1,086 TOPS on 4x 2080 Ti!)
 // Reads DIRECTLY from our existing Intra-Expert TP=4 VRAM slab (0 extra VRAM, 0 router skew!)

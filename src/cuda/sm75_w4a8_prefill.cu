@@ -680,6 +680,7 @@ __global__ void __launch_bounds__(256) swa_ring_copy_prefix_kernel(
     if (tid < 72) dst[tid] = src[tid]; // 72 * 8 halfs = 576 halfs
 }
 
+template <bool kPacked>
 __global__ void __launch_bounds__(256) batched_kv_norm_mrope_store_kernel(
     const float* __restrict__ kv_a_M576,
     const float* __restrict__ kv_a_norm_w,
@@ -693,20 +694,32 @@ __global__ void __launch_bounds__(256) batched_kv_norm_mrope_store_kernel(
     float rope_theta,
     float rms_eps,
     half* __restrict__ kv_linear_opt,
-    int32_t k_base) {
+    int32_t k_base,
+    half* __restrict__ kv_uva_base_opt,
+    PackedSeqDesc pdesc) {
     const int m = blockIdx.x;
     if (m >= M) return;
     __shared__ float s_red[32];
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
-    const int32_t pos = start_pos + m;
+    int32_t pos = start_pos + m;
+    if constexpr (kPacked) {
+        int32_t seq_b = 0;
+        for (int32_t i = 0; i < pdesc.B; ++i) {
+            if (m >= pdesc.off[i] && m < pdesc.off[i] + pdesc.len[i]) { seq_b = i; break; }
+        }
+        pos = m - pdesc.off[seq_b];
+        max_tokens = pdesc.stride[seq_b];
+        half* base_p = (pdesc.use_uva[seq_b] && kv_uva_base_opt) ? kv_uva_base_opt : kv_pool_576;
+        kv_pool_576 = base_p + static_cast<size_t>(pdesc.slot[seq_b]) * static_cast<size_t>(max_tokens) * 576;
+    }
     const int32_t write_pos = is_swa ? (pos % max_tokens) : ((pos < max_tokens) ? pos : (max_tokens - 1));
-    const bool write_ring = (!kv_linear_opt) || (pos >= start_pos + M - max_tokens);
+    const bool write_ring = kPacked || (!kv_linear_opt) || (pos >= start_pos + M - max_tokens);
 
     const float* kvm = kv_a_M576 + static_cast<size_t>(m) * 576;
     half* kv_ring_dst = write_ring ? (kv_pool_576 + static_cast<size_t>(write_pos) * 576) : nullptr;
-    half* kv_lin_dst  = kv_linear_opt ? (kv_linear_opt + static_cast<size_t>(pos - k_base) * 576) : nullptr;
+    half* kv_lin_dst  = (!kPacked && kv_linear_opt) ? (kv_linear_opt + static_cast<size_t>(pos - k_base) * 576) : nullptr;
 
     float v0 = kvm[tid];
     float v1 = kvm[tid + 256];
@@ -1762,6 +1775,7 @@ __global__ void __launch_bounds__(128, 4) mla_prefill_step1_qlat_tc_kernel(
 //   - 4 Q-tokens x 8 Heads = 32 rows sharing ONE SINGLE sKV[16][584] load in 61.5 KB dynamic SMEM!
 //   - 16 warps (2 row-groups x 8 col-groups of 64 dims): 2x faster KV load, 2x faster QK (4-way K-split = 18 steps!),
 //     1-pass parallel 32-row Softmax, 2x faster PV, AND o_reg halved (32 floats -> ~60 regs/thread, 0 spills!)
+template <bool kPacked>
 __global__ void __launch_bounds__(512, 1) mla_prefill_step2_mqa_ptx_kernel(
     const half* __restrict__ q_all_MH256,
     const half* __restrict__ q_lat_MH512,
@@ -1769,10 +1783,28 @@ __global__ void __launch_bounds__(512, 1) mla_prefill_step2_mqa_ptx_kernel(
     const float* __restrict__ sink_param_H,
     half* __restrict__ c_out_MH512,
     int32_t M, int32_t H_loc, int32_t start_pos, int32_t max_tokens,
-    bool is_swa, int32_t swa_window, float scale, int32_t kv_linear_base) {
+    bool is_swa, int32_t swa_window, float scale, int32_t kv_linear_base,
+    const half* __restrict__ kv_uva_base_opt, PackedSeqDesc pdesc) {
     constexpr int BQ_TOK = 4, H_GRP = 8, ROWS = 32, BK = 16, LD = 584;
     const int h_base = blockIdx.x * H_GRP;
-    const int q_blk  = blockIdx.y * BQ_TOK;
+    int q_blk = blockIdx.y * BQ_TOK;
+    if constexpr (kPacked) {
+        const int32_t ty = static_cast<int32_t>(blockIdx.y);
+        int32_t seq_b = 0;
+        for (int32_t i = 0; i < pdesc.B; ++i) {
+            if (ty >= pdesc.tile_off[i] && ty < pdesc.tile_off[i + 1]) { seq_b = i; break; }
+        }
+        const int32_t seg_off = pdesc.off[seq_b];
+        q_all_MH256 += static_cast<size_t>(seg_off) * H_loc * 256;
+        q_lat_MH512 += static_cast<size_t>(seg_off) * H_loc * 512;
+        c_out_MH512 += static_cast<size_t>(seg_off) * H_loc * 512;
+        M           = pdesc.len[seq_b];
+        q_blk       = (ty - pdesc.tile_off[seq_b]) * BQ_TOK;
+        max_tokens  = pdesc.stride[seq_b];
+        const half* base_p = (pdesc.use_uva[seq_b] && kv_uva_base_opt) ? kv_uva_base_opt : kv_pool_576;
+        kv_pool_576 = base_p + static_cast<size_t>(pdesc.slot[seq_b]) * static_cast<size_t>(max_tokens) * 576;
+        start_pos   = 0;
+    }
     const int tid    = threadIdx.x;    // 0..511 (16 warps!)
     const int warp   = tid >> 5;       // 0..15
     const int lane   = tid & 31;
@@ -3999,6 +4031,33 @@ __global__ void __launch_bounds__(512, 1) sm75_w4a8_moe_down_bm128_v17_kernel(
     }
 }
 
+__global__ void __launch_bounds__(256) gather_packed_tail_states_kernel(
+    const float* __restrict__ pf_streams_M4D,
+    float* __restrict__ sp_streams_B4D,
+    PackedSeqDesc pdesc, int32_t D4) {
+    const int b = blockIdx.x;
+    if (b >= pdesc.B) return;
+    const int32_t last_m = pdesc.off[b] + pdesc.len[b] - 1;
+    const float4* src = reinterpret_cast<const float4*>(pf_streams_M4D + static_cast<size_t>(last_m) * D4);
+    float4* dst = reinterpret_cast<float4*>(sp_streams_B4D + static_cast<size_t>(b) * D4);
+    const int n4 = D4 >> 2;
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) dst[i] = src[i];
+}
+
+__global__ void __launch_bounds__(256) scatter_packed_anchor_h_kernel(
+    const half* __restrict__ normed_BD,
+    half* __restrict__ batch_anchor_h,
+    PackedSeqDesc pdesc, int32_t D) {
+    const int b = blockIdx.x;
+    if (b >= pdesc.B) return;
+    const int32_t sl = pdesc.slot[b];
+    if (sl < 0 || sl >= 16) return;
+    const uint4* src = reinterpret_cast<const uint4*>(normed_BD + static_cast<size_t>(b) * D);
+    uint4* dst = reinterpret_cast<uint4*>(batch_anchor_h + static_cast<size_t>(sl) * D);
+    const int n8 = D >> 3;
+    for (int i = threadIdx.x; i < n8; i += blockDim.x) dst[i] = src[i];
+}
+
 } // namespace
 
 // =============================================================================
@@ -4106,10 +4165,22 @@ void launch_batched_kv_norm_mrope_store(
                 kv_pool_576, swa_linear_kv_opt, k_base, prefix_len, max_tokens);
         }
     }
-    batched_kv_norm_mrope_store_kernel<<<M, 256, 0, stream>>>(
+    PackedSeqDesc empty_desc{};
+    batched_kv_norm_mrope_store_kernel<false><<<M, 256, 0, stream>>>(
         kv_a_M576, kv_a_norm_w, q_buf_MH256, M, num_q_heads, kv_pool_576,
         start_pos, max_tokens, is_swa, rope_theta, rms_eps,
-        (is_swa ? swa_linear_kv_opt : nullptr), k_base);
+        (is_swa ? swa_linear_kv_opt : nullptr), k_base, nullptr, empty_desc);
+}
+
+void launch_batched_kv_norm_mrope_store_packed(
+    const float* kv_a_M576, const float* kv_a_norm_w,
+    half* q_buf_MH256, int32_t M_tot, int32_t num_q_heads,
+    half* kv_vram_base, half* kv_uva_base, const PackedSeqDesc& desc,
+    bool is_swa, float rope_theta, float rms_eps, cudaStream_t stream) {
+    if (M_tot <= 0 || desc.B <= 0) return;
+    batched_kv_norm_mrope_store_kernel<true><<<M_tot, 256, 0, stream>>>(
+        kv_a_M576, kv_a_norm_w, q_buf_MH256, M_tot, num_q_heads, kv_vram_base,
+        0, 0, is_swa, rope_theta, rms_eps, nullptr, 0, kv_uva_base, desc);
 }
 
 void launch_batched_sigmoid_topk_router(
@@ -4402,18 +4473,66 @@ void launch_sm75_mla_prefill_attention(
     int dev = 0;
     cudaGetDevice(&dev);
     if ((s_smem_cfg_mask & (1 << dev)) == 0) {
-        cudaFuncSetAttribute(mla_prefill_step2_mqa_ptx_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
-        cudaFuncSetAttribute(mla_prefill_step2_mqa_ptx_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(mla_prefill_step2_mqa_ptx_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+        cudaFuncSetAttribute(mla_prefill_step2_mqa_ptx_kernel<false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         s_smem_cfg_mask |= (1 << dev);
     }
+    PackedSeqDesc empty_desc{};
     dim3 g2((H_loc + 7) / 8, (M + 3) / 4, 1);
-    mla_prefill_step2_mqa_ptx_kernel<<<g2, 512, kMlaDynSmem, stream>>>(
+    mla_prefill_step2_mqa_ptx_kernel<false><<<g2, 512, kMlaDynSmem, stream>>>(
         q_all_MH256, q_lat_MH512_scratch, kv_pool_576, sink_param_H, c_out_MH512_scratch,
-        M, H_loc, start_pos, max_tokens, is_swa, swa_window, scale, kv_linear_base);
+        M, H_loc, start_pos, max_tokens, is_swa, swa_window, scale, kv_linear_base, nullptr, empty_desc);
 
     dim3 g3(256 / 64, (M + 63) / 64, H_loc);
     mla_prefill_step3_wv_tc_kernel<<<g3, 128, 0, stream>>>(
         c_out_MH512_scratch, w_v_i8_H256x512, w_v_sc_H256, out_all_MH256, M, H_loc);
+}
+
+void launch_sm75_mla_prefill_attention_packed(
+    const half* q_all_MH256,
+    const int8_t* w_knope_T_i8_H512x192, const float* w_knope_T_sc_H512,
+    const int8_t* w_v_i8_H256x512, const float* w_v_sc_H256,
+    const half* kv_vram_base, const half* kv_uva_base, const PackedSeqDesc& desc,
+    const float* sink_param_H,
+    half* q_lat_MH512_scratch, half* c_out_MH512_scratch, half* out_all_MH256,
+    int32_t M_tot, int32_t H_loc, bool is_swa, int32_t swa_window, float scale, cudaStream_t stream) {
+    if (M_tot <= 0 || desc.B <= 0) return;
+    dim3 g1(512 / 64, (M_tot + 63) / 64, H_loc);
+    mla_prefill_step1_qlat_tc_kernel<<<g1, 128, 0, stream>>>(
+        q_all_MH256, w_knope_T_i8_H512x192, w_knope_T_sc_H512, q_lat_MH512_scratch, M_tot, H_loc, scale);
+
+    constexpr size_t kMlaDynSmem = (32 * 584 + 16 * 584 + 2048 + 32 * 16) * sizeof(half) + 3 * 32 * sizeof(float);
+    static thread_local int s_smem_packed_mask = 0;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if ((s_smem_packed_mask & (1 << dev)) == 0) {
+        cudaFuncSetAttribute(mla_prefill_step2_mqa_ptx_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
+        cudaFuncSetAttribute(mla_prefill_step2_mqa_ptx_kernel<true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        s_smem_packed_mask |= (1 << dev);
+    }
+    const int32_t total_q_tiles = desc.tile_off[desc.B];
+    dim3 g2((H_loc + 7) / 8, total_q_tiles, 1);
+    mla_prefill_step2_mqa_ptx_kernel<true><<<g2, 512, kMlaDynSmem, stream>>>(
+        q_all_MH256, q_lat_MH512_scratch, kv_vram_base, sink_param_H, c_out_MH512_scratch,
+        M_tot, H_loc, 0, 0, is_swa, swa_window, scale, -1, kv_uva_base, desc);
+
+    dim3 g3(256 / 64, (M_tot + 63) / 64, H_loc);
+    mla_prefill_step3_wv_tc_kernel<<<g3, 128, 0, stream>>>(
+        c_out_MH512_scratch, w_v_i8_H256x512, w_v_sc_H256, out_all_MH256, M_tot, H_loc);
+}
+
+void launch_gather_packed_tail_states(
+    const float* pf_streams_M4D, float* sp_streams_B4D,
+    const PackedSeqDesc& desc, int32_t D, cudaStream_t stream) {
+    if (desc.B <= 0) return;
+    gather_packed_tail_states_kernel<<<desc.B, 256, 0, stream>>>(pf_streams_M4D, sp_streams_B4D, desc, 4 * D);
+}
+
+void launch_scatter_packed_anchor_h(
+    const half* normed_BD, half* batch_anchor_h,
+    const PackedSeqDesc& desc, int32_t D, cudaStream_t stream) {
+    if (desc.B <= 0) return;
+    scatter_packed_anchor_h_kernel<<<desc.B, 256, 0, stream>>>(normed_BD, batch_anchor_h, desc, D);
 }
 
 void launch_sm75_w4a8_grouped_moe_prefill(
@@ -4536,5 +4655,6 @@ void launch_sm75_w4a8_grouped_moe_prefill(
         }
     }
 }
+
 } // namespace cuda_ops
 } // namespace huateng

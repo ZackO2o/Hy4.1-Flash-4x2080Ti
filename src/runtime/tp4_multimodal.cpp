@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <thread>
 #include <unistd.h>
 
@@ -575,12 +576,28 @@ Status Hy41Tp4Runner::generate_multimodal(const std::string& prompt,
         if (mm_ids[j] == kImgEnd) last_vis_pos = j + 1;
     }
     const int32_t mm_hot_sink_g = std::clamp((last_vis_pos + 15) >> 2, 16, 768);
+    // Double-buffered async CPU Engram lookup overlapped with GPU prefill (hides 100% CPU Engram latency!)
+    struct MmEngBuf { std::array<std::vector<half>, 4> emb; std::vector<uint8_t> mask; };
+    MmEngBuf mm_eng_bufs[2];
+    int32_t mm_eng_slot = 0;
+    std::future<void> mm_eng_fut;
+    auto compute_mm_eng = [&](int32_t c_off, int32_t c_len, MmEngBuf& dst) {
+        const int32_t p1 = (c_off >= 1) ? mm_ids[c_off - 1] : 120002;
+        const int32_t p2 = (c_off >= 2) ? mm_ids[c_off - 2] : 120002;
+        for (int ei = 0; ei < 4; ++ei) {
+            compute_engram_prefill_cpu(ei, mm_ids.data() + c_off, c_len, p1, p2, dst.emb[ei], dst.mask);
+        }
+    };
+    if (engram_loaded_ && mm_start_off < M) {
+        compute_mm_eng(mm_start_off, std::min(kMmChunk, M - mm_start_off), mm_eng_bufs[0]);
+    }
     int32_t vis_consumed = 0;
     for (int32_t j = 0; j < mm_start_off; ++j) if (mm_ids[j] == kImgTok) ++vis_consumed;
     for (int32_t off = mm_start_off; off < M; off += kMmChunk) {
         touch_progress();
         if (eff_sp.keepalive_tick) eff_sp.keepalive_tick();
         if (eff_sp.cancel_check && eff_sp.cancel_check()) {
+            if (mm_eng_fut.valid()) mm_eng_fut.wait();
             disconnect_cancels_telemetry_.fetch_add(1, std::memory_order_relaxed);
             mm_prefill_canceled = true;
             break;
@@ -590,14 +607,19 @@ Status Hy41Tp4Runner::generate_multimodal(const std::string& prompt,
         int32_t vis_in_chunk = 0;
         for (int32_t j = 0; j < cm; ++j) if (mm_ids[off + j] == kImgTok) ++vis_in_chunk;
 
-        std::array<std::vector<half>, 4> mm_eng_emb;
-        std::vector<uint8_t> mm_eng_mask;
-        if (engram_loaded_) {
-            const int32_t p1 = (off >= 1) ? mm_ids[off - 1] : 120002;
-            const int32_t p2 = (off >= 2) ? mm_ids[off - 2] : 120002;
-            for (int ei = 0; ei < 4; ++ei) {
-                compute_engram_prefill_cpu(ei, mm_ids.data() + off, cm, p1, p2, mm_eng_emb[ei], mm_eng_mask);
-            }
+        if (off > mm_start_off && mm_eng_fut.valid()) {
+            mm_eng_fut.get();
+            mm_eng_slot ^= 1;
+        }
+        const auto& mm_eng_emb  = mm_eng_bufs[mm_eng_slot].emb;
+        const auto& mm_eng_mask = mm_eng_bufs[mm_eng_slot].mask;
+        const int32_t next_off = off + kMmChunk;
+        if (engram_loaded_ && next_off < M) {
+            const int32_t next_cm = std::min(kMmChunk, M - next_off);
+            const int32_t next_sl = mm_eng_slot ^ 1;
+            mm_eng_fut = std::async(std::launch::async, [&, next_off, next_cm, next_sl]() {
+                compute_mm_eng(next_off, next_cm, mm_eng_bufs[next_sl]);
+            });
         }
 
         std::atomic<uint32_t> mm_dsa_rdy[2]  = {{0}, {0}};
@@ -657,8 +679,11 @@ Status Hy41Tp4Runner::generate_multimodal(const std::string& prompt,
                         pf.streams_M4D, w.hc_attn_fn, w.hc_attn_base, w.hc_attn_scale,
                         w.input_layernorm, pf.h_post_M4, need_dsa_idx ? pf.normed_MD : nullptr,
                         pf.x_i8_MD, pf.x_scales_M, cm, D, cfg_.hc_eps, cfg_.rms_norm_eps, stream);
-                    cuda_ops::launch_sm75_w8a8_imma_gemm(pf.x_i8_MD, pf.x_scales_M, w.q_a_proj_i8, w.q_a_scales, pf.q_a_fp32, cm, 512, D, false, stream, 1024, pair_half * 512);
-                    cuda_ops::launch_sm75_w8a8_imma_gemm(pf.x_i8_MD, pf.x_scales_M, w.kv_a_proj_i8, w.kv_a_scales, pf.kv_a_fp32, cm, 288, D, false, stream, 576, pair_half * 288);
+                    cuda_ops::launch_sm75_w8a8_imma_dual_gemm(
+                        pf.x_i8_MD, pf.x_scales_M,
+                        w.q_a_proj_i8, w.q_a_scales, pf.q_a_fp32, 512, 1024, pair_half * 512,
+                        w.kv_a_proj_i8, w.kv_a_scales, pf.kv_a_fp32, 288, 576, pair_half * 288,
+                        cm, D, stream);
                     comm_.nvlink_batched_allgather_pair_fp16(r, pf.q_a_fp32, 512, pf.kv_a_fp32, 288, cm, stream);
                     cuda_ops::launch_batched_rmsnorm_fp32_to_int8(pf.q_a_fp32, w.q_a_layernorm, pf.moe_ws.x_lat_i8, pf.moe_ws.x_lat_scales, cm, 1024, cfg_.rms_norm_eps, stream);
                     cuda_ops::launch_sm75_w8a8_imma_gemm_fp16(pf.moe_ws.x_lat_i8, pf.moe_ws.x_lat_scales, w.q_b_proj_i8, w.q_b_scales, pf.q_buf, cm, H_loc * 256, 1024, false, stream);

@@ -1281,12 +1281,11 @@ bool Hy41Tp4Runner::prefill_packed_slots(const std::vector<std::vector<int32_t>>
                         M_tot, D, cfg_.hc_eps, cfg_.rms_norm_eps, stream);
                 }
 
-                cuda_ops::launch_sm75_w8a8_imma_gemm(
-                    pf.x_i8_MD, pf.x_scales_M, w.q_a_proj_i8, w.q_a_scales,
-                    pf.q_a_fp32, M_tot, 512, D, false, stream, 1024, pair_half * 512);
-                cuda_ops::launch_sm75_w8a8_imma_gemm(
-                    pf.x_i8_MD, pf.x_scales_M, w.kv_a_proj_i8, w.kv_a_scales,
-                    pf.kv_a_fp32, M_tot, 288, D, false, stream, 576, pair_half * 288);
+                cuda_ops::launch_sm75_w8a8_imma_dual_gemm(
+                    pf.x_i8_MD, pf.x_scales_M,
+                    w.q_a_proj_i8, w.q_a_scales, pf.q_a_fp32, 512, 1024, pair_half * 512,
+                    w.kv_a_proj_i8, w.kv_a_scales, pf.kv_a_fp32, 288, 576, pair_half * 288,
+                    M_tot, D, stream);
                 comm_.nvlink_batched_allgather_pair_fp16(r, pf.q_a_fp32, 512, pf.kv_a_fp32, 288, M_tot, stream);
                 cuda_ops::launch_batched_rmsnorm_fp32_to_int8(
                     pf.q_a_fp32, w.q_a_layernorm, pf.moe_ws.x_lat_i8, pf.moe_ws.x_lat_scales,
@@ -1295,31 +1294,89 @@ bool Hy41Tp4Runner::prefill_packed_slots(const std::vector<std::vector<int32_t>>
                     pf.moe_ws.x_lat_i8, pf.moe_ws.x_lat_scales, w.q_b_proj_i8, w.q_b_scales,
                     pf.q_buf, M_tot, H256, 1024, false, stream);
 
-                for (int b = 0; b < B; ++b) {
-                    const int32_t off_b = seg_off[b];
-                    const int32_t len_b = seg_len[b];
-                    const int32_t sl_b  = slots[b];
-                    const bool use_uva_b = (!is_swa && kv.kv_latent_uva_dev != nullptr &&
-                                            slot_in_uva_opt && static_cast<size_t>(b) < slot_in_uva_opt->size() &&
-                                            (*slot_in_uva_opt)[b] != 0);
-                    const int32_t stride_b = is_swa ? kv.slot_stride
-                                                    : (use_uva_b ? eff_uva_stride : eff_vram_stride);
-                    half* kv_base_b = static_cast<half*>(use_uva_b ? kv.kv_latent_uva_dev : kv.kv_latent_vram);
-                    half* kv_slot_ptr = kv_base_b + static_cast<size_t>(sl_b) * static_cast<size_t>(stride_b) * 576;
-                    const bool use_swa_lin = (is_swa && len_b > stride_b);
-                    half* swa_lin_kv = use_swa_lin ? reinterpret_cast<half*>(pf.mlp_gate) : nullptr;
-                    cuda_ops::launch_batched_kv_norm_mrope_store(
-                        pf.kv_a_fp32 + static_cast<size_t>(off_b) * 576, w.kv_a_layernorm,
-                        pf.q_buf + static_cast<size_t>(off_b) * H256, len_b, H_loc,
-                        kv_slot_ptr, 0, stride_b, is_swa, rope_theta, cfg_.rms_norm_eps, stream,
-                        swa_lin_kv, cfg_.sliding_window);
-                    cuda_ops::launch_sm75_mla_prefill_attention(
-                        pf.q_buf + static_cast<size_t>(off_b) * H256,
-                        w.w_knope_T_i8, w.w_knope_T_scales, w.w_v_i8, w.w_v_scales,
-                        use_swa_lin ? swa_lin_kv : kv_slot_ptr,
-                        w.learnable_sink, pf.q_lat, pf.c_out, pf.attn_out + static_cast<size_t>(off_b) * H256,
-                        len_b, H_loc, 0, stride_b, is_swa, cfg_.sliding_window, attn_scale, stream,
-                        std::min(pf.max_m, 2048), use_swa_lin ? 0 : -1);
+                // Single-launch Varlen Packed KV-RoPE-Store + MLA Attention (collapses 4*B launches -> 4 launches/layer!)
+                bool can_varlen_pack = (B <= 16);
+                cuda_ops::PackedSeqDesc pdesc{};
+                if (can_varlen_pack) {
+                    pdesc.B = B;
+                    pdesc.tile_off[0] = 0;
+                    for (int b = 0; b < B; ++b) {
+                        const bool use_uva_b = (!is_swa && kv.kv_latent_uva_dev != nullptr &&
+                                                slot_in_uva_opt && static_cast<size_t>(b) < slot_in_uva_opt->size() &&
+                                                (*slot_in_uva_opt)[b] != 0);
+                        const int32_t stride_b = is_swa ? kv.slot_stride
+                                                        : (use_uva_b ? eff_uva_stride : eff_vram_stride);
+                        if (is_swa && seg_len[b] > stride_b) { can_varlen_pack = false; break; }
+                        pdesc.off[b]      = seg_off[b];
+                        pdesc.len[b]      = seg_len[b];
+                        pdesc.slot[b]     = slots[b];
+                        pdesc.stride[b]   = stride_b;
+                        pdesc.use_uva[b]  = use_uva_b ? 1 : 0;
+                        pdesc.tile_off[b + 1] = pdesc.tile_off[b] + (seg_len[b] + 3) / 4;
+                    }
+                }
+                if (can_varlen_pack) {
+                    half* kv_vram_p = static_cast<half*>(kv.kv_latent_vram);
+                    half* kv_uva_p  = static_cast<half*>(kv.kv_latent_uva_dev);
+                    cuda_ops::launch_batched_kv_norm_mrope_store_packed(
+                        pf.kv_a_fp32, w.kv_a_layernorm, pf.q_buf, M_tot, H_loc,
+                        kv_vram_p, kv_uva_p, pdesc, is_swa, rope_theta, cfg_.rms_norm_eps, stream);
+                    // pf.q_lat & pf.c_out are capped at mla_cap <= 2048 tokens; partition into <=2 sub-packs when M_tot > 2048!
+                    const int32_t mla_cap = std::min(pf.max_m, 2048);
+                    int b0 = 0;
+                    while (b0 < B) {
+                        cuda_ops::PackedSeqDesc sdesc{};
+                        const int32_t base_off = pdesc.off[b0];
+                        int32_t sub_m = 0;
+                        int b1 = b0;
+                        sdesc.tile_off[0] = 0;
+                        while (b1 < B && (sub_m == 0 || sub_m + pdesc.len[b1] <= mla_cap)) {
+                            const int k = b1 - b0;
+                            sdesc.off[k]      = pdesc.off[b1] - base_off;
+                            sdesc.len[k]      = pdesc.len[b1];
+                            sdesc.slot[k]     = pdesc.slot[b1];
+                            sdesc.stride[k]   = pdesc.stride[b1];
+                            sdesc.use_uva[k]  = pdesc.use_uva[b1];
+                            sdesc.tile_off[k + 1] = sdesc.tile_off[k] + (pdesc.len[b1] + 3) / 4;
+                            sub_m += pdesc.len[b1];
+                            ++b1;
+                        }
+                        sdesc.B = b1 - b0;
+                        cuda_ops::launch_sm75_mla_prefill_attention_packed(
+                            pf.q_buf + static_cast<size_t>(base_off) * H256,
+                            w.w_knope_T_i8, w.w_knope_T_scales, w.w_v_i8, w.w_v_scales,
+                            kv_vram_p, kv_uva_p, sdesc, w.learnable_sink,
+                            pf.q_lat, pf.c_out, pf.attn_out + static_cast<size_t>(base_off) * H256,
+                            sub_m, H_loc, is_swa, cfg_.sliding_window, attn_scale, stream);
+                        b0 = b1;
+                    }
+                } else {
+                    for (int b = 0; b < B; ++b) {
+                        const int32_t off_b = seg_off[b];
+                        const int32_t len_b = seg_len[b];
+                        const int32_t sl_b  = slots[b];
+                        const bool use_uva_b = (!is_swa && kv.kv_latent_uva_dev != nullptr &&
+                                                slot_in_uva_opt && static_cast<size_t>(b) < slot_in_uva_opt->size() &&
+                                                (*slot_in_uva_opt)[b] != 0);
+                        const int32_t stride_b = is_swa ? kv.slot_stride
+                                                        : (use_uva_b ? eff_uva_stride : eff_vram_stride);
+                        half* kv_base_b = static_cast<half*>(use_uva_b ? kv.kv_latent_uva_dev : kv.kv_latent_vram);
+                        half* kv_slot_ptr = kv_base_b + static_cast<size_t>(sl_b) * static_cast<size_t>(stride_b) * 576;
+                        const bool use_swa_lin = (is_swa && len_b > stride_b);
+                        half* swa_lin_kv = use_swa_lin ? reinterpret_cast<half*>(pf.mlp_gate) : nullptr;
+                        cuda_ops::launch_batched_kv_norm_mrope_store(
+                            pf.kv_a_fp32 + static_cast<size_t>(off_b) * 576, w.kv_a_layernorm,
+                            pf.q_buf + static_cast<size_t>(off_b) * H256, len_b, H_loc,
+                            kv_slot_ptr, 0, stride_b, is_swa, rope_theta, cfg_.rms_norm_eps, stream,
+                            swa_lin_kv, cfg_.sliding_window);
+                        cuda_ops::launch_sm75_mla_prefill_attention(
+                            pf.q_buf + static_cast<size_t>(off_b) * H256,
+                            w.w_knope_T_i8, w.w_knope_T_scales, w.w_v_i8, w.w_v_scales,
+                            use_swa_lin ? swa_lin_kv : kv_slot_ptr,
+                            w.learnable_sink, pf.q_lat, pf.c_out, pf.attn_out + static_cast<size_t>(off_b) * H256,
+                            len_b, H_loc, 0, stride_b, is_swa, cfg_.sliding_window, attn_scale, stream,
+                            std::min(pf.max_m, 2048), use_swa_lin ? 0 : -1);
+                    }
                 }
 
                 const bool next_has_eng = (l + 1 < cfg_.num_hidden_layers) && engram_loaded_ &&
@@ -1327,21 +1384,38 @@ bool Hy41Tp4Runner::prefill_packed_slots(const std::vector<std::vector<int32_t>>
                 run_prefill_attn_out_and_mlp_on_rank(r, l, M_tot, (l + 1 < cfg_.num_hidden_layers) && !next_has_eng, false);
             }
 
-            for (int b = 0; b < B; ++b) {
-                int32_t last_m = seg_off[b] + seg_len[b] - 1;
-                cudaMemcpyAsync(sp.streams_M4D + static_cast<size_t>(b) * 4 * D,
-                                pf.streams_M4D + static_cast<size_t>(last_m) * 4 * D,
-                                static_cast<size_t>(4 * D) * sizeof(float), cudaMemcpyDeviceToDevice, stream);
-            }
-            cuda_ops::launch_batched_hc_head_and_final_norm(
-                sp.streams_M4D, d_hc_head_fn_[r], d_hc_head_base_[r], d_hc_head_scale_[r],
-                d_final_norm_[r], sp.h_MD, sp.normed_MD, B, D, cfg_.hc_eps, cfg_.rms_norm_eps, stream);
-            if (sp.batch_anchor_h) {
+            if (B <= 16) {
+                cuda_ops::PackedSeqDesc tail_desc{};
+                tail_desc.B = B;
                 for (int b = 0; b < B; ++b) {
-                    if (slots[b] >= 0 && slots[b] < 16) {
-                        cudaMemcpyAsync(sp.batch_anchor_h + static_cast<size_t>(slots[b]) * D,
-                                        sp.normed_MD + static_cast<size_t>(b) * D,
-                                        static_cast<size_t>(D) * sizeof(half), cudaMemcpyDeviceToDevice, stream);
+                    tail_desc.off[b]  = seg_off[b];
+                    tail_desc.len[b]  = seg_len[b];
+                    tail_desc.slot[b] = slots[b];
+                }
+                cuda_ops::launch_gather_packed_tail_states(pf.streams_M4D, sp.streams_M4D, tail_desc, D, stream);
+                cuda_ops::launch_batched_hc_head_and_final_norm(
+                    sp.streams_M4D, d_hc_head_fn_[r], d_hc_head_base_[r], d_hc_head_scale_[r],
+                    d_final_norm_[r], sp.h_MD, sp.normed_MD, B, D, cfg_.hc_eps, cfg_.rms_norm_eps, stream);
+                if (sp.batch_anchor_h) {
+                    cuda_ops::launch_scatter_packed_anchor_h(sp.normed_MD, sp.batch_anchor_h, tail_desc, D, stream);
+                }
+            } else {
+                for (int b = 0; b < B; ++b) {
+                    int32_t last_m = seg_off[b] + seg_len[b] - 1;
+                    cudaMemcpyAsync(sp.streams_M4D + static_cast<size_t>(b) * 4 * D,
+                                    pf.streams_M4D + static_cast<size_t>(last_m) * 4 * D,
+                                    static_cast<size_t>(4 * D) * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+                }
+                cuda_ops::launch_batched_hc_head_and_final_norm(
+                    sp.streams_M4D, d_hc_head_fn_[r], d_hc_head_base_[r], d_hc_head_scale_[r],
+                    d_final_norm_[r], sp.h_MD, sp.normed_MD, B, D, cfg_.hc_eps, cfg_.rms_norm_eps, stream);
+                if (sp.batch_anchor_h) {
+                    for (int b = 0; b < B; ++b) {
+                        if (slots[b] >= 0 && slots[b] < 16) {
+                            cudaMemcpyAsync(sp.batch_anchor_h + static_cast<size_t>(slots[b]) * D,
+                                            sp.normed_MD + static_cast<size_t>(b) * D,
+                                            static_cast<size_t>(D) * sizeof(half), cudaMemcpyDeviceToDevice, stream);
+                        }
                     }
                 }
             }
