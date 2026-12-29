@@ -588,6 +588,7 @@ public:
     // Static-Graph-Compatible Zero-Overhead Uncensoring (Exact BF16 Writer Overlay OR Rank-2 Post-Norm Switch)
     Status set_uncensor_overlay(const std::string& safetensors_path);
     Status load_uncensor_pack(const std::string& safetensors_path, bool enable_by_default = true);
+    void load_dfly_uncensor_adapter(const std::string& default_path, TieredMemoryManager& mem);
     void set_uncensor_default(bool enabled);
     bool uncensor_default() const { return uncensor_loaded_ && uncensor_default_.load(); }
     bool uncensor_loaded() const { return uncensor_loaded_; }
@@ -921,7 +922,8 @@ private:
         double draft_ms_ema = 1.2;
         double verify_ms_ema[17] = {};
         bool   verify_seen[17] = {};
-        double single_ms_ema = 11.1;
+        double single_ms_ema = 11.4;
+        bool   single_seen = false;
 
         void begin_sequence() {
             logit_bias = 0.0;

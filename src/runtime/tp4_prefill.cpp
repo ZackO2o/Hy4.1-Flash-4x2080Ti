@@ -833,8 +833,12 @@ int32_t Hy41Tp4Runner::prefill_tokens_batched(const std::vector<int32_t>& tokens
                             R_DIM, inter_local, cfg_.swiglu_limit, stream);
                         pmark(9);
 
-                        // Overlap M1 SharedDown(sh_m1_i8 -> sh_m1_out) behind NVLink PairReduce!
-                        // (pf.mlp_up holds [M0*D | M1*D] FP16 = 24 MiB inside 54 MiB buffer -> 0 extra VRAM!)
+                        const float s_sdn = uncensor_loaded_ ? h_unc_scales_[l][1] : 0.0f;
+                        const float s_rup = uncensor_loaded_ ? h_unc_scales_[l][2] : 0.0f;
+                        const bool direct_m1_ar = (s_sdn == 0.0f && s_rup == 0.0f);
+
+                        // Overlap M1 SharedDown(sh_m1_i8 -> ar_h+M0*D directly when no Rank-2 FFN uncensor!) behind NVLink PairReduce!
+                        // (AR1(M1) already completed above and AR2(M0) only touches ar_h[0..M0*D-1], eliminating ~492 MB D2D copies/chunk!)
                         half* lat_out_h = reinterpret_cast<half*>(pf.latent_out_fp32);
                         cudaEventRecord(pf.ev_comp0, stream);
                         cudaStreamWaitEvent(pf.comm_stream, pf.ev_comp0, 0);
@@ -844,12 +848,10 @@ int32_t Hy41Tp4Runner::prefill_tokens_batched(const std::vector<int32_t>& tokens
                         cuda_ops::launch_sm75_w8a8_imma_gemm_fp16(
                             sh_m1_i8, sh_m1_sc,
                             w.shared_down_i8, w.shared_down_scales,
-                            sh_m1_out, M1, D, inter_local, false, stream);
+                            direct_m1_ar ? (ar_h + static_cast<size_t>(M0) * D) : sh_m1_out,
+                            M1, D, inter_local, false, stream);
                         cudaStreamWaitEvent(stream, pf.ev_ar0, 0);
                         pmark(10);
-
-                        const float s_sdn = uncensor_loaded_ ? h_unc_scales_[l][1] : 0.0f;
-                        const float s_rup = uncensor_loaded_ ? h_unc_scales_[l][2] : 0.0f;
 
                         // B1: M0 Quant + RUP + 8-Tok Fused Uncensor(sh_m0_out + rup -> ar_h!) -> fire AR2(M0) EARLY!
                         cuda_ops::launch_quant_fp16_to_int8_per_token(
@@ -915,9 +917,7 @@ int32_t Hy41Tp4Runner::prefill_tokens_batched(const std::vector<int32_t>& tokens
                                     true, D, pair_half * (D / 2));
                             }
                         } else {
-                            cudaMemcpyAsync(ar_h + static_cast<size_t>(M0) * D, sh_m1_out,
-                                            static_cast<size_t>(M1) * D * sizeof(half),
-                                            cudaMemcpyDeviceToDevice, stream);
+                            // direct_m1_ar == true: M1 SharedDown already wrote directly into ar_h + M0*D!
                             cuda_ops::launch_sm75_w8a8_imma_gemm_fp16(
                                 pf.x_i8_MD + static_cast<size_t>(M0) * R_DIM, pf.x_scales_M + M0,
                                 w.routed_up_i8, w.routed_up_scales,

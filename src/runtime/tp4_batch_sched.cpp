@@ -1479,10 +1479,12 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
             const bool bspec_allowed = (!bspec_env || std::atoi(bspec_env) != 0);
 
             // Hardware-calibrated concurrency spec policy (from live HT_BPROF on 4x RTX 2080 Ti):
-            //   - B <= 6 (M_tot <= 12): Batched DFly2.1 K=1 + SpecMem has positive ROI.
-            //   - B = 7..16: Pure graphed B=8 / B=16 runs fastest without DFly overhead!
+            //   - B <= dfly_max_b (default 6, M_tot <= 12): Batched DFly2.1 K=1 + SpecMem has positive ROI.
+            //   - B = 7..16: 0 ms CPU SpecMem K=1 when all slots hit (exact M_tot=2*B <= 32 bucket, 0 graph thrash!), else pure graphed B!
+            const char* dfly_b_env = std::getenv("HUATENG_BATCH_DFLY_MAX_B");
+            const int32_t dfly_max_b = dfly_b_env ? std::clamp(std::atoi(dfly_b_env), 0, 8) : 6;
             bool dfly_allowed_now = dfly_[0].loaded && spec_[0].batch_anchor_h &&
-                                    bspec_allowed && active_B >= 2 && active_B <= 6;
+                                    bspec_allowed && active_B >= 2 && active_B <= dfly_max_b;
             if (dfly_allowed_now && bspec_cooldown > 0) {
                 --bspec_cooldown;
                 dfly_allowed_now = false;
@@ -1496,7 +1498,7 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
             int32_t n_dfly_need = 0;
             int32_t total_drafts = 0;
 
-            if (bspec_allowed && active_B >= 2 && active_B <= 8) {
+            if (bspec_allowed && active_B >= 2 && active_B <= 16) {
                 bool all_slots_safe_k1 = true;
                 bool all_slots_safe_k3 = (active_B <= 8 && active_B * 4 <= 32);
                 int32_t k3_mem_hits = 0;

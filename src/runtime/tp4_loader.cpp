@@ -1718,7 +1718,64 @@ Status Hy41Tp4Runner::load_dfly_tp4(TieredMemoryManager& mem) {
     std::printf("[HuaTeng] Loaded Ultra-Lean TP=4 DFly2.1 + W4A8-MLP (53MB) + Native-INT4-LC=%s (6.7MB) + FR-Spec-HotVocab=%d (%d/GPU) + ConfHead=%s!\n",
                 dfly_[0].has_lc ? "ON" : "OFF", dfly_[0].hot_vocab_local * kRanks, dfly_[0].hot_vocab_local,
                 dfly_[0].has_conf_head ? "ON" : "OFF");
+    if (unc_overlay_applied_.load(std::memory_order_relaxed) > 0) {
+        // Exact BF16 Writer Overlay (v3 lambda=0.65) preserves Stock DFly2.1 alignment natively;
+        // allow opt-in draft adapter via HUATENG_DFLY_UNC_PACK without auto-loading an L2-MSE pack.
+        load_dfly_uncensor_adapter("none", mem);
+    }
     return Status::OK();
+}
+
+void Hy41Tp4Runner::load_dfly_uncensor_adapter(const std::string& default_path, TieredMemoryManager& mem) {
+    if (!dfly_[0].loaded || dfly_[0].unc_rank > 0) return;
+    std::string dfly_unc_path;
+    if (const char* env_p = std::getenv("HUATENG_DFLY_UNC_PACK"); env_p && env_p[0] != '\0') {
+        dfly_unc_path = env_p;
+    } else {
+        dfly_unc_path = default_path;
+    }
+    WeightLoader dwl;
+    if (dfly_unc_path == "none" || !dwl.open_safetensors_file(dfly_unc_path)) return;
+    const auto* mt_A = dwl.find("dfly_unc_A");
+    const auto* mt_B = dwl.find("dfly_unc_B");
+    const auto* mt_b = dwl.find("dfly_unc_bias");
+    if (!mt_A || !mt_B || mt_A->shape.size() != 2 || mt_B->shape.size() != 2 ||
+        mt_A->shape[1] != cfg_.hidden_size || mt_B->shape[0] != cfg_.hidden_size ||
+        mt_A->shape[0] != mt_B->shape[1] || mt_A->shape[0] <= 0 || mt_A->shape[0] > 64) {
+        return;
+    }
+    const int32_t R = static_cast<int32_t>(mt_A->shape[0]);
+    // Pre-transpose B [D, R] -> B_T [R, D] FP16 once on host for 100% coalesced half2 GPU reads!
+    std::vector<uint16_t> b_trans(static_cast<size_t>(R) * cfg_.hidden_size);
+    const auto* b_src = static_cast<const uint16_t*>(mt_B->host_ptr);
+    for (int32_t d = 0; d < cfg_.hidden_size; ++d) {
+        for (int32_t k = 0; k < R; ++k) {
+            uint16_t v = b_src[static_cast<size_t>(d) * R + k];
+            if (mt_B->dtype == DType::BF16) {
+                half h = __float2half(bf16_bits_to_f32(v));
+                std::memcpy(&v, &h, 2);
+            }
+            b_trans[static_cast<size_t>(k) * cfg_.hidden_size + d] = v;
+        }
+    }
+    for (int r = 0; r < kRanks; ++r) {
+        dfly_[r].unc_A    = upload_bf16_rows_fp16(mt_A, 0, R, cfg_.hidden_size, r, mem);
+        void* d_bt = mem.alloc_vram(b_trans.size() * sizeof(uint16_t), r);
+        if (d_bt) {
+            cudaSetDevice(r);
+            cudaMemcpy(d_bt, b_trans.data(), b_trans.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+        }
+        dfly_[r].unc_B    = static_cast<const half*>(d_bt);
+        dfly_[r].unc_bias = mt_b ? upload_bf16_rows_fp16(mt_b, 0, 1, cfg_.hidden_size, r, mem) : nullptr;
+        dfly_[r].unc_rank = (dfly_[r].unc_A && dfly_[r].unc_B) ? R : 0;
+    }
+    if (dfly_[0].unc_rank > 0) {
+        const bool is_overlay = (unc_overlay_applied_.load(std::memory_order_relaxed) > 0 && d_uncensor_enabled_[0] == nullptr);
+        std::printf("[HuaTeng G2] Loaded Draft-Only On-Policy Uncensor Adapter (%s | R=%d | %.2f MiB/GPU | %s!)\n",
+                    dfly_unc_path.c_str(), R,
+                    (static_cast<double>(R) * cfg_.hidden_size * 4.0 + (mt_b ? cfg_.hidden_size * 2.0 : 0.0)) / (1024.0 * 1024.0),
+                    is_overlay ? "overlay-always-on" : "toggle-linked");
+    }
 }
 
 
@@ -1835,55 +1892,8 @@ Status Hy41Tp4Runner::load_uncensor_pack(const std::string& safetensors_path, bo
                 safetensors_path.c_str(), (4.0 * expected_uv) / (1024.0 * 1024.0),
                 active_writers, enable_by_default ? "ON" : "OFF");
 
-    // Auto-load Draft-Only On-Policy Uncensor Alignment Adapter (~0.38 MiB/GPU, 0 Target impact!)
-    {
-        std::string dfly_unc_path;
-        if (const char* env_p = std::getenv("HUATENG_DFLY_UNC_PACK"); env_p && env_p[0] != '\0') {
-            dfly_unc_path = env_p;
-        } else {
-            dfly_unc_path = "/data/adapters/hy41_dfly_unc_r32_magnus.safetensors";
-        }
-        WeightLoader dwl;
-        if (dfly_[0].loaded && dfly_unc_path != "none" && dwl.open_safetensors_file(dfly_unc_path)) {
-            const auto* mt_A = dwl.find("dfly_unc_A");
-            const auto* mt_B = dwl.find("dfly_unc_B");
-            const auto* mt_b = dwl.find("dfly_unc_bias");
-            if (mt_A && mt_B && mt_A->shape.size() == 2 && mt_B->shape.size() == 2 &&
-                mt_A->shape[1] == cfg_.hidden_size && mt_B->shape[0] == cfg_.hidden_size &&
-                mt_A->shape[0] == mt_B->shape[1] && mt_A->shape[0] > 0 && mt_A->shape[0] <= 64) {
-                const int32_t R = static_cast<int32_t>(mt_A->shape[0]);
-                // Pre-transpose B [D, R] -> B_T [R, D] FP16 once on host for 100% coalesced half2 GPU reads!
-                std::vector<uint16_t> b_trans(static_cast<size_t>(R) * cfg_.hidden_size);
-                const auto* b_src = static_cast<const uint16_t*>(mt_B->host_ptr);
-                for (int32_t d = 0; d < cfg_.hidden_size; ++d) {
-                    for (int32_t k = 0; k < R; ++k) {
-                        uint16_t v = b_src[static_cast<size_t>(d) * R + k];
-                        if (mt_B->dtype == DType::BF16) {
-                            half h = __float2half(bf16_bits_to_f32(v));
-                            std::memcpy(&v, &h, 2);
-                        }
-                        b_trans[static_cast<size_t>(k) * cfg_.hidden_size + d] = v;
-                    }
-                }
-                for (int r = 0; r < kRanks; ++r) {
-                    dfly_[r].unc_A    = upload_bf16_rows_fp16(mt_A, 0, R, cfg_.hidden_size, r, *mem_);
-                    void* d_bt = mem_->alloc_vram(b_trans.size() * sizeof(uint16_t), r);
-                    if (d_bt) {
-                        cudaSetDevice(r);
-                        cudaMemcpy(d_bt, b_trans.data(), b_trans.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
-                    }
-                    dfly_[r].unc_B    = static_cast<const half*>(d_bt);
-                    dfly_[r].unc_bias = mt_b ? upload_bf16_rows_fp16(mt_b, 0, 1, cfg_.hidden_size, r, *mem_) : nullptr;
-                    dfly_[r].unc_rank = (dfly_[r].unc_A && dfly_[r].unc_B) ? R : 0;
-                }
-                if (dfly_[0].unc_rank > 0) {
-                    std::printf("[HuaTeng G2] Loaded Draft-Only On-Policy Uncensor Adapter (%s | R=%d | %.2f MiB/GPU | toggle-linked!)\n",
-                                dfly_unc_path.c_str(), R,
-                                (static_cast<double>(R) * cfg_.hidden_size * 4.0 + (mt_b ? cfg_.hidden_size * 2.0 : 0.0)) / (1024.0 * 1024.0));
-                }
-            }
-        }
-    }
+    // Auto-load Draft-Only On-Policy Uncensor Alignment Adapter (~0.38..0.76 MiB/GPU, 0 Target impact!)
+    load_dfly_uncensor_adapter("/data/adapters/hy41_dfly_unc_r32_magnus.safetensors", *mem_);
     return Status::OK();
 }
 
