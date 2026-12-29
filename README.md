@@ -6,18 +6,18 @@
   <a href="./README.ja.md">日本語</a>
 </p>
 
-<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.5.1 — Hy4.1-Flash on 4x RTX 2080 Ti 22GB" width="100%"/>
+<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.5.2 — Hy4.1-Flash on 4x RTX 2080 Ti 22GB" width="100%"/>
 
 <br/><br/>
 
-# HuaTeng (`v1.5.1`)
+# HuaTeng (`v1.5.2`)
 
-### **63.5B MoE + 118 GiB DDR4 Engram · 1M Context · 112.2 / 116.5 EN/ZH Prose · 169.3 Codegen · 305.0 Refactor · 469.8 C=16 Burst · 5,614 tok/s 81K Prefill · 117.5 ms Warm TTFT · 70.7 tok/s 32K Multimodal — on 4× RTX 2080 Ti 22GB**
+### **63.5B MoE + 118 GiB DDR4 Engram · 1M Context · 112.2 / 129.4 EN/ZH Prose · 169.3 Codegen · 305.0 Refactor · 469.8 C=16 Burst · 5,614 tok/s 81K Prefill · 103 ms Warm TTFT · 70.7 tok/s 32K Multimodal · 4K Pin-Sys Loop-Safe Agents — on 4× RTX 2080 Ti 22GB**
 
 *100% Clean-Room Native C++20 & CUDA SM75 Inference Engine for `Tencent-Hunyuan/Hy4.1-flash-INT4`. Zero Python. Zero PyTorch. Zero Register Spills.*
 
 <p>
-  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.5.1"><img src="https://img.shields.io/badge/Release-v1.5.1-00e5ff?style=for-the-badge" alt="Release v1.5.1"/></a>
+  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.5.2"><img src="https://img.shields.io/badge/Release-v1.5.2-00e5ff?style=for-the-badge" alt="Release v1.5.2"/></a>
   <img src="https://img.shields.io/badge/CUDA-SM75_Turing-10d994?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA SM75"/>
   <img src="https://img.shields.io/badge/Kernel_Audit-0_Spills_|_0_Warns-3898ff?style=for-the-badge" alt="0 Spills"/>
   <img src="https://img.shields.io/badge/Spec_Verify-TVD%3D0_Lossless-a878ff?style=for-the-badge" alt="TVD=0 Lossless"/>
@@ -32,42 +32,43 @@
 
 Everyone told you **2018 Turing GPUs are obsolete** for frontier MoE models with **1M context**, **multimodal vision**, **long-horizon coding agents**, and **real-time multi-user serving**.
 
-**HuaTeng `v1.5.1` proves them wrong.** Built from the ground up in **100% original C++20 and hand-tuned CUDA SM75 PTX**, HuaTeng squeezes every drop out of four 22GB-modded **RTX 2080 Ti** cards (`88 GiB VRAM` + `247 GiB ECC DDR4`) to serve the full **63.5B `Tencent-Hunyuan/Hy4.1-flash-INT4`** (including its **118.2 GiB 4-layer DDR4 Engram**, **27-layer AnyRes-ViT + 3D M-RoPE**, and **1,048,576-token context**) at datacenter-class speed — with **zero accuracy degradation (`TVD = 0`)**, **>104 tok/s EN & ZH cold prose**, **169.3 tok/s codegen**, **305.0 tok/s code refactoring**, **469.8 tok/s C=16 burst**, **varying-coordinate zero-false-positive SVG/JSON loop protection**, and **token-level zero-leak tool calling** (while trimming **`-3,268` net lines of dead code** vs `v1.5.0`).
+**HuaTeng `v1.5.2` proves them wrong.** Built from the ground up in **100% original C++20 and hand-tuned CUDA SM75 PTX**, HuaTeng squeezes every drop out of four 22GB-modded **RTX 2080 Ti** cards (`88 GiB VRAM` + `247 GiB ECC DDR4`) to serve the full **63.5B `Tencent-Hunyuan/Hy4.1-flash-INT4`** (including its **118.2 GiB 4-layer DDR4 Engram**, **27-layer AnyRes-ViT + 3D M-RoPE**, and **1,048,576-token context**) at datacenter-class speed — with **zero accuracy degradation (`TVD = 0`)**, **112.2 / 129.4 tok/s EN/ZH cold prose**, **169.3 tok/s codegen**, **305.0 tok/s code refactoring**, **469.8 tok/s C=16 burst**, **4K-pinned long-horizon coding agent resilience**, **cross-turn `A→B→A→B` loop breaking**, and **25s graceful `SIGTERM` connection draining**.
 
-> **TL;DR Highlights (100% Live Measured on 4× RTX 2080 Ti 22GB — `v1.5.1`, `17/17` Production Soak PASS):**
-> - **110++ tok/s Single-Stream Prose & Record Code/Burst (`TVD = 0` + Full 120K DFly2.1 + `M<=8` Fused MLA Step-3 + Async SpecMem Overlap)**: **`103.4–112.2 tok/s`** EN cold prose (`57–113 ms` TTFT) · **`110.2–116.5 tok/s`** ZH cold prose (`56 ms` TTFT) · **`90.9 tok/s`** EN creative (`T=0.7`) · **`169.3 tok/s`** C++20 codegen · **`305.0 tok/s`** cold code refactoring · **`304.6` cold / `430.2 tok/s` warm** JSON `1..100` · **`462.5–469.8 tok/s`** C=16 short burst (`258 ms` avg TTFT) · **`4,587 tok/s`** 16-user packed prefill (`5,792` tok, `16/16` exact zero-bleed via single-launch varlen KV-store & MLA attention) · **`5,071` cold / `55,806 tok/s` warm SWA-Bridge** 4K prefill
+> **TL;DR Highlights (100% Live Measured on 4× RTX 2080 Ti 22GB — `v1.5.2`, Production Soak Verified):**
+> - **110–129 tok/s Single-Stream Prose & Record Code/Burst (`TVD = 0` + Full 120K DFly2.1 + `M<=8` Fused MLA Step-3 + Async SpecMem Overlap)**: **`103.4–112.2 tok/s`** EN cold prose · **`110.2–129.4 tok/s`** ZH cold prose · **`90.9 tok/s`** EN creative (`T=0.7`) · **`169.3 tok/s`** C++20 codegen · **`305.0 tok/s`** cold code refactoring · **`304.6` cold / `430.2 tok/s` warm** JSON `1..100` · **`462.5–469.8 tok/s`** C=16 short burst (`258 ms` avg TTFT) · **`4,587 tok/s`** 16-user packed prefill (`5,792` tok, `16/16` exact zero-bleed via single-launch varlen KV-store & MLA attention)
+> - **Long-Horizon 109K Coding Agent Resilience (`v1.5.2` Root-Fixed)**:
+>   - **4K System + `# Tools` Pinning & Full 10,560-Slot Warm Hot-VRAM**: Scans up to `16,384` tokens for `<｜hy_end:opensource｜>` so 4K–12K agent prompts pin **`4,096` tokens** (fixing the `64`-token fallback that evicted `# Tools`), keeps full **`10,476` Hot-VRAM slots** on warm turns (`114–122 ms` TTFT, **`123.0 tok/s`** decode at **109K context**), and expands the contiguous local window to **`6,144` tokens** to eliminate multi-turn amnesia
+>   - **Full-Vocab `prev8` Drift Suppression + Cross-Turn `A→B→A→B` Loop Breaker + 25s Graceful Drain**: Masks `DSM`/`' DSM'`, `' │'`, and all `27` punctuation-merged `<`-ending BPE tokens across an 8-token lookback; scrubs interrupted empty/dirty `< | 调用 | >`/`< | DSML |` assistant history; breaks repeating 1-cycle (`A,A,A`) and 2-cycle (`A,B,A,B`) tool loops cleanly with zero KV-prefix disruption; drains in-flight requests up to 25s on `SIGTERM`
 > - **100K–1M Text & Multimodal Long-Context Breakthroughs**:
->   - **Text 32K / 81K / 131K**: **`4,788–5,614 tok/s`** cold prefill (`3/3` exact needles across all tiers), **`84.4 tok/s`** steady-state cold 81K decode (`Eviction-Bloom <0.5ms` live patch), **`117.5–120.3 ms`** warm Turn-2 TTFT & **`165.5–170.4 tok/s`** warm decode (`2/2` exact), live `128K→256K→1M` UVA growth + automatic SSD-TRIM reclaim
->   - **Multimodal 32K–1M (`generate_multimodal`)**: 1-Pass TC DSA sparse prefill (`O(M)` vs `O(M^2)`) + **NVLink Pair-Leader DSA Twin Broadcast** + **double-buffered async CPU Engram** + **`10,560`-slot Hot-VRAM-INT8 + CUDA Graph** (exact 3D M-RoPE `rope_delta`, visual sink pinning & salience gate) + queue/chunk disconnect cancellation & 5s SSE keepalive → **`2,788–2,984 tok/s`** 28K multimodal prefill, **`66.0–70.7 tok/s`** decode (**`7.1×` faster** than PCIe UVA), **`3/3` needles + image color exact**
-> - **W83 Overthinking, Loop-Protocol & SVG False-Kill Root Fixes**:
->   - **Zero-Alloc Varying-Payload Structured Template Exemption**: Exempts valid varying-coordinate SVG/XML/JSON templates (`<line x1="230" y1="360" x2=.../>` spokes) from content loop kills (**`D_suffix` `end with </svg>.`: `0/2 → 2/2` valid closed XML**, `0` false kills) while still catching stuck duplicate loops
->   - **Thinking Multi-Word Phrase Guard & Standardized Loop-Abort Protocol**: Catches coordinate-planning spirals early (`B_mtt4096`: `rtok 2,854 → 1,993`, `50.5s → 39.7s`, valid XML); maps content `hit_loop` to OpenAI-standard **`finish_reason="length"`** (`max_tokens` / `incomplete`) + **`huateng_metrics.loop_broken=true`** so proxies never normalize loop aborts back into `"stop"`
->   - **Precision, Drift & Code Hygiene**: `M<=8` fused MLA parity (`0` spills), `16`-target `prev6` token-level DSML/tool drift guard (`0%` `pwsh` leak), calibrated uncensor (`flumoxadine` cold+warm **2/2 clean**, `pulitzer_high` **Brandon Som / *Tripas***, `Solaris` **Stanisław Lem**), **`-3,000+` net LOC** vs `v1.5.0`, **`BUILD_RC=0`**, **`0` warnings**, **`0` register spills**, **`0` watchdog faults**
+>   - **Text 32K / 82K / 131K**: **`4,788–5,614 tok/s`** cold prefill (`3/3` exact needles across all tiers), **`84.4 tok/s`** steady-state cold 81K decode, **`102.6–117.5 ms`** warm Turn-2 TTFT & **`159.0–170.4 tok/s`** warm decode (`2/2` exact), live `128K→256K→1M` UVA growth + automatic SSD-TRIM reclaim
+>   - **Multimodal 32K–1M (`generate_multimodal`)**: 1-Pass TC DSA sparse prefill (`O(M)` vs `O(M^2)`) + **NVLink Pair-Leader DSA Twin Broadcast** + **double-buffered async CPU Engram** + **`10,560`-slot Hot-VRAM-INT8 + CUDA Graph** (exact 3D M-RoPE `rope_delta`, visual+system sink pinning up to 4K & salience gate) + queue/chunk disconnect cancellation & 5s SSE keepalive → **`2,951–2,984 tok/s`** 30K multimodal prefill, **`66.0–70.7 tok/s`** decode (**`7.1×` faster** than PCIe UVA), **`3/3` needles + exact RGB color**
+> - **W83 Overthinking, SVG False-Kill & Hygiene**: Varying-payload structured template exemption (**`D_suffix` `2/2` valid closed XML**, `0` false kills), thinking multi-word phrase guard, OpenAI-standard **`finish_reason="length"`** + **`huateng_metrics.loop_broken=true`**, **`BUILD_RC=0`**, **`0` warnings**, **`0` register spills**, **`0` watchdog faults**
 
 ---
 
 ## Live Performance & Quality Dashboard
 
 <div align="center">
-  <img src="./docs/images/benchmarks.png" alt="HuaTeng v1.5.0 Measured Performance & Quality Dashboard" width="100%"/>
+  <img src="./docs/images/benchmarks.png" alt="HuaTeng v1.5.2 Measured Performance & Quality Dashboard" width="100%"/>
 </div>
 
-### `v1.3.2 → v1.5.1` Verified Progression (Same 4× RTX 2080 Ti 22GB Hardware, Live `huateng.service`)
+### `v1.3.2 → v1.5.2` Verified Progression (Same 4× RTX 2080 Ti 22GB Hardware, Live `huateng.service`)
 
-| Benchmark (Live API Suite) | `v1.3.2` Baseline | `v1.5.1` Live Measured | Delta | Key `v1.5.1` Mechanism |
+| Benchmark (Live API Suite) | `v1.3.2` Baseline | `v1.5.2` Live Measured | Delta | Key `v1.5.2` Mechanism |
 | :--- | :---: | :---: | :---: | :--- |
-| **EN Prose (`T=0.0`, 256–512 tok)** | `90.5 tok/s` | **`103.4 – 112.2 tok/s`** | **`+24.0%`** | Full 120K DFly2.1 + `M<=8` Fused MLA Step-3 + Async SpecMem |
-| **CN Prose (`T=0.0`, 256–512 tok)** | `85.8 tok/s` | **`110.2 – 116.5 tok/s`** | **`+35.8%`** | Full 120K CJK Vocab + `M<=8` Fused MLA + 2-Seg Async Engram |
+| **EN Prose (`T=0.0`, 256–512 tok)** | `90.5 tok/s` | **`104.4 – 112.2 tok/s`** | **`+24.0%`** | Full 120K DFly2.1 + `M<=8` Fused MLA Step-3 + Async SpecMem |
+| **CN Prose (`T=0.0`, 256–512 tok)** | `85.8 tok/s` | **`110.2 – 129.4 tok/s`** | **`+50.8%`** | Full 120K CJK Vocab + `M<=8` Fused MLA + 2-Seg Async Engram |
 | **EN Creative Prose (`T=0.7`)** | `83.4 tok/s` | **`90.9 tok/s`** (`89.0` wall) | **`+9.0%`** | Causal `M_stage1=1` Flat-Prose Bypass + Coupled Gumbel-Max (`TVD=0`) |
 | **Code Generation (`T=0.0`, 512 tok)** | `110.8 tok/s` | **`169.3 tok/s`** (`166.0` wall) | **`+52.8%`** | Full 120K Vocab + `M<=8` Fused MLA + SpecMem v2 |
 | **Code Refactoring (`T=0.0`, cold)** | `136.7 tok/s` | **`305.0 tok/s`** (`248.5` wall) | **`+123.1%`** | Full 120K DFly2.1 + `M<=8` Fused MLA Gate + SpecMem Tail-Chain |
 | **Structured JSON `1..100` (`T=0.0`)** | `268.2 tok/s` | **`304.6` cold / `430.2` warm** | **`+60.4%`** | SpecMem v2 + Pre-Captured Lean & `top64` CUDA Graphs |
-| **100K Cold UVA Prefill (81K–87K)** | `3,726.3 tok/s` | **`4,788 – 5,614 tok/s`** (`3/3`) | **`+50.7%`** | Posted-Write Cross-NUMA AR + 128K Startup UVA + Eviction-Bloom |
-| **100K Warm Turn-2 TTFT / Decode** | `173.8 ms / 78` | **`117.5 ms / 165.5–170.4 tok/s`** | **`-32% TTFT / 2.1×`** | L1-UVA (`2.9ms`) + Async SpecMem + 5,280-Slot Hot-VRAM-INT8 |
-| **Multimodal 32K (Image + 28K tok)** | `9.9 tok/s` dec | **`2,984 pf / 66–70.7 dec`** (`3/3`) | **`7.1×` decode** | 1-Pass TC DSA + NVLink Twin + Async Engram + 10K Hot-VRAM-INT8 |
+| **109K Coding Agent (5K Sys+Tools)** | `pin=64` / drift | **`pin=4,096` · `114ms` / `123 tok/s`** | **`64×` sys pin** | 16K EOS Scan + Full `10,476` Warm Slots + `6K` Local + `A→B` Breaker |
+| **82K–100K Cold UVA Prefill** | `3,726.3 tok/s` | **`4,815 – 5,614 tok/s`** (`3/3`) | **`+50.7%`** | Posted-Write Cross-NUMA AR + 128K Startup UVA + Eviction-Bloom |
+| **82K–100K Warm Turn-2 TTFT / Dec** | `173.8 ms / 78` | **`102.6 ms / 159.0–170.4 tok/s`** | **`-41% TTFT / 2.2×`** | L1-UVA (`2.9ms`) + Async SpecMem + Hot-VRAM-INT8 |
+| **Multimodal 32K (Image + 29K tok)** | `9.9 tok/s` dec | **`2,984 pf / 68.4–70.7 dec`** (`3/3`) | **`7.1×` decode** | 1-Pass TC DSA + NVLink Twin + Async Engram + 10K Hot-VRAM-INT8 |
 | **Packed C=16 Prefill (5.8K tok)** | Serial `4*B` | **`4,587 tok/s` (`16/16` exact)** | **`32×` fewer launches** | Single-Launch Varlen Packed KV-Store + MLA + `dual_gemm` |
 | **Concurrent C=16 Short Burst** | `304.1 tok/s` | **`462.5 – 469.8 tok/s`** (`258ms`) | **`+54.5%`** | Burst-Settle All-in-VRAM + Single-Launch Varlen + 4-Head L1 MLA |
-| **`D_suffix` SVG & `B_mtt4096`** | `0/2` / `2,854 rtok` | **`2/2` XML / `1,993 rtok`** | **Root-Fixed** | Varying-Payload Template Exemption + Thinking Phrase Guard |
+| **`D_suffix` SVG & `A→B` Tool Loop** | `0/2` / stuck | **`2/2` XML / Clean Summary Exit** | **Root-Fixed** | Varying-Payload Template Exemption + Cross-Turn Loop Breaker |
 
 ### Long-Context Latency Breakthroughs, Prefill & Multi-User Scaling
 
@@ -83,7 +84,7 @@ Everyone told you **2018 Turing GPUs are obsolete** for frontier MoE models with
 | **Concurrent C=8 Burst** | **`355.8 tok/s`** aggregate | `~44.5 tok/s` per active user |
 | **Concurrent C=16 Burst** | **`432.0 tok/s`** aggregate | `~27.0 tok/s` per user · `M >= 16` Group-128 INT8 2× Cross-PCIe AR |
 
-### Production & User-Perspective Verification (`v1.5.0` Live Audited)
+### Production & User-Perspective Verification (`v1.5.2` Live Audited)
 
 | Suite | Scenarios Verified | Result |
 | :--- | :--- | :---: |
@@ -114,10 +115,10 @@ HuaTeng is co-designed for commodity dual-socket servers equipped with modded 22
 ## System Architecture & Execution Logic
 
 <div align="center">
-  <img src="./docs/images/architecture.png" alt="HuaTeng v1.5.0 Hardware Topology and Execution Pipeline" width="100%"/>
+  <img src="./docs/images/architecture.png" alt="HuaTeng v1.5.2 Hardware Topology and Execution Pipeline" width="100%"/>
 </div>
 
-### How Every Request Flows (6-Stage `v1.5.0` Execution Logic)
+### How Every Request Flows (6-Stage `v1.5.2` Execution Logic)
 
 1. **Stage 1 — Zero-Copy Ingress, `O(N)` Trie BPE & AnyRes-ViT Frontend**
    Parses OpenAI (`/v1/chat/completions`, `/v1/responses`) and Anthropic (`/v1/messages`) requests in a **single pass** via zero-allocation `TopLevelJsonIndex` (replacing ~25 full-body JSON scans). Text encodes through a flat **`O(N)` Trie + zero-alloc integer-pair BPE tokenizer** (`62.1 ms` on 130K tokens, **`1,846×` faster**, 100% bit-exact with canonical greedy punctuation such as `://`, `::`, `->`, `":"`, `="`). Images run through the native **27-layer AnyRes-ViT + 3D M-RoPE** (`20.6 ms` cold, `0.15 ms` SHA-256 hit, **`0-px`** GUI click error). The public API serves a single default uncensored model (`Hy4.1-flash-INT4`) with its **Rank-2 Uncensor Delta (`3.94 MiB/GPU`)** locked ON.
@@ -128,7 +129,7 @@ HuaTeng is co-designed for commodity dual-socket servers equipped with modded 22
 3. **Stage 3 — Hybrid W4A8 Prefill & 4-Tier 1M-Token KV Hierarchy**
    Prompts execute via native SM75 **W4A8 chunked prefill** (`4,428–4,988 tok/s`). KV states span four seamless tiers:
    - **L1 Resident Lossless FP16 UVA (`18.2 MiB`)**: Pinned 30-layer SWA ring snapshot delivering **`2.86 ms` (`107×` faster)** warm-turn restore with zero multi-turn INT8 requantization drift — bringing **96K–121K Warm Agent TTFT** to **`172–201 ms`**.
-   - **Tier-1 VRAM**: Exact FP16 for all 30 SWA-512 layers + compressed **Hot-VRAM-INT8** for the 12 DSA-MLA layers, with **Hot-VRAM System/Tools Prefix Pinning** (up to `3,072` tokens) so agent definitions stay resident.
+   - **Tier-1 VRAM**: Exact FP16 for all 30 SWA-512 layers + compressed **Hot-VRAM-INT8** (`10,560` slots) for the 12 DSA-MLA layers, with **Hot-VRAM System + `# Tools` Prefix Pinning (up to `4,096` tokens)** and up to **`6,144` contiguous recent tokens** so 100K+ coding agents keep both tool schemas and recent turns resident.
    - **Tier-2 NUMA Pinned UVA**: Zero-copy host pool scaling to **1,048,576 tokens**, queried sparsely by the **12/12 DSA Indexer** (exact 12-probe + 18-iter binary threshold + NVLink twin broadcast).
    - **Tier-3 Incremental Host Prefix Cache + Salience Bloom**: Incremental CPU salience and incremental UVA save eliminate redundant full-prefix re-scans while protecting rare needles (**`3/3` exact** from 26K to 1M).
 
@@ -202,7 +203,7 @@ In production (`--serve`), HuaTeng exposes **one single default uncensored model
 
 ### 5. Verify Health & Query APIs
 ```bash
-# 1. Health check (returns version "1.5.1", cache/watchdog telemetry & capabilities)
+# 1. Health check (returns version "1.5.2", cache/watchdog telemetry & capabilities)
 curl -s http://127.0.0.1:8080/health | jq .
 
 # 2. List exposed model (single default uncensored model: Hy4.1-flash-INT4)

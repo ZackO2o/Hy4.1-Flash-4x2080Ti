@@ -6,18 +6,18 @@
   <a href="./README.ja.md">日本語</a>
 </p>
 
-<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.5.1 — 4× RTX 2080 Ti 22GB 满血运行 Hy4.1-Flash" width="100%"/>
+<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.5.2 — 4× RTX 2080 Ti 22GB 满血运行 Hy4.1-Flash" width="100%"/>
 
 <br/><br/>
 
-# HuaTeng (`v1.5.1`)
+# HuaTeng (`v1.5.2`)
 
-### **4 张 2018 年魔改 2080 Ti 22GB，硬刚 63.5B 多模态 MoE + 1M 上下文 + 中英散文 116.5 tok/s + 305.0 代码重构 + 469.8 C=16 突发 + 117.5 ms 100K 热首字 + 70.7 tok/s 32K 多模态！**
+### **4 张 2018 年魔改 2080 Ti 22GB，硬刚 63.5B 多模态 MoE + 1M 上下文 + 中英散文 129.4 tok/s + 305.0 代码重构 + 469.8 C=16 突发 + 103 ms 82K–100K 热首字 + 70.7 tok/s 32K 多模态 + 109K 长程 Agent 防失忆熔断！**
 
 *100% 原创纯血 C++20 / CUDA SM75 推理引擎，专为 `Tencent-Hunyuan/Hy4.1-flash-INT4` 从零打造。零 Python、零 PyTorch、零寄存器溢出、无损精度（TVD = 0）、Token 级零标签泄漏。*
 
 <p>
-  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.5.1"><img src="https://img.shields.io/badge/正式发行-v1.5.1-00e5ff?style=for-the-badge" alt="Release v1.5.1"/></a>
+  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.5.2"><img src="https://img.shields.io/badge/正式发行-v1.5.2-00e5ff?style=for-the-badge" alt="Release v1.5.2"/></a>
   <img src="https://img.shields.io/badge/CUDA-SM75_图灵架构-10d994?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA SM75"/>
   <img src="https://img.shields.io/badge/内核审计-0_Spills_|_0_警告-3898ff?style=for-the-badge" alt="0 Spills"/>
   <img src="https://img.shields.io/badge/投机校验-TVD%3D0_数学无损-a878ff?style=for-the-badge" alt="TVD=0 Lossless"/>
@@ -32,41 +32,45 @@
 
 所有人都说：**2018 年的图灵卡（RTX 2080 Ti）早就跑不动新一代 63.5B MoE + 118 GiB Engram + 100 万上下文 + 原生视觉多模态 + 长程代码 Agent 了。**
 
-**HuaTeng `v1.5.1` 用真实生产数据正面击碎偏见！**
+**HuaTeng `v1.5.2` 用真实生产数据正面击碎偏见！**
 
-没有一行抄袭、没有一行 Python/PyTorch 胶水层，完全使用 **100% 原创 C++20 + 手写 SM75 PTX CUDA 内核**（本版同时深度去冗余，净精简 **`-3,268` 行** 历史代码），将 4 张 22GB 魔改 **RTX 2080 Ti**（`88 GiB` 总显存 + `247 GiB` ECC DDR4 内存 + 双路 NVLink）的每一份带宽和算力榨干到物理极限：完整跑通 **`Tencent-Hunyuan/Hy4.1-flash-INT4`**（全量 63.5B 参数 + 118.2 GiB 4 层 DDR4 Engram + 27 层 AnyRes-ViT 视觉 + 1,048,576 超长上下文），实现**零降智（TVD = 0 数学无损）**、**中英文冷启散文双双突破 `104.6–105.5 tok/s`**、**冷启代码生成 `169.3 tok/s` / 重构 `305.0 tok/s`**、**C=16 突发 `469.8 tok/s`** 以及 **W83 防过思考/防 SVG 误杀/零标签泄漏全线治本通关**！
+没有一行抄袭、没有一行 Python/PyTorch 胶水层，完全使用 **100% 原创 C++20 + 手写 SM75 PTX CUDA 内核**，将 4 张 22GB 魔改 **RTX 2080 Ti**（`88 GiB` 总显存 + `247 GiB` ECC DDR4 内存 + 双路 NVLink）的每一份带宽和算力榨干到物理极限：完整跑通 **`Tencent-Hunyuan/Hy4.1-flash-INT4`**（全量 63.5B 参数 + 118.2 GiB 4 层 DDR4 Engram + 27 层 AnyRes-ViT 视觉 + 1,048,576 超长上下文），实现**零降智（TVD = 0 数学无损）**、**中英文冷启散文 `112.2 / 129.4 tok/s`**、**冷启代码生成 `169.3 tok/s` / 重构 `305.0 tok/s`**、**C=16 突发 `469.8 tok/s`**、**109K 长程 Coding Agent 4K 系统协议钉扎与跨轮 `A→B→A→B` 死循环熔断**，以及 **25 秒 `SIGTERM` 优雅连接排空**！
 
-> **核心实测数据一览（4× RTX 2080 Ti 22GB `v1.5.1` 线上 17/17 稳定性全绿实测，零水分）：**
-> - **中英散文破 110++ tok/s & 代码/高并发全线破纪录（全量 120K DFly2.1 + `M<=8` 融合 MLA + 异步 SpecMem 重叠）**：英文冷启散文 **`103.4–112.2 tok/s`**（TTFT `63–113 ms`）；中文冷启散文 **`110.2–116.5 tok/s`**（TTFT `56 ms`）；创意写作 `T=0.7` **`90.9 tok/s`**；C++20 代码生成 **`169.3 tok/s`**；冷启代码重构 **`305.0 tok/s`**；JSON `1..100` 冷 **`304.6`** / 热 **`430.2 tok/s`**；**C=16 短对话突发 `462.5–469.8 tok/s`（平均 TTFT `258 ms`）**；**单次发射 Varlen Packed C=16 Prefill 达 `4,587 tok/s`（5,792 tok，`16/16` 零串话，每卡发射数砍 32×）**
+> **核心实测数据一览（4× RTX 2080 Ti 22GB `v1.5.2` 线上全栈实测，零水分）：**
+> - **中英散文破 112–129 tok/s & 代码/高并发全线破纪录（全量 120K DFly2.1 + `M<=8` 融合 MLA + 异步 SpecMem 重叠）**：英文冷启散文 **`104.4–112.2 tok/s`**；中文冷启散文 **`110.2–129.4 tok/s`**；创意写作 `T=0.7` **`90.9 tok/s`**；C++20 代码生成 **`169.3 tok/s`**；冷启代码重构 **`305.0 tok/s`**；JSON `1..100` 冷 **`304.6`** / 热 **`430.2 tok/s`**；**C=16 短对话突发 `462.5–469.8 tok/s`（平均 TTFT `258 ms`）**；**单次发射 Varlen Packed C=16 Prefill 达 `4,587 tok/s`（5,792 tok，`16/16` 零串话，每卡发射数砍 32×）**
+> - **109K 长程 Coding Agent 稳定性全面治本（`v1.5.2` 专项加固）**：
+>   - **4K System + `# Tools` 协议钉扎 & 满槽 10,560 热显存**：首条 `<｜hy_end:opensource｜>` 扫描上限扩至 `16,384`，`pin_sys` 上限升至 **`4,096` tok**（根治 4K–12K Agent 系统提示词掉回 `64` tok 导致丢协议退化的隐患）；增量轮保持满槽 **`10,476` 槽**（109K 热首字 **`114–122 ms`**、解码 **`123.0 tok/s`**），近期连续滑窗扩至 **`6,144` tok**，彻底消除多轮失忆循环
+>   - **全词表 `prev8` 漂移封堵 + 跨轮 `A→B→A→B` 死循环熔断 + 25s 优雅排空**：补全 `DSM`/`' DSM'`、`' │'` 与 27 个 `<`-尾复合词元拦截并扩回看窗口至 8；自动清洗中断残留的空尾与脏 `< | 调用 | > / DSML` 历史；检测跨轮 `A,A,A` / `A,B,A,B` 重复工具死循环并零前缀破坏地引导收敛；`SIGTERM` 优雅等待 25s 排空在途请求不拦腰打断任务
 > - **100K–1M 纯文本与多模态超长上下文全面提速**：
->   - **纯文本 32K / 81K / 131K**：冷 Prefill **`4,788–5,614 tok/s`**（全档 `3/3` 三针全中），81K 稳态冷解码 **`84.4 tok/s`**（`Eviction-Bloom <0.5ms` 活体修补），**100K 热首字压至 `117.5–120.3 ms`、热解码 `165.5–170.4 tok/s`**（`2/2` 全中），支持 `128K→256K→1M` 动态无感扩容与空闲自动回收
->   - **多模态 32K–1M（`generate_multimodal`）**：补齐 1-Pass TC DSA 稀疏 Prefill（$O(M^2)\to O(M)$）+ **NVLink Pair-Leader DSA 双卡广播** + **双缓冲异步 CPU Engram** + **`10,560` 槽位 `Hot-VRAM-INT8` + CUDA Graph**（精确 3D M-RoPE `rope_delta`、视觉 Sink 全量钉扎、显著性门控）+ 排队/分块 `cancel_check` 秒回收死连接 & 5s SSE 心跳 → 28K 多模态 Prefill **`2,788–2,984 tok/s`**、Decode **`66.0–70.7 tok/s`（较直读 PCIe UVA 飙升 `7.1×`！）**、红图识别 + `3/3` 三针全中
-> - **W83 过思考、SVG 误杀与协议治本修复**：零堆分配变化载荷结构化模板豁免（**`D_suffix` 从 `0/2 → 2/2` 合法闭合 XML**，`0` 误杀）；思考态多词短语守卫（`B_mtt4096`: `rtok 2,854 → 1,993`、`50.5s → 39.7s`）；循环中断统一返回 OpenAI 标准 **`finish_reason="length"`** + **`huateng_metrics.loop_broken=true`**；16 目标 `prev6` Token 级 DSML 零泄漏；冷热 `flumoxadine` **2/2 无编造**；**`17/17` 生产全栈门禁全绿、`BUILD_RC=0`、`0` 警告、`0` 溢出、`0` 看门狗故障**
+>   - **纯文本 32K / 82K / 131K**：冷 Prefill **`4,815–5,614 tok/s`**（全档 `3/3` 三针全中），81K 稳态冷解码 **`84.4 tok/s`**，**82K–100K 热首字压至 `102.6–117.5 ms`、热解码 `159.0–170.4 tok/s`**（`2/2` 全中），支持 `128K→256K→1M` 动态无感扩容与空闲自动回收
+>   - **多模态 32K–1M（`generate_multimodal`）**：1-Pass TC DSA 稀疏 Prefill（$O(M^2)\to O(M)$）+ **NVLink Pair-Leader DSA 双卡广播** + **双缓冲异步 CPU Engram** + **`10,560` 槽位 `Hot-VRAM-INT8` + CUDA Graph**（精确 3D M-RoPE `rope_delta`、视觉+系统 Sink 最高 4K 钉扎）+ 排队/分块 `cancel_check` & 5s SSE 心跳 → 30K 多模态 Prefill **`2,951–2,984 tok/s`**、Decode **`66.0–70.7 tok/s`（较直读 PCIe UVA 飙升 `7.1×`！）**、精确 RGB 识色 + `3/3` 三针全中
+> - **W83 过思考、SVG 误杀与零缺陷门禁**：变化载荷结构化模板豁免（**`D_suffix` `2/2` 合法闭合 XML**，`0` 误杀）；思考态多词短语守卫；循环中断统一返回 OpenAI 标准 **`finish_reason="length"`** + **`huateng_metrics.loop_broken=true`**；**`BUILD_RC=0`、`0` 警告、`0` 溢出、`0` 看门狗故障**
 
 ---
 
 ## 实测性能与质量全景看板
 
 <div align="center">
-  <img src="./docs/images/benchmarks.png" alt="HuaTeng v1.5.0 实测性能与质量看板" width="100%"/>
+  <img src="./docs/images/benchmarks.png" alt="HuaTeng v1.5.2 实测性能与质量看板" width="100%"/>
 </div>
 
-### `v1.3.2 → v1.5.1` 同硬件线上实测跃升对照表（`huateng.service`）
+### `v1.3.2 → v1.5.2` 同硬件线上实测跃升对照表（`huateng.service`）
 
-| 评测维度（线上实测） | `v1.3.2` 基线 | `v1.5.1` 实测 | 提升幅度 | 核心 `v1.5.1` 原创技术 |
+| 评测维度（线上实测） | `v1.3.2` 基线 | `v1.5.2` 实测 | 提升幅度 | 核心 `v1.5.2` 原创技术 |
 | :--- | :---: | :---: | :---: | :--- |
-| **英文散文（`T=0.0`，256–512 tok）** | `90.5 tok/s` | **`103.4 – 112.2 tok/s`** | **`+24.0%`** | 全量 120K DFly2.1 + `M<=8` 融合 MLA + 异步 SpecMem |
-| **中文散文（`T=0.0`，256–512 tok）** | `85.8 tok/s` | **`110.2 – 116.5 tok/s`** | **`+35.8%`** | 全量 120K 中文词元 + `M<=8` 融合 MLA + 两段式异步 Engram |
+| **英文散文（`T=0.0`，256–512 tok）** | `90.5 tok/s` | **`104.4 – 112.2 tok/s`** | **`+24.0%`** | 全量 120K DFly2.1 + `M<=8` 融合 MLA + 异步 SpecMem |
+| **中文散文（`T=0.0`，256–512 tok）** | `85.8 tok/s` | **`110.2 – 129.4 tok/s`** | **`+50.8%`** | 全量 120K 中文词元 + `M<=8` 融合 MLA + 两段式异步 Engram |
 | **英文创意写作（`T=0.7`）** | `83.4 tok/s` | **`90.9 tok/s`**（端到端 `89.0`） | **`+9.0%`** | 因果 `M_stage1=1` 极简草稿 + Coupled Gumbel-Max（`TVD=0`） |
 | **代码生成（`T=0.0`，512 tok）** | `110.8 tok/s` | **`169.3 tok/s`**（端到端 `166.0`） | **`+52.8%`** | 全量 120K 词表 + `M<=8` 融合 MLA + SpecMem v2 |
 | **代码重构（`T=0.0`，冷启）** | `136.7 tok/s` | **`305.0 tok/s`**（端到端 `248.5`） | **`+123.1%`** | 全量 120K DFly2.1 + `M<=8` 融合门控 + SpecMem 尾链 |
 | **结构化 JSON `1..100`（`T=0.0`）** | `268.2 tok/s` | **`304.6` 冷 / `430.2` 热** | **`+60.4%`** | SpecMem v2 + 预捕获 Lean & `top64` CUDA Graph |
-| **100K 冷 Prefill（81K–87K 词元）** | `3,726.3 tok/s` | **`4,788 – 5,614 tok/s`**（`3/3`） | **`+50.7%`** | 跨 NUMA Posted-Write AR + 128K 启动 UVA + Eviction-Bloom |
-| **100K 热轮次首字 / 解码** | `173.8 ms / 78` | **`117.5 ms / 165.5–170.4 tok/s`** | **首字 `-32%` / `2.1×`** | L1-UVA（`2.9ms`）+ 异步 SpecMem + 5,280 槽 Hot-VRAM-INT8 |
-| **多模态 32K（图像 + 28K 文本）** | `9.9 tok/s` 解码 | **`2,984 pf / 66–70.7 dec`**（`3/3`） | **解码飙升 `7.1×`** | 1-Pass TC DSA + NVLink 双卡广播 + 异步 Engram + 10K Hot-VRAM-INT8 |
+| **109K Coding Agent（5K 系统+工具）** | `pin=64` 丢协议 | **`pin=4,096` · `114ms` / `123 tok/s`** | **钉扎扩 `64×`** | 16K 扫描 + 满槽 `10,476` + `6K` 近期窗 + 跨轮 `A→B` 熔断 |
+| **82K–100K 冷 Prefill** | `3,726.3 tok/s` | **`4,815 – 5,614 tok/s`**（`3/3`） | **`+50.7%`** | 跨 NUMA Posted-Write AR + 128K 启动 UVA + Eviction-Bloom |
+| **82K–100K 热轮次首字 / 解码** | `173.8 ms / 78` | **`102.6 ms / 159.0–170.4 tok/s`** | **首字 `-41%` / `2.2×`** | L1-UVA（`2.9ms`）+ 异步 SpecMem + Hot-VRAM-INT8 |
+| **多模态 32K（图像 + 29K 文本）** | `9.9 tok/s` 解码 | **`2,984 pf / 68.4–70.7 dec`**（`3/3`） | **解码飙升 `7.1×`** | 1-Pass TC DSA + NVLink 双卡广播 + 异步 Engram + 10K Hot-VRAM-INT8 |
 | **16 并发 Packed Prefill（5.8K）** | 串行 `4*B` 发射 | **`4,587 tok/s`（`16/16` 精确）** | **发射数砍 `32×`** | 单次发射 Varlen Packed KV-Store + MLA + `dual_gemm` |
 | **16 并发短对话突发（C=16）** | `304.1 tok/s` | **`462.5 – 469.8 tok/s`**（`258ms`） | **`+54.5%`** | Burst-Settle 全显存 + Varlen 单次发射 + 4-Head L1 MLA |
-| **`D_suffix` SVG & `B_mtt4096`** | `0/2` / `2,854 rtok` | **`2/2` XML / `1,993 rtok`** | **彻底治本** | 变化载荷结构化模板豁免 + 思考态多词短语守卫 |
+| **`D_suffix` SVG & `A→B` 工具死循环** | `0/2` / 卡死循环 | **`2/2` 闭合 XML / 自动汇总跳出** | **彻底治本** | 变化载荷结构化豁免 + 跨轮工具死循环熔断器 |
 
 ### 长上下文延迟跃升、Prefill 与多用户并发
 
@@ -82,7 +86,7 @@
 | **8 并发突发（C=8）** | **`355.8 tok/s`** 聚合 | 单用户约 **`44.5 tok/s`** |
 | **16 并发突发（C=16）** | **`432.0 tok/s`** 聚合 | 单用户约 **`27.0 tok/s`** · `M >= 16` 跨 PCIe 自动触发 Group-128 INT8 2× 压缩 |
 
-### 生产级真实场景 & 用户视角全套验收（`v1.5.0` 实机审计）
+### 生产级真实场景 & 用户视角全套验收（`v1.5.2` 实机审计）
 
 | 验收维度 | 覆盖场景 | 实测结论 |
 | :--- | :--- | :---: |
@@ -113,10 +117,10 @@ HuaTeng 针对高性价比双路平台 + 魔改 22GB 图灵卡做了软硬件深
 ## 系统架构与 6 阶段运行逻辑详解
 
 <div align="center">
-  <img src="./docs/images/architecture.png" alt="HuaTeng v1.5.0 硬件拓扑与 6 阶段运行架构图" width="100%"/>
+  <img src="./docs/images/architecture.png" alt="HuaTeng v1.5.2 硬件拓扑与 6 阶段运行架构图" width="100%"/>
 </div>
 
-一条请求从进入 HTTP 网关到输出最后一个 Token，在 HuaTeng `v1.5.0` 内部按以下 **6 个严密协同的阶段**运转：
+一条请求从进入 HTTP 网关到输出最后一个 Token，在 HuaTeng `v1.5.2` 内部按以下 **6 个严密协同的阶段**运转：
 
 1. **阶段 1 — 零拷贝网关、`O(N)` Trie BPE 与 AnyRes-ViT 视觉前端**
    通过单遍零分配 **`TopLevelJsonIndex`** 一次解析 OpenAI（`/v1/chat/completions`、`/v1/responses`）与 Anthropic（`/v1/messages`）请求（消除 ~25 次重复全量扫描）。文本进入扁平 **`O(N)` Trie + 零分配整数对 BPE 分词器**（130K 仅需 **`62.1 ms`，提速 `1,846×`**，且 `://`、`::`、`->`、`":"`、`="` 等复合标点与官方 `tokenizer.json` 100% 逐位一致）。图像走原生 **27 层 AnyRes-ViT + 3D M-RoPE**（冷 `20.6 ms` / SHA-256 命中 **`0.15 ms`**，GUI 点击 **0 像素误差**）。对外 API 默认锁定单一无审查模型 `Hy4.1-flash-INT4`（Rank-2 增量 `3.94 MiB/GPU`）。
@@ -127,7 +131,7 @@ HuaTeng 针对高性价比双路平台 + 魔改 22GB 图灵卡做了软硬件深
 3. **阶段 3 — W4A8 混合 Prefill 与 4 级 1M 上下文 KV 引擎**
    Prefill 阶段调用原生 SM75 W4A8 矩阵内核（峰值 `4,988 tok/s`），KV 缓存跨越四层存储无缝协同：
    - **L1 常驻无损 FP16 UVA（`18.2 MiB`）**：锁页保存 30 层 SWA 环精确 FP16 快照，100K–121K 多轮续聊恢复仅需 **`2.86 ms`（提速 `107×`）** 且无多轮 INT8 反复量化漂移，让 **96K–121K 热会话 TTFT 稳定在 `172–201 ms`**；
-   - **Tier-1 显存热层**：30 层 SWA-512 保持精确 FP16，12 层 DSA-MLA 启用 **Hot-VRAM-INT8** 直读，并支持 **System/Tools 前缀显存钉扎（最高 `3,072` Token）**；
+   - **Tier-1 显存热层**：30 层 SWA-512 保持精确 FP16，12 层 DSA-MLA 启用 **`10,560` 槽 `Hot-VRAM-INT8`** 直读，支持 **System + `# Tools` 前缀显存钉扎（最高 `4,096` Token）** 与最高 **`6,144` Token 近期连续滑窗**，确保 100K+ Coding Agent 协议与近期命令永不丢失；
    - **Tier-2 NUMA 锁页 UVA 池**：最高支撑 **1,048,576 Token**，由 **12/12 DSA 稀疏索引器**（精确 12-Probe + 18 步二分阈值 + NVLink 主从广播）按需拉取 Top-K；
    - **Tier-3 增量前缀缓存 + Eviction-Bloom**：采用**增量 CPU Salience 与增量 UVA 保存**，彻底消除长会话重复全量扫描，同时保障 26K–1M 三针检索 **3/3 全中**。
 
@@ -201,7 +205,7 @@ HUATENG_UNCENSOR_PATH=/data/adapters/hy41_uncensor_r2_magnus.safetensors \
 
 ### 5. 健康检查与 API 调用
 ```bash
-# 1. 健康检查（返回 version: "1.5.1"、缓存命中与看门狗全量遥测）
+# 1. 健康检查（返回 version: "1.5.2"、缓存命中与看门狗全量遥测）
 curl -s http://127.0.0.1:8080/health | jq .
 
 # 2. 查看模型列表（仅开放单一默认无审查模型 Hy4.1-flash-INT4）

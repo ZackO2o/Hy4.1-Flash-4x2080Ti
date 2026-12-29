@@ -6,18 +6,18 @@
   <a href="./README.ja.md"><b>日本語</b></a>
 </p>
 
-<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.5.1 — 4× RTX 2080 Ti 22GB による Hy4.1-Flash 推論エンジン" width="100%"/>
+<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.5.2 — 4× RTX 2080 Ti 22GB による Hy4.1-Flash 推論エンジン" width="100%"/>
 
 <br/><br/>
 
-# HuaTeng (`v1.5.1`)
+# HuaTeng (`v1.5.2`)
 
-### **改造 RTX 2080 Ti 22GB ×4 枚で 63.5B MoE + 118 GiB Engram + 1M 文脈 + 英中散文 112.2–116.5 tok/s + 305.0 リファクタリング + 469.8 C=16 + 117.5 ms 100K TTFT + 70.7 tok/s 32K マルチモーダル！**
+### **改造 RTX 2080 Ti 22GB ×4 枚で 63.5B MoE + 118 GiB Engram + 1M 文脈 + 英中散文 112.2–129.4 tok/s + 305.0 リファクタリング + 469.8 C=16 + 103 ms 82K–100K TTFT + 70.7 tok/s 32K マルチモーダル + 109K エージェント耐性！**
 
 *`Tencent-Hunyuan/Hy4.1-flash-INT4` 専用にゼロから完全独自設計されたネイティブ C++20 / CUDA SM75 推論エンジン。Python 不要・PyTorch 不要・レジスタスピル 0・数学的ロスレス（TVD = 0）。*
 
 <p>
-  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.5.1"><img src="https://img.shields.io/badge/リリース-v1.5.1-00e5ff?style=for-the-badge" alt="Release v1.5.1"/></a>
+  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.5.2"><img src="https://img.shields.io/badge/リリース-v1.5.2-00e5ff?style=for-the-badge" alt="Release v1.5.2"/></a>
   <img src="https://img.shields.io/badge/CUDA-SM75_Turing-10d994?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA SM75"/>
   <img src="https://img.shields.io/badge/カーネル監査-0_Spills_|_0_警告-3898ff?style=for-the-badge" alt="0 Spills"/>
   <img src="https://img.shields.io/badge/投機検証-TVD%3D0_完全無劣化-a878ff?style=for-the-badge" alt="TVD=0 Lossless"/>
@@ -30,13 +30,14 @@
 
 ## HuaTeng が挑む限界
 
-「2018 年の Turing 世代 GPU では、**100万トークン文脈**・**マルチモーダル視覚**・**長文脈エージェント**を備えた次世代 63.5B MoE モデルは実用に耐えない」——そんな常識を **HuaTeng `v1.5.0`** が実測値で覆します。
+「2018 年の Turing 世代 GPU では、**100万トークン文脈**・**マルチモーダル視覚**・**長文脈エージェント**を備えた次世代 63.5B MoE モデルは実用に耐えない」——そんな常識を **HuaTeng `v1.5.2`** が実測値で覆します。
 
-**100% オリジナルの C++20 と手書き SM75 PTX CUDA カーネル**のみで構成された本エンジンは、22GB 改造 **RTX 2080 Ti × 4 枚**（計 `88 GiB VRAM` + `247 GiB ECC DDR4` + NVLink ペア接続）のハードウェア性能を限界まで引き出し、**`Tencent-Hunyuan/Hy4.1-flash-INT4`**（63.5B 全パラメータ + **118.2 GiB 4層 DDR4 Engram** + **27層 AnyRes-ViT + 3D M-RoPE** + **1,048,576 コンテキスト**）を**精度劣化ゼロ（TVD = 0）**・**全 120K 語彙 DFly2.1 ＋ 30層 H2 SWA Split-K**・**コールドリファクタリング `201.9 tok/s`** で稼働させます。
+**100% オリジナルの C++20 と手書き SM75 PTX CUDA カーネル**のみで構成された本エンジンは、22GB 改造 **RTX 2080 Ti × 4 枚**（計 `88 GiB VRAM` + `247 GiB ECC DDR4` + NVLink ペア接続）のハードウェア性能を限界まで引き出し、**`Tencent-Hunyuan/Hy4.1-flash-INT4`**（63.5B 全パラメータ + **118.2 GiB 4層 DDR4 Engram** + **27層 AnyRes-ViT + 3D M-RoPE** + **1,048,576 コンテキスト**）を**精度劣化ゼロ（TVD = 0）**・**全 120K 語彙 DFly2.1 ＋ 30層 H2 SWA Split-K**・**コールドリファクタリング `305.0 tok/s`**・**109K エージェント 4K システム固定＆ループ遮断**で稼働させます。
 
-> **実測ハイライト（4× RTX 2080 Ti 22GB 実機計測 — `v1.5.1`・`17/17` 安定性試験全件合格）：**
-> - **散文 110++ tok/s 突破＆高並列・長文脈新記録**：英語コールド散文 **`103.4–112.2 tok/s`**／中国語 **`110.2–116.5 tok/s`**／コード生成 **`169.3 tok/s`**／**リファクタリング `305.0 tok/s`**／**C=16 短文バースト `462.5–469.8 tok/s`（平均 TTFT `258 ms`）**／**単一 Launch Varlen Packed C=16 Prefill `4,587 tok/s`（`16/16` 完全一致）**／81K Prefill **`5,614 tok/s`**・100K ウォーム **`117.5 ms` / `165.5–170.4 tok/s`**
-> - **32K–1M マルチモーダル高速化＆過思考抜本修正**：1-Pass TC DSA ＋ NVLink 双方向配信 ＋ 非同期 Engram ＋ **10,560 スロット Hot-VRAM-INT8** により 28K マルチモーダルが **Prefill `2,984 tok/s`・Decode `66–70.7 tok/s`（`7.1×` 高速化・画像＋3/3 針一致）**；W83 の SVG 誤停止・`B_mtt4096`・標準 `finish_reason="length"` 規約も完全解決
+> **実測ハイライト（4× RTX 2080 Ti 22GB 実機計測 — `v1.5.2` 本番安定検証通過）：**
+> - **散文 112–129 tok/s 突破＆高並列・長文脈新記録**：英語コールド散文 **`104.4–112.2 tok/s`**／中国語 **`110.2–129.4 tok/s`**／コード生成 **`169.3 tok/s`**／**リファクタリング `305.0 tok/s`**／**C=16 短文バースト `462.5–469.8 tok/s`（平均 TTFT `258 ms`）**／**単一 Launch Varlen Packed C=16 Prefill `4,587 tok/s`（`16/16` 完全一致）**／81K Prefill **`5,614 tok/s`**・82K–100K ウォーム **`102.6 ms` / `159.0–170.4 tok/s`**
+> - **109K 長文脈コーディングエージェント完全対策（`v1.5.2` 新機能）**：16K スキャンによる **4,096 トークン System＋`# Tools` ピン留め**・ウォーム時 **`10,476` フルスロット維持（`114 ms` / `123 tok/s`）**・**6,144 トークン直近連続ウィンドウ**・**`prev8` 全語彙 `DSM`/`<` ドリフト遮断**・**クロスターン `A→B→A→B` ループ自動解除**・**25 秒 `SIGTERM` グレースフルドレイン**
+> - **32K–1M マルチモーダル高速化＆過思考抜本修正**：1-Pass TC DSA ＋ NVLink 双方向配信 ＋ 非同期 Engram ＋ **10,560 スロット Hot-VRAM-INT8** により 30K マルチモーダルが **Prefill `2,984 tok/s`・Decode `68.4–70.7 tok/s`（`7.1×` 高速化・RGB＋3/3 針一致）**；SVG 誤停止・標準 `finish_reason="length"` 規約も完全解決
 > - **軽量クリーンビルド＆ゼロ障害**：**コンパイル警告 0**、**レジスタスピル 0**、**ウォッチドッグ障害 0**
 
 ---
@@ -44,19 +45,19 @@
 ## 実測パフォーマンス＆品質ダッシュボード
 
 <div align="center">
-  <img src="./docs/images/benchmarks.png" alt="HuaTeng v1.5.0 パフォーマンス＆品質ダッシュボード" width="100%"/>
+  <img src="./docs/images/benchmarks.png" alt="HuaTeng v1.5.2 パフォーマンス＆品質ダッシュボード" width="100%"/>
 </div>
 
 ### シングルストリーム＆長文脈生成速度（`TVD = 0` ロスレス投機）
 
-| ワークロード | コールド速度 | ウォーム (SpecMem) | 主な高速化技術 |
+| ワークロード | コールド速度 | ウォーム (SpecMem / L1-UVA) | 主な高速化技術 |
 | :--- | :---: | :---: | :--- |
-| **純粋 M=1 ベースライン** | **`96.6 tok/s`** | — | `10.35 ms/tok` SM75 W4A16 GEMV + NVLink FP16 |
-| **中国語 / 英語散文 (`T=0.0`)** | **`91.1` / `85.6 tok/s`** | — | DFly2.1 + Top-32 Cert-INT8 再採点 (`12 µs`) + 高エントロピー `M=1` バイパス |
-| **コード生成 (`TTLLRUCache` / `SPSC`)** | **`138.8 – 180.2 tok/s`** | **`201 – 401.9 tok/s`** | DFly2.1 + LC-Head + SpecMem ツリー結合 (`python3` 検証通過) |
-| **構造化・連番出力 (`1..100`)** | **`288.1 – 315.6 tok/s`** | **`504.5 tok/s`** | ゼロオーバーヘッド検証 + Lean & `top64` CUDA Graph |
-| **121K 文脈デコード (`H2 Split-K S=4`)** | **`112.3 tok/s`** | **`81.3 – 85.2 tok/s`** | 1-Warp/Row H2 共有 Split-K FlashMLA (`draft -49.5%`, `verify -21%`) |
-| **211K RULER デコード (`3/3 完全一致`)** | **`128.8 tok/s`** | — | H2 Split-K Hot-VRAM + Tier-2 NUMA UVA + 12/12 DSA Top-K |
+| **中国語 / 英語散文 (`T=0.0`)** | **`129.4` / `112.2 tok/s`** | — | 全 120K DFly2.1 + `M<=8` 融合 MLA + 非同期 SpecMem |
+| **コード生成 / リファクタリング** | **`169.3` / `305.0 tok/s`** | **`401.9 tok/s`** | 全 120K 語彙 + SpecMem v2 テールチェーン |
+| **構造化・連番出力 (`1..100`)** | **`304.6 tok/s`** | **`430.2 – 504.5 tok/s`** | ゼロオーバーヘッド検証 + Lean & `top64` CUDA Graph |
+| **109K コーディングエージェント (`5K Sys`)** | **`4,815–5,137` PF** | **`114 ms` / `123.0 tok/s`** | **`pin_sys=4096`** + フル `10,476` スロット + `6K` 直近窓 + `A→B` 解除 |
+| **82K–100K RULER (`3/3 完全一致`)** | **`5,068–5,614` PF** | **`102.6 ms` / `159–170 tok/s`** | L1-UVA (`2.9 ms`) + Hot-VRAM-INT8 + Eviction-Bloom |
+| **32K マルチモーダル (`Image + 29K`)** | **`2,984` PF / `70.7 tok/s`** | — | 1-Pass TC DSA + NVLink Twin + 非同期 Engram（**`7.1×` 高速化**） |
 
 ### 長文脈ブレイクスルー・Prefill・同時並列スケーリング
 
@@ -87,7 +88,7 @@
 ## アーキテクチャと 6 段階の実行ロジック
 
 <div align="center">
-  <img src="./docs/images/architecture.png" alt="HuaTeng v1.5.0 ハードウェアトポロジ＆実行パイプライン" width="100%"/>
+  <img src="./docs/images/architecture.png" alt="HuaTeng v1.5.2 ハードウェアトポロジ＆実行パイプライン" width="100%"/>
 </div>
 
 1. **Stage 1 — ゼロコピー入力、`O(N)` Trie BPE ＆ AnyRes-ViT フロントエンド**
@@ -95,7 +96,7 @@
 2. **Stage 2 — 専用常駐スケジューラ（`sched_thread_`）**
    HTTP スレッドから推論ループを完全分離し、完了したリクエストを即座に返却。動的 Prefill スライシング、短リクエスト優先プリエンプション、1ステップ交錯ペーサー、独立 GPU ストール監視ウォッチドッグを搭載。
 3. **Stage 3 — W4A8 Prefill ＆ 4階層 1M-Token KV エンジン**
-   **L1 常駐ロスレス FP16 UVA**（`18.2 MiB`、`2.86 ms` / `107×` 復元で 100K ウォーム TTFT `172–201 ms`）、**Tier-1 VRAM**（SWA-512 FP16 + Hot-VRAM-INT8 + System/Tools 最大 `3,072` トークン固定）、**Tier-2 NUMA Pinned UVA**（最大 1M トークン + 12/12 DSA 疎インデクサ）、**Tier-3 差分 Salience + Eviction-Bloom** が連携し、26K〜1M すべてで 3/3 検索を達成。
+   **L1 常駐ロスレス FP16 UVA**（`18.2 MiB`、`2.89 ms` / `107×` 復元で 82K–109K ウォーム TTFT `103–122 ms`）、**Tier-1 VRAM**（SWA-512 FP16 + `10,560` スロット Hot-VRAM-INT8 + System/`# Tools` 最大 **`4,096` トークン固定**＋直近 **`6,144` トークン連続窓**）、**Tier-2 NUMA Pinned UVA**（最大 1M トークン + 12/12 DSA 疎インデクサ）、**Tier-3 差分 Salience + Eviction-Bloom** が連携し、26K〜1M すべてで 3/3 検索を達成。
 4. **Stage 4 — ネイティブ SM75 TP4 演算コア ＆ H2 Split-K FlashMLA**
    全 42 層を**スピル 0 の SM75 PTX カーネル**で実行。**H2-Shared Split-K（`S=4`）FlashMLA** が 121K `draft` を `-49.5%`、`verify` を `-21%` 短縮。118.2 GiB DDR4 Engram はドラフト待機時間中に非同期事前計算を重ねて遅延を隠蔽。
 5. **Stage 5 — DFly2.1 ロスレス投機ツリー ＆ 事前キャプチャ CUDA Graph**
@@ -135,7 +136,7 @@ sudo ./scripts/hw_tune.sh
 HUATENG_UNCENSOR_PATH=/data/adapters/hy41_uncensor_r2_magnus.safetensors \
   ./scripts/start_huateng.sh /data/models/Hy4.1-flash-INT4 8080 1048576
 
-# 3. 稼働確認 (version: "1.5.1")
+# 3. 稼働確認 (version: "1.5.2")
 curl -s http://127.0.0.1:8080/health | jq .
 ```
 
