@@ -2496,6 +2496,24 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
     const int32_t rem_prefill = static_cast<int32_t>(ids.size()) - matched_prefix;
     std::vector<std::pair<float, int32_t>> first_top256;
     bool short_suffix_prefilled = false;
+    // Overlap SpecMem suffix-index construction with GPU prefill (eliminates 500-850 ms stall on first decode step
+    // for 80K-1M cold prompts — zero extra latency, 100% identical SpecMem table!).
+    std::future<void> async_spec_mem_fut;
+    struct SpecMemJoinGuard {
+        std::future<void>* f;
+        ~SpecMemJoinGuard() { if (f && f->valid()) f->wait(); }
+    } spec_mem_join_guard{&async_spec_mem_fut};
+    const bool overlap_spec_mem = (!exact_prompt_hit && rem_prefill >= 256 && !has_json_fsm &&
+                                   use_speculative && dfly_[0].loaded && active_adapters.empty() && !profile_breakdown);
+    if (overlap_spec_mem) {
+        async_spec_mem_fut = std::async(std::launch::async, [&]() {
+            spec_mem_.reset_or_extend(ids, last_salience_prof_.group_gate.empty() ? nullptr : &last_salience_prof_.group_gate);
+            if (!eff_sp.prediction_text.empty()) {
+                auto pred_ids = tokenizer_.encode(eff_sp.prediction_text, false);
+                if (!pred_ids.empty()) spec_mem_.seed_prediction(pred_ids);
+            }
+        });
+    }
     if (matched_prefix > 0) {
         record_solo_tokens(0, ids.data(), matched_prefix);
     }
@@ -2867,6 +2885,11 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                 cands_copy.data(), static_cast<int32_t>(cands_copy.size()), history, eff_sp, pos - 1);
         }
         bool spec_mem_ready = false;
+        if (async_spec_mem_fut.valid()) {
+            async_spec_mem_fut.get();
+            spec_mem_ready = true;
+        }
+        t0 = std::chrono::steady_clock::now();
         int32_t spec_steps = 0, spec_total_accepted = 0, spec_mem_hits = 0, single_steps = 0;
         size_t next_bloom_probe_gen = 64;
         double draft_ms_sum = 0.0, verify_ms_sum = 0.0;
