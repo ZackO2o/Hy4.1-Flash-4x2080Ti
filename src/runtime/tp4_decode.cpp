@@ -106,20 +106,34 @@ void Hy41Tp4Runner::record_decode_layer_on_rank(int32_t r, int32_t l,
                 d_dsa_idx_scratch_[r], cur_pos + 1, kv.uva_max_tokens / 4, stream);
         }
 
-        // 100%-SM-Saturated 3-Step Absorbed MLA Decode (+ 4 Fused Step-3 W_v + Linear_Gate!)
+        // Unified Absorbed MLA Decode: shares the exact same Split-K + Fused Linear_Gate kernels as M=2..8!
         const bool fuse_lg = (!has_adp && w.linear_gate_i8 != nullptr);
-        cuda_ops::launch_sm75_mla_absorbed_decode_fast(
-            buf.q_buf, w.w_knope_T_i8, w.w_knope_T_scales, w.w_v_i8, w.w_v_scales, kv_active_ptr,
-            run_dsa_idx ? static_cast<const int32_t*>(kv.topk_indices_vram) : nullptr,
-            w.learnable_sink, buf.q_lat_buf, buf.c_out_buf, buf.attn_out,
-            H_loc, d_pos, kv_active_cap, attn_scale, stream,
-            run_dsa_idx ? kv.d_num_sparse : nullptr,
-            uva_dsa ? nullptr : &d_step_ptr_[r]->hot_kv_i8,
-            fuse_lg ? w.linear_gate_i8 : nullptr,
-            fuse_lg ? w.linear_gate_scales : nullptr,
-            fuse_lg ? sp.x_i8_MK : nullptr,
-            fuse_lg ? sp.x_sc_M : nullptr,
-            fuse_lg ? D : 0);
+        if (!uva_dsa && !has_adp && sp.mla_split_co && sp.mla_split_ml) {
+            cuda_ops::launch_sm75_mla_verify_smallM_indirect(
+                buf.q_buf, w.w_knope_T_i8, w.w_knope_T_scales, w.w_v_i8, w.w_v_scales, kv_active_ptr, nullptr,
+                w.learnable_sink, buf.q_lat_buf, buf.c_out_buf, buf.attn_out,
+                1, H_loc, d_pos, kv_active_cap, is_swa, cfg_.sliding_window, attn_scale, stream,
+                nullptr, nullptr, nullptr, &d_step_ptr_[r]->hot_kv_i8,
+                fuse_lg ? w.linear_gate_i8 : nullptr,
+                fuse_lg ? w.linear_gate_scales : nullptr,
+                fuse_lg ? sp.x_i8_MK : nullptr,
+                fuse_lg ? sp.x_sc_M : nullptr,
+                fuse_lg ? D : 0,
+                sp.mla_split_co, sp.mla_split_ml);
+        } else {
+            cuda_ops::launch_sm75_mla_absorbed_decode_fast(
+                buf.q_buf, w.w_knope_T_i8, w.w_knope_T_scales, w.w_v_i8, w.w_v_scales, kv_active_ptr,
+                run_dsa_idx ? static_cast<const int32_t*>(kv.topk_indices_vram) : nullptr,
+                w.learnable_sink, buf.q_lat_buf, buf.c_out_buf, buf.attn_out,
+                H_loc, d_pos, kv_active_cap, attn_scale, stream,
+                run_dsa_idx ? kv.d_num_sparse : nullptr,
+                uva_dsa ? nullptr : &d_step_ptr_[r]->hot_kv_i8,
+                fuse_lg ? w.linear_gate_i8 : nullptr,
+                fuse_lg ? w.linear_gate_scales : nullptr,
+                fuse_lg ? sp.x_i8_MK : nullptr,
+                fuse_lg ? sp.x_sc_M : nullptr,
+                fuse_lg ? D : 0);
+        }
 
         if (!has_adp) {
             cuda_ops::launch_quant_fp16_to_i8_smallM(buf.attn_out, sp.x_i8_MK, sp.x_sc_M, 1, H_loc * 256, stream);
@@ -332,11 +346,11 @@ void Hy41Tp4Runner::record_decode_head_on_rank(int32_t r, bool include_argmax, b
     auto stream = streams_[r];
     // 3. Final hc_head collapse -> final_norm -> TP=4 Sharded Cert-INT8 LM Head (30,208 rows/GPU!)
     if (record_profile_events && r == 0) cudaEventRecord(ev_t0_, stream);
-    cuda_ops::launch_hc_head_collapse(
+    // Unified single-launch hc_head + final_norm (1 kernel instead of 2, bit-identical to M=2..8!)
+    cuda_ops::launch_batched_hc_head_and_final_norm(
         buf.streams_4xD, d_hc_head_fn_[r], d_hc_head_base_[r], d_hc_head_scale_[r],
-        buf.hidden_fp32, cfg_.hidden_size, cfg_.hc_eps, stream);
-    cuda_ops::launch_rmsnorm_fp32_to_fp16(
-        buf.hidden_fp32, d_final_norm_[r], buf.normed_fp16, cfg_.hidden_size, cfg_.rms_norm_eps, stream);
+        d_final_norm_[r], buf.hidden_fp32, buf.normed_fp16,
+        1, cfg_.hidden_size, cfg_.hc_eps, cfg_.rms_norm_eps, stream);
     // Keep post-norm target hidden updated for DFly2.1 handoff (6 KB D2D < 0.1 us!)
     if (spec_[r].target_postnorm_last) {
         cudaMemcpyAsync(spec_[r].target_postnorm_last, buf.normed_fp16,

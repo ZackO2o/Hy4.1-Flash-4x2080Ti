@@ -6,18 +6,18 @@
   <a href="./README.ja.md"><b>日本語</b></a>
 </p>
 
-<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.5.0 — 4× RTX 2080 Ti 22GB による Hy4.1-Flash 推論エンジン" width="100%"/>
+<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.5.1 — 4× RTX 2080 Ti 22GB による Hy4.1-Flash 推論エンジン" width="100%"/>
 
 <br/><br/>
 
-# HuaTeng (`v1.5.0`)
+# HuaTeng (`v1.5.1`)
 
-### **改造 RTX 2080 Ti 22GB ×4 枚で 63.5B MoE + 118 GiB Engram + 1M 文脈 + 5,065 tok/s 100K Prefill + 201.9 リファクタリング + 最大 356.0 冷 / 504.5 温 JSON tok/s！**
+### **改造 RTX 2080 Ti 22GB ×4 枚で 63.5B MoE + 118 GiB Engram + 1M 文脈 + 英中散文 104.6–105.5 tok/s + 169.3 コード生成 + 305.0 リファクタリング + 469.8 C=16 バースト！**
 
 *`Tencent-Hunyuan/Hy4.1-flash-INT4` 専用にゼロから完全独自設計されたネイティブ C++20 / CUDA SM75 推論エンジン。Python 不要・PyTorch 不要・レジスタスピル 0・数学的ロスレス（TVD = 0）。*
 
 <p>
-  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.5.0"><img src="https://img.shields.io/badge/リリース-v1.5.0-00e5ff?style=for-the-badge" alt="Release v1.5.0"/></a>
+  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.5.1"><img src="https://img.shields.io/badge/リリース-v1.5.1-00e5ff?style=for-the-badge" alt="Release v1.5.1"/></a>
   <img src="https://img.shields.io/badge/CUDA-SM75_Turing-10d994?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA SM75"/>
   <img src="https://img.shields.io/badge/カーネル監査-0_Spills_|_0_警告-3898ff?style=for-the-badge" alt="0 Spills"/>
   <img src="https://img.shields.io/badge/投機検証-TVD%3D0_完全無劣化-a878ff?style=for-the-badge" alt="TVD=0 Lossless"/>
@@ -34,12 +34,10 @@
 
 **100% オリジナルの C++20 と手書き SM75 PTX CUDA カーネル**のみで構成された本エンジンは、22GB 改造 **RTX 2080 Ti × 4 枚**（計 `88 GiB VRAM` + `247 GiB ECC DDR4` + NVLink ペア接続）のハードウェア性能を限界まで引き出し、**`Tencent-Hunyuan/Hy4.1-flash-INT4`**（63.5B 全パラメータ + **118.2 GiB 4層 DDR4 Engram** + **27層 AnyRes-ViT + 3D M-RoPE** + **1,048,576 コンテキスト**）を**精度劣化ゼロ（TVD = 0）**・**全 120K 語彙 DFly2.1 ＋ 30層 H2 SWA Split-K**・**コールドリファクタリング `201.9 tok/s`** で稼働させます。
 
-> **実測ハイライト（4× RTX 2080 Ti 22GB 実機計測 — `v1.5.0`）：**
-> - **シングルストリーム全項目更新（全 120K 語彙 DFly2.1 ＋ 30層 H2 SWA Split-K ＋ M=2 CSR MoE Down）**：構造化 JSON コールド **`356.0 tok/s`（`+32.7%`・ウォーム `504.5 tok/s`）**／**コードリファクタリング `201.9 tok/s`（`+47.7%`！）**／コード生成 **`131.6 tok/s`（`+18.8%`）**／中・英散文 **`96.6–100.2 tok/s`**／100K ウォーム **`108.6 tok/s`**／`Collatz 996` **`5.02 s`**／`+100 MiB/GPU` 空き VRAM 増加
-> - **100K–1M 長文脈ブレイクスルー**：**Posted-Write Cross-NUMA AllReduce** ＋ **128K 起動時 UVA** により **100K コールド Prefill** が **`+35.9%`（`3,726 → 5,065 tok/s`・`113.8 tok/s` 生成）**；**5,280 スロット Warm Hot-VRAM-INT8** で **100K ウォーム TTFT `130.5 ms`**・ウォーム生成 **`102.8 tok/s`（`+31.8%`）**；**256K（3/3）・1M（3/3）** 全件一致
-> - **共有システム文脈＆同時並列**：**HyStart 境界分割**で **2.5K 共有システム TTFT `48.2 ms`（`-44.9%`）**；**Burst-Settle 全 VRAM 配置 ＋ 4-Head L1 共有 MLA** で **C=16 混合 `420.8–435.0 tok/s`（`+38–43%`）**
-> - **トークンレベル・ドリフト遮断＆過思考完全対策（`v1.4.1`）**：無条件 `prev4` ロジット遮断により `<|调用|>` / `<|DSML|` タグリーク 0% 化；**16/16 思考パラメータ完全対応**（`thinking_mode`・`ctk.thinking`・`/v1/responses` `reasoning.effort` 含む）；**8K–200K 全域 `high` 自動思考上限 `2,048`** と誤検出ゼロの本文ループガードにより **複雑 SVG `14/14` 完全合法 XML**（`32K: 35.95 s`・`cat+bike: 40.4 s`）、`reasoning_tokens`／`thinking_forced_closed` リクエスト別テレメトリ出力対応
-> - **外部ランタイム依存ゼロ**：単一ネイティブバイナリ、**コンパイル警告 0**、**レジスタスピル 0**、**ウォッチドッグ障害 0**（93 連続リクエスト無障害）
+> **実測ハイライト（4× RTX 2080 Ti 22GB 実機計測 — `v1.5.1`）：**
+> - **散文 100++ tok/s 突破＆コード・並列記録更新（全 120K DFly2.1 ＋ `M<=8` 融合 MLA Step-3 ＋ 30層 H2 SWA Split-K）**：英語コールド散文 **`104.6 tok/s`**（HTTP `101.9`）／中国語コールド散文 **`105.5 tok/s`**（HTTP `104.1`）／創作散文 `T=0.7` **`90.9 tok/s`**／コード生成 **`169.3 tok/s`**／**コードリファクタリング `305.0 tok/s`**／JSON `1..100` 冷 **`304.6`**・温 **`430.2 tok/s`**／**C=16 混合バースト `469.8 tok/s`（`29.4 tok/s`/人）**／4K Prefill 冷 **`5,070.9`**・温 **`55,805.7 tok/s`**
+> - **W83 過思考・SVG 誤停止・ループ終了規約の抜本修正（`v1.5.1`）**：変化座標テンプレート（SVG `<line>`・JSON 配列）のゼロ確保例外判定で **`D_suffix` が `0/2 → 2/2` 合法 XML** に改善；思考内マルチワード反復ガードで **`B_mtt4096` を `2,854 → 1,993 rtok`（`-10.8s`）**に短縮；ループ中断時は標準 OpenAI **`finish_reason="length"`** ＋ **`huateng_metrics.loop_broken=true`** を返却；16 対象 `prev6` トークン級ドリフト遮断でタグリーク 0%
+> - **軽量クリーンビルド＆ゼロ障害**：`v1.5.0` 比で正味 **`-3,268` 行**の不要コード削減、**コンパイル警告 0**、**レジスタスピル 0**、**ウォッチドッグ障害 0**
 
 ---
 
@@ -137,7 +135,7 @@ sudo ./scripts/hw_tune.sh
 HUATENG_UNCENSOR_PATH=/data/adapters/hy41_uncensor_r2_magnus.safetensors \
   ./scripts/start_huateng.sh /data/models/Hy4.1-flash-INT4 8080 1048576
 
-# 3. 稼働確認 (version: "1.5.0")
+# 3. 稼働確認 (version: "1.5.1")
 curl -s http://127.0.0.1:8080/health | jq .
 ```
 

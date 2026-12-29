@@ -31,23 +31,6 @@ __global__ void mla_store_latent_kv_kernel(
     }
 }
 
-__global__ void mla_store_latent_kv_indirect_kernel(
-    const half* __restrict__ c_kv_512,
-    const half* __restrict__ k_rope_64,
-    half* __restrict__ kv_pool_576,
-    const int32_t* __restrict__ d_pos,
-    int32_t max_tokens,
-    bool is_swa) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    const int32_t pos = *d_pos;
-    const int32_t write_pos = is_swa ? (pos % max_tokens) : ((pos < max_tokens) ? pos : (max_tokens - 1));
-    half* dst = kv_pool_576 + static_cast<size_t>(write_pos) * 576;
-    if (i < 512) {
-        dst[i] = c_kv_512[i];
-    } else if (i < 576) {
-        dst[i] = k_rope_64[i - 512];
-    }
-}
 
 // 100% COALESCED SM75 Matrix-Absorbed Latent-MLA Decode Attention!
 // Key fixes over v1:
@@ -622,19 +605,6 @@ __global__ void hc_head_collapse_kernel(
     }
 }
 
-__global__ void engram_gated_inject_kernel(
-    float* __restrict__ streams_4xD,
-    const float* __restrict__ engram_value_D,
-    const float* __restrict__ pre_gamma_D,
-    const float* __restrict__ hc_scale_s_D,
-    int32_t stream_idx,
-    float gate_scalar,
-    int32_t D) {
-    const int d = blockIdx.x * blockDim.x + threadIdx.x;
-    if (d >= D) return;
-    float v = engram_value_D[d] * pre_gamma_D[d] * hc_scale_s_D[d];
-    streams_4xD[stream_idx * D + d] = fmaf(gate_scalar, v, streams_4xD[stream_idx * D + d]);
-}
 
 } // namespace
 
@@ -643,12 +613,6 @@ void launch_mla_store_latent_kv(const half* c_kv_512, const half* k_rope_64,
     mla_store_latent_kv_kernel<<<3, 256, 0, stream>>>(c_kv_512, k_rope_64, kv_pool_576, write_pos);
 }
 
-void launch_mla_store_latent_kv_indirect(const half* c_kv_512, const half* k_rope_64,
-                                         half* kv_pool_576, const int32_t* d_pos,
-                                         int32_t max_tokens, bool is_swa, cudaStream_t stream) {
-    mla_store_latent_kv_indirect_kernel<<<3, 256, 0, stream>>>(
-        c_kv_512, k_rope_64, kv_pool_576, d_pos, max_tokens, is_swa);
-}
 
 void launch_sm75_mla_absorbed_decode(
     const half* q_all, const half* kv_b_proj, const half* kv_pool_576,
@@ -658,13 +622,6 @@ void launch_sm75_mla_absorbed_decode(
         q_all, kv_b_proj, kv_pool_576, sparse_idx, sink_param, out_all, num_active, nullptr, 0, scale);
 }
 
-void launch_sm75_mla_absorbed_decode_indirect(
-    const half* q_all, const half* kv_b_proj, const half* kv_pool_576,
-    const int32_t* sparse_idx, const float* sink_param, half* out_all,
-    int32_t num_heads, const int32_t* d_pos, int32_t max_tokens, float scale, cudaStream_t stream) {
-    sm75_mla_absorbed_decode_kernel<<<num_heads, 256, 0, stream>>>(
-        q_all, kv_b_proj, kv_pool_576, sparse_idx, sink_param, out_all, 0, d_pos, max_tokens, scale);
-}
 
 void launch_sm75_mla_absorbed_decode_fast(
     const half* q_all,
@@ -701,13 +658,6 @@ void launch_hc_head_collapse(
         streams_4xD, hc_head_fn_4x4D, hc_head_base_4, hc_head_scale_1, out_D, D, eps);
 }
 
-void launch_engram_gated_inject(
-    float* streams_4xD, const float* engram_value_D,
-    const float* pre_gamma_D, const float* hc_scale_s_D,
-    int32_t stream_idx, float gate_scalar, int32_t D, cudaStream_t stream) {
-    engram_gated_inject_kernel<<<(D + 255) / 256, 256, 0, stream>>>(
-        streams_4xD, engram_value_D, pre_gamma_D, hc_scale_s_D, stream_idx, gate_scalar, D);
-}
 
 } // namespace cuda_ops
 } // namespace huateng

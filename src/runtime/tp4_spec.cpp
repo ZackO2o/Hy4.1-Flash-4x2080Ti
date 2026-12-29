@@ -672,7 +672,7 @@ void Hy41Tp4Runner::record_verify_step_on_rank(int32_t r, int32_t M,
             pair_half * 512, 1024, pair_half * 288, 576);
         int8_t* qa_i8 = reinterpret_cast<int8_t*>(sp.concat_M6144);
         float*  qa_sc = sp.lc_down_fp32;
-        if (M <= 4) {
+        if (M <= 8) {
             comm_.nvlink_allgather_pair_fp32_qa_norm_quant(
                 r, sp.q_a_fp32, 512, sp.kv_a_fp32, 288,
                 w.q_a_layernorm, qa_i8, qa_sc, M, cfg_.rms_norm_eps, stream);
@@ -769,7 +769,7 @@ void Hy41Tp4Runner::record_verify_step_on_rank(int32_t r, int32_t M,
                 M, cfg_.n_routed_experts / 2, cfg_.routed_expert_hidden_size / 2, inter_local, D, cfg_.swiglu_limit, stream,
                 pair_half * (cfg_.n_routed_experts / 2), cfg_.n_routed_experts,
                 pair_half * (cfg_.routed_expert_hidden_size / 2), cfg_.routed_expert_hidden_size);
-            if (M <= 3) {
+            if (M <= 8) {
                 comm_.nvlink_allgather_fp32_fp16_router_topk(
                     r, sp.router_logits, cfg_.n_routed_experts / 2,
                     sp.latent_fp16, cfg_.routed_expert_hidden_size / 2,
@@ -1063,21 +1063,21 @@ void Hy41Tp4Runner::verify_block_tp4(const std::vector<int32_t>& block_tokens, i
     }
 
     for (int m = 0; m < M; ++m) {
-        int32_t prev4[4] = {-1, -1, -1, -1};
+        int32_t prev6[6] = {-1, -1, -1, -1, -1, -1};
         size_t np = 0;
-        const size_t need_hist = (m < 3) ? static_cast<size_t>(3 - m) : 0;
+        const size_t need_hist = (m < 5) ? static_cast<size_t>(5 - m) : 0;
         if (need_hist > 0 && history_opt && history_opt->size() > 1) {
             // Note: history_opt->back() == block_tokens[0], so take tokens strictly before back()
             const size_t avail = history_opt->size() - 1;
             const size_t take = std::min(need_hist, avail);
             const size_t beg = avail - take;
-            for (size_t k = 0; k < take; ++k) prev4[np++] = (*history_opt)[beg + k];
+            for (size_t k = 0; k < take; ++k) prev6[np++] = (*history_opt)[beg + k];
         }
-        const int32_t b_beg = std::max(0, m - 3);
-        for (int32_t k = b_beg; k <= m && np < 4; ++k) prev4[np++] = block_tokens[k];
+        const int32_t b_beg = std::max(0, m - 5);
+        for (int32_t k = b_beg; k <= m && np < 6; ++k) prev6[np++] = block_tokens[k];
         out_target_tokens[m] = pick_greedy_spec_token(
             h_spec_max_val_, h_spec_max_idx_, h_spec_state_, m, kRanks,
-            cfg_.eos_token_id, sp_opt, history_opt, prev4, np);
+            cfg_.eos_token_id, sp_opt, history_opt, prev6, np);
     }
 }
 
@@ -1150,21 +1150,12 @@ int32_t Hy41Tp4Runner::prefill_short_suffix_tp4(const std::vector<int32_t>& sub_
                   return (a.first > b.first) || (a.first == b.first && a.second < b.second);
               });
 
-    if (!greedy) {
-        return TokenSampler::sample_top256_coupled_gumbel(
-            out_last_top256.data(), static_cast<int32_t>(out_last_top256.size()),
-            history, sp, start_pos + M - 1);
-    }
-    float best_v = -1e30f;
-    int32_t best_i = cfg_.eos_token_id;
-    for (int r = 0; r < kRanks; ++r) {
-        float v = h_spec_max_val_[r * cuda_ops::HT_SPEC_MAX_M + (M - 1)];
-        if (v > best_v) {
-            best_v = v;
-            best_i = h_spec_max_idx_[r * cuda_ops::HT_SPEC_MAX_M + (M - 1)];
-        }
-    }
-    return best_i;
+    // Always pass through sample_top256_coupled_gumbel (handles both greedy & T>0 with drift/special-tag guard!)
+    (void)greedy;
+    std::vector<std::pair<float, int32_t>> cands_copy = out_last_top256;
+    return TokenSampler::sample_top256_coupled_gumbel(
+        cands_copy.data(), static_cast<int32_t>(cands_copy.size()),
+        history, sp, start_pos + M - 1);
 }
 
 // =============================================================================
@@ -1788,272 +1779,27 @@ void Hy41Tp4Runner::verify_tree_tp4(const SpecTree& tree, int32_t start_pos,
     }
 
     for (int m = 0; m < M; ++m) {
-        int32_t chain[4] = {-1, -1, -1, -1};
+        int32_t chain[6] = {-1, -1, -1, -1, -1, -1};
         int32_t clen = 0;
-        for (int32_t p = m; p >= 0 && clen < 4; p = tree.parent[p]) {
+        for (int32_t p = m; p >= 0 && clen < 6; p = tree.parent[p]) {
             chain[clen++] = tree.toks[p];
         }
-        int32_t prev4[4] = {-1, -1, -1, -1};
+        int32_t prev6[6] = {-1, -1, -1, -1, -1, -1};
         size_t np = 0;
-        const size_t need_hist = (clen < 4) ? static_cast<size_t>(4 - clen) : 0;
+        const size_t need_hist = (clen < 6) ? static_cast<size_t>(6 - clen) : 0;
         if (need_hist > 0 && history_opt && history_opt->size() > 1) {
             const size_t avail = history_opt->size() - 1;
             const size_t take = std::min(need_hist, avail);
             const size_t beg = avail - take;
-            for (size_t k = 0; k < take; ++k) prev4[np++] = (*history_opt)[beg + k];
+            for (size_t k = 0; k < take; ++k) prev6[np++] = (*history_opt)[beg + k];
         }
-        for (int32_t k = clen - 1; k >= 0 && np < 4; --k) prev4[np++] = chain[k];
+        for (int32_t k = clen - 1; k >= 0 && np < 6; --k) prev6[np++] = chain[k];
         out_target_tokens[m] = pick_greedy_spec_token(
             h_spec_max_val_, h_spec_max_idx_, h_spec_state_, m, kRanks,
-            cfg_.eos_token_id, sp_opt, history_opt, prev4, np);
+            cfg_.eos_token_id, sp_opt, history_opt, prev6, np);
     }
 }
 
-void Hy41Tp4Runner::verify_block_tc_tp4(const std::vector<int32_t>& block_tokens, int32_t start_pos,
-                                        float temperature, uint64_t seed,
-                                        std::vector<int32_t>& out_target_tokens) {
-    const int32_t M = static_cast<int32_t>(block_tokens.size());
-    if (M <= 16) {
-        verify_block_tp4(block_tokens, start_pos, temperature, seed, out_target_tokens);
-        return;
-    }
-    if (!ensure_prefill_allocated(1024)) {
-        // Fallback chunking if prefill workspace unavailable
-        out_target_tokens.clear();
-        for (int32_t off = 0; off < M; off += 8) {
-            int32_t cm = std::min(8, M - off);
-            std::vector<int32_t> sub(block_tokens.begin() + off, block_tokens.begin() + off + cm);
-            std::vector<int32_t> sub_out;
-            verify_block_tp4(sub, start_pos + off, temperature, seed, sub_out);
-            out_target_tokens.insert(out_target_tokens.end(), sub_out.begin(), sub_out.end());
-        }
-        return;
-    }
-
-    h_spec_state_->start_pos   = start_pos;
-    h_spec_state_->temperature = temperature;
-    h_spec_state_->seed        = seed;
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-
-    const float attn_scale = 1.0f / std::sqrt(256.0f);
-    const int32_t D = cfg_.hidden_size;
-    const int32_t inter_local = cfg_.moe_intermediate_size / kRanks; // 384
-
-    std::array<std::vector<half>, 4> tc_eng_emb;
-    std::vector<uint8_t> tc_eng_mask;
-    if (engram_loaded_) {
-        const int32_t p1 = get_solo_token(start_pos - 1);
-        const int32_t p2 = get_solo_token(start_pos - 2);
-        for (int ei = 0; ei < 4; ++ei) {
-            compute_engram_prefill_cpu(ei, block_tokens.data(), M, p1, p2, tc_eng_emb[ei], tc_eng_mask);
-        }
-    }
-    record_solo_tokens(start_pos, block_tokens.data(), M);
-
-    std::vector<std::thread> ths;
-    ths.reserve(kRanks);
-    for (int r = 0; r < kRanks; ++r) {
-        ths.emplace_back([&, r]() {
-            cudaSetDevice(r);
-            auto& pf = pf_[r];
-            auto stream = streams_[r];
-            const uint8_t* slab_base = static_cast<const uint8_t*>(mem_->get_slab_base(r));
-            const size_t bytes_per_shard = mem_->get_bytes_per_expert(r);
-            const int32_t pair_half = r & 1;
-
-            cudaMemcpyAsync(pf.d_tok_ids, block_tokens.data(),
-                            static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
-            cuda_ops::launch_batched_embed_to_ihc4(
-                d_embed_ptr_[r], pf.d_tok_ids, pf.streams_M4D, M, D, stream);
-
-            for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
-                const auto& w = shards_[r][l];
-                const int32_t H_loc = w.local_heads;
-                const float rope_theta = (w.attn_type == LayerAttnType::DSA_MLA)
-                    ? cfg_.rope_theta_dsa : cfg_.rope_theta_swa;
-                auto& kv = kv_caches_[r]->layer(l);
-                const bool is_swa = (kv.type == LayerAttnType::SLIDING_SWA);
-
-                if (w.engram.loaded) {
-                    const int32_t ei = w.engram.engram_idx;
-                    half* d_emb = reinterpret_cast<half*>(pf.c_out);
-                    const size_t emb_bytes_al = (static_cast<size_t>(M) * 1536 * sizeof(half) + 255ULL) & ~255ULL;
-                    float* stats_m12 = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(pf.c_out) + emb_bytes_al);
-                    uint8_t* d_msk = reinterpret_cast<uint8_t*>(stats_m12 + static_cast<size_t>(M) * 12);
-                    cudaMemcpyAsync(d_emb, tc_eng_emb[ei].data(), tc_eng_emb[ei].size() * sizeof(half), cudaMemcpyHostToDevice, stream);
-                    cudaMemcpyAsync(d_msk, tc_eng_mask.data(), tc_eng_mask.size(), cudaMemcpyHostToDevice, stream);
-                    apply_engram_on_rank(r, l, M, pf.streams_M4D, d_emb, d_msk, true);
-                }
-
-                cuda_ops::launch_batched_ihc_pre_rmsnorm_quant(
-                    pf.streams_M4D, w.hc_attn_fn, w.hc_attn_base, w.hc_attn_scale,
-                    w.input_layernorm, pf.h_post_M4, nullptr, pf.x_i8_MD, pf.x_scales_M,
-                    M, D, cfg_.hc_eps, cfg_.rms_norm_eps, stream);
-
-                cuda_ops::launch_sm75_w8a8_imma_gemm(
-                    pf.x_i8_MD, pf.x_scales_M, w.q_a_proj_i8, w.q_a_scales,
-                    pf.q_a_fp32, M, 512, D, false, stream, 1024, pair_half * 512);
-                cuda_ops::launch_sm75_w8a8_imma_gemm(
-                    pf.x_i8_MD, pf.x_scales_M, w.kv_a_proj_i8, w.kv_a_scales,
-                    pf.kv_a_fp32, M, 288, D, false, stream, 576, pair_half * 288);
-                comm_.nvlink_batched_allgather_pair_fp16(r, pf.q_a_fp32, 512, pf.kv_a_fp32, 288, M, stream);
-
-                cuda_ops::launch_batched_rmsnorm_fp32_to_int8(
-                    pf.q_a_fp32, w.q_a_layernorm, pf.moe_ws.x_lat_i8, pf.moe_ws.x_lat_scales, M, 1024, cfg_.rms_norm_eps, stream);
-                cuda_ops::launch_sm75_w8a8_imma_gemm_fp16(
-                    pf.moe_ws.x_lat_i8, pf.moe_ws.x_lat_scales, w.q_b_proj_i8, w.q_b_scales,
-                    pf.q_buf, M, H_loc * 256, 1024, false, stream);
-
-                cuda_ops::launch_batched_kv_norm_mrope_store(
-                    pf.kv_a_fp32, w.kv_a_layernorm, pf.q_buf, M, H_loc,
-                    static_cast<half*>(kv.kv_latent_vram), start_pos, kv.max_tokens, is_swa,
-                    rope_theta, cfg_.rms_norm_eps, stream);
-
-                cuda_ops::launch_sm75_mla_prefill_attention(
-                    pf.q_buf, w.w_knope_T_i8, w.w_knope_T_scales, w.w_v_i8, w.w_v_scales,
-                    static_cast<const half*>(kv.kv_latent_vram),
-                    w.learnable_sink, pf.q_lat, pf.c_out, pf.attn_out,
-                    M, H_loc, start_pos, kv.max_tokens, is_swa, cfg_.sliding_window, attn_scale, stream);
-
-                if (w.linear_gate_i8) {
-                    cuda_ops::launch_sm75_w8a8_imma_gemm_fp16(
-                        pf.x_i8_MD, pf.x_scales_M, w.linear_gate_i8, w.linear_gate_scales,
-                        pf.attn_out, M, H_loc * 256, D, true, stream);
-                }
-                cuda_ops::launch_quant_fp16_to_int8_per_token(pf.attn_out, pf.x_i8_MD, pf.x_scales_M, M, H_loc * 256, stream);
-                cuda_ops::launch_sm75_w8a8_imma_gemm(
-                    pf.x_i8_MD, pf.x_scales_M, w.o_proj_i8, w.o_proj_scales,
-                    pf.branch_out_MD, M, D, H_loc * 256, false, stream);
-                if (uncensor_loaded_ && h_unc_scales_[l][0] != 0.0f) {
-                    const size_t uoff = static_cast<size_t>(l) * 2 * D;
-                    cuda_ops::launch_sm75_rank2_subspace_project_fp32(
-                        pf.branch_out_MD, d_unc_u_attn_[r] + uoff, d_unc_v_attn_[r] + uoff,
-                        h_unc_scales_[l][0], M, D, d_uncensor_enabled_[r], stream);
-                }
-
-                comm_.allreduce_batched_fp16(r, pf.branch_out_MD, M * D, stream);
-                cuda_ops::launch_batched_rmsnorm_ihc_post_add(
-                    pf.streams_M4D, pf.h_post_M4, pf.branch_out_MD, w.post_proj_norm,
-                    M, D, cfg_.rms_norm_eps, stream);
-
-                cuda_ops::launch_batched_ihc_pre_rmsnorm_quant(
-                    pf.streams_M4D, w.hc_mlp_fn, w.hc_mlp_base, w.hc_mlp_scale,
-                    w.post_attention_layernorm, pf.h_post_M4, w.is_moe ? pf.normed_MD : nullptr, pf.x_i8_MD, pf.x_scales_M,
-                    M, D, cfg_.hc_eps, cfg_.rms_norm_eps, stream);
-
-                if (!w.is_moe) {
-                    const int32_t dense_loc = cfg_.dense_intermediate_size / kRanks;
-                    cuda_ops::launch_sm75_w8a8_imma_gemm(pf.x_i8_MD, pf.x_scales_M, w.dense_gate_i8, w.dense_gate_scales, pf.mlp_gate, M, dense_loc, D, false, stream);
-                    cuda_ops::launch_sm75_w8a8_imma_gemm(pf.x_i8_MD, pf.x_scales_M, w.dense_up_i8,   w.dense_up_scales,   pf.mlp_up,   M, dense_loc, D, false, stream);
-                    cuda_ops::launch_batched_silu_mul_clamped(pf.mlp_gate, pf.mlp_up, pf.mlp_mid, M, dense_loc, cfg_.swiglu_limit, stream);
-                    cuda_ops::launch_quant_fp16_to_int8_per_token(pf.mlp_mid, pf.x_i8_MD, pf.x_scales_M, M, dense_loc, stream);
-                    cuda_ops::launch_sm75_w8a8_imma_gemm(pf.x_i8_MD, pf.x_scales_M, w.dense_down_i8, w.dense_down_scales, pf.branch_out_MD, M, D, dense_loc, false, stream);
-                    comm_.allreduce_batched_fp16(r, pf.branch_out_MD, M * D, stream);
-                    cuda_ops::launch_batched_rmsnorm_ihc_post_add(
-                        pf.streams_M4D, pf.h_post_M4, pf.branch_out_MD, w.post_fc2_norm,
-                        M, D, cfg_.rms_norm_eps, stream);
-                } else {
-                    cuda_ops::launch_sm75_fp16_tc_gemm(
-                        pf.normed_MD, w.router_weight_fp16,
-                        pf.router_logits, M, cfg_.n_routed_experts / 2, D, false, stream,
-                        cfg_.n_routed_experts, pair_half * (cfg_.n_routed_experts / 2));
-                    cuda_ops::launch_sm75_w8a8_imma_gemm(
-                        pf.x_i8_MD, pf.x_scales_M, w.routed_down_i8, w.routed_down_scales,
-                        pf.latent_in_fp32, M, cfg_.routed_expert_hidden_size / 2, D, false, stream,
-                        cfg_.routed_expert_hidden_size, pair_half * (cfg_.routed_expert_hidden_size / 2));
-                    comm_.nvlink_batched_allgather_pair_fp16(
-                        r, pf.router_logits, cfg_.n_routed_experts / 2,
-                        pf.latent_in_fp32, cfg_.routed_expert_hidden_size / 2, M, stream);
-                    cuda_ops::launch_batched_sigmoid_topk_router(
-                        pf.router_logits, w.router_bias, pf.topk_ids, pf.topk_weights,
-                        M, cfg_.n_routed_experts, cfg_.num_experts_per_tok, cfg_.routed_scaling_factor, stream);
-
-                    cuda_ops::launch_sm75_w4a8_grouped_moe_prefill(
-                        slab_base, bytes_per_shard, w.layer_slot_offset,
-                        pf.topk_ids, pf.topk_weights, pf.latent_in_fp32, pf.latent_out_fp32,
-                        pf.moe_ws, M, cfg_.n_routed_experts, cfg_.num_experts_per_tok,
-                        cfg_.routed_expert_hidden_size, inter_local, cfg_.swiglu_limit, stream);
-
-                    cuda_ops::launch_sm75_w8a8_shared_gate_up_swiglu_quant(
-                        pf.x_i8_MD, pf.x_scales_M, w.shared_gate_i8, w.shared_gate_scales,
-                        w.shared_up_i8, w.shared_up_scales, pf.moe_ws.x_lat_i8, pf.moe_ws.x_lat_scales,
-                        M, inter_local, D, cfg_.swiglu_limit, stream);
-                    cuda_ops::launch_sm75_w8a8_imma_gemm(
-                        pf.moe_ws.x_lat_i8, pf.moe_ws.x_lat_scales, w.shared_down_i8, w.shared_down_scales,
-                        pf.branch_out_MD, M, D, inter_local, false, stream);
-
-                    half* lat_out_h = reinterpret_cast<half*>(pf.latent_out_fp32);
-                    comm_.nvlink_batched_pair_reduce_fp16(r, lat_out_h, M * cfg_.routed_expert_hidden_size, stream);
-                    cuda_ops::launch_quant_fp16_to_int8_per_token(lat_out_h, pf.x_i8_MD, pf.x_scales_M, M, cfg_.routed_expert_hidden_size, stream);
-                    if (uncensor_loaded_ && (h_unc_scales_[l][1] != 0.0f || h_unc_scales_[l][2] != 0.0f)) {
-                        const size_t uoff = static_cast<size_t>(l) * 2 * D;
-                        float* rup_tmp = reinterpret_cast<float*>(pf.q_lat);
-                        cuda_ops::launch_sm75_w8a8_imma_gemm(
-                            pf.x_i8_MD, pf.x_scales_M, w.routed_up_i8, w.routed_up_scales,
-                            rup_tmp, M, D / 2, cfg_.routed_expert_hidden_size, false, stream,
-                            D, pair_half * (D / 2));
-                        cuda_ops::launch_sm75_rank2_subspace_dual_merge_fp32(
-                            pf.branch_out_MD, rup_tmp, d_unc_u_ffn_[r] + uoff, d_unc_v_ffn_[r] + uoff,
-                            h_unc_scales_[l][1], h_unc_scales_[l][2],
-                            pair_half * (D / 2), D / 2, M, D, d_uncensor_enabled_[r], stream);
-                    } else {
-                        cuda_ops::launch_sm75_w8a8_imma_gemm(
-                            pf.x_i8_MD, pf.x_scales_M, w.routed_up_i8, w.routed_up_scales,
-                            pf.branch_out_MD, M, D / 2, cfg_.routed_expert_hidden_size, true, stream,
-                            D, pair_half * (D / 2));
-                    }
-
-                    comm_.allreduce_batched_fp16(r, pf.branch_out_MD, M * D, stream);
-                    cuda_ops::launch_batched_rmsnorm_ihc_post_add(
-                        pf.streams_M4D, pf.h_post_M4, pf.branch_out_MD, w.combine_output_norm,
-                        M, D, cfg_.rms_norm_eps, stream);
-                }
-            }
-
-            // Batched hc_head + final_norm -> pf.normed_MD[M, D]
-            cuda_ops::launch_batched_hc_head_and_final_norm(
-                pf.streams_M4D, d_hc_head_fn_[r], d_hc_head_base_[r], d_hc_head_scale_[r],
-                d_final_norm_[r], pf.branch_out_MD, pf.normed_MD, M, D, cfg_.hc_eps, cfg_.rms_norm_eps, stream);
-
-            // Reuse pf.q_lat (>= 16.7 MB) for local_logits[M, 30208] and pf.c_out (>= 16.7 MB) for packed X + max_val/idx!
-            float*   tc_logits   = reinterpret_cast<float*>(pf.q_lat);
-            int32_t* tc_xpacked  = reinterpret_cast<int32_t*>(pf.c_out);
-            float*   tc_xsc      = reinterpret_cast<float*>(tc_xpacked + static_cast<size_t>(M) * 24 * 32);
-            int32_t* tc_xsum8    = reinterpret_cast<int32_t*>(tc_xsc + static_cast<size_t>(M) * 24);
-            float*   tc_max_val  = reinterpret_cast<float*>(tc_xsum8 + static_cast<size_t>(M) * 24);
-            int32_t* tc_max_idx  = reinterpret_cast<int32_t*>(tc_max_val + M);
-
-            cuda_ops::launch_sm75_headscreen_0ulp_batched(
-                d_lm_head_i4_[r], d_lm_head_i4_s_[r], d_lm_head_fp16_[r],
-                pf.normed_MD, tc_logits, tc_xpacked, tc_xsc, tc_xsum8,
-                M, local_vocab_, r * local_vocab_, D,
-                &d_spec_state_[r]->start_pos, &d_spec_state_[r]->temperature, &d_spec_state_[r]->seed,
-                tc_max_val, tc_max_idx, stream);
-
-            cudaMemcpyAsync(h_tc_max_val_ + r * kTcVerifyMaxM, tc_max_val,
-                            static_cast<size_t>(M) * sizeof(float), cudaMemcpyDeviceToHost, stream);
-            cudaMemcpyAsync(h_tc_max_idx_ + r * kTcVerifyMaxM, tc_max_idx,
-                            static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream);
-            cudaStreamSynchronize(stream);
-        });
-    }
-    for (auto& th : ths) th.join();
-    __atomic_thread_fence(__ATOMIC_ACQUIRE);
-
-    out_target_tokens.resize(M);
-    for (int m = 0; m < M; ++m) {
-        float best_v = -1e30f;
-        int32_t best_i = 0;
-        for (int r = 0; r < kRanks; ++r) {
-            float v = h_tc_max_val_[r * kTcVerifyMaxM + m];
-            if (v > best_v) {
-                best_v = v;
-                best_i = h_tc_max_idx_[r * kTcVerifyMaxM + m];
-            }
-        }
-        out_target_tokens[m] = best_i;
-    }
-}
 
 void Hy41Tp4Runner::commit_verified_hidden(int32_t accepted_idx, bool from_pf) {
     for (int r = 0; r < kRanks; ++r) {
@@ -2285,135 +2031,159 @@ bool Hy41Tp4Runner::detect_repetition_loop(const std::vector<int32_t>& gen, bool
         }
         if (all_eq) return true;
     }
-    // 2. Sustained degenerative n-gram loop inside sliding window (strictly scoped to current phase!):
-    const int32_t kG      = in_thinking ? 16 : 32;
-    const int32_t kWin    = in_thinking ? 360 : 512;
-    const int32_t kHits   = in_thinking ? 7 : 10;
-    if (n >= kG * (kHits + 2)) {
-        const int32_t* tail = &base[n - kG];
-        const int32_t win_beg = std::max(0, n - kWin);
-        int32_t hits = 0;
-        for (int32_t i = win_beg; i + kG <= n - kG; ++i) {
-            if (base[i] == tail[0] &&
-                std::memcmp(&base[i], tail, static_cast<size_t>(kG) * sizeof(int32_t)) == 0) {
-                if (++hits >= kHits) return true;
+    // Shared sliding-window exact n-gram check with zero-cost varying-markup exemption:
+    // Only decodes the matched stem on the rare path where hits >= min_prior; exempts genuine
+    // structured markup/code templates (e.g. SVG wheel spokes `<line x1="230" y1="360" x2=...`)
+    // when >= 65% of inter-hit payload spans are distinct, while still catching identical loops.
+    auto is_varying_structured_template = [&](int32_t kStem, const int32_t* hit_pos, int32_t hit_cnt) -> bool {
+        if (in_thinking || !tok_opt || hit_cnt < 4) return false;
+        std::vector<int32_t> stem_ids(base + (n - kStem), base + n);
+        const std::string st = tok_opt->decode(stem_ids);
+        bool structured = (st.find("=\"") != std::string::npos || st.find("/>") != std::string::npos ||
+                           st.find("</") != std::string::npos || st.find("\":") != std::string::npos);
+        if (!structured) {
+            for (size_t i = 0; i + 1 < st.size(); ++i) {
+                if (st[i] == '<') {
+                    const unsigned char nx = static_cast<unsigned char>(st[i + 1]);
+                    if ((nx >= 'a' && nx <= 'z') || (nx >= 'A' && nx <= 'Z')) { structured = true; break; }
+                }
             }
         }
-    }
-    // 3. Thinking-only template-stem loop guard (immune to multi-token speculative jumps!):
-    //    Gated at n >= 480 so 49-step math derivations (Collatz/AIME chains with repeated `->` / `(even)`)
-    //    NEVER false-trigger, while runaway 600-8192 token reasoning spirals are cleanly caught:
-    //      - Any 4-gram appearing >= 12x in the last 256 thinking tokens -> loop!
-    //      - Any 3-gram appearing >= 24x in the last 220 thinking tokens -> loop!
-    if (in_thinking && n >= 480) {
-        auto has_hot_ngram = [&](int32_t k_len, int32_t win_sz, int32_t thresh) -> bool {
-            const int32_t beg = std::max<int32_t>(0, n - win_sz);
-            const int32_t lim = n - k_len + 1;
-            if (lim <= beg) return false;
-            constexpr uint32_t kMask = 511u; // 512 slots (> 2x max 256 entries -> fast L1 lookup)
-            uint64_t keys[512];
-            uint16_t cnts[512];
-            std::memset(cnts, 0, sizeof(cnts));
-            for (int32_t i = beg; i < lim; ++i) {
-                uint64_t h = 0xCBF29CE484222325ULL;
-                for (int32_t k = 0; k < k_len; ++k) {
-                    h ^= static_cast<uint64_t>(static_cast<uint32_t>(base[i + k])) + 0x9E3779B97F4A7C15ULL;
+        if (!structured) return false;
+        uint64_t span_hashes[64];
+        int32_t span_cnt = 0;
+        for (int32_t hi = 0; hi < hit_cnt && span_cnt < 64; ++hi) {
+            const int32_t sb = hit_pos[hi] + kStem;
+            const int32_t se = (hi + 1 < hit_cnt) ? hit_pos[hi + 1] : (n - kStem);
+            if (se <= sb) continue;
+            uint64_t h = 0xCBF29CE484222325ULL;
+            for (int32_t p = sb; p < se; ++p) {
+                h ^= static_cast<uint64_t>(static_cast<uint32_t>(base[p]));
+                h *= 0x100000001B3ULL;
+            }
+            span_hashes[span_cnt++] = h;
+        }
+        if (span_cnt < 4) return false;
+        std::sort(span_hashes, span_hashes + span_cnt);
+        const int32_t uniq = static_cast<int32_t>(std::unique(span_hashes, span_hashes + span_cnt) - span_hashes);
+        return uniq * 100 >= span_cnt * 65;
+    };
+    auto check_ngram_window = [&](int32_t kStem, int32_t win_len, int32_t min_prior) -> bool {
+        if (n < kStem * 2) return false;
+        const int32_t* stail = &base[n - kStem];
+        const int32_t win_beg = std::max<int32_t>(0, n - win_len);
+        int32_t hit_pos[64];
+        int32_t hit_cnt = 0;
+        for (int32_t i = win_beg; i + kStem <= n - kStem; ++i) {
+            if (base[i] == stail[0] &&
+                std::memcmp(&base[i], stail, static_cast<size_t>(kStem) * sizeof(int32_t)) == 0) {
+                if (hit_cnt < 64) hit_pos[hit_cnt++] = i;
+                i += kStem - 1;
+            }
+        }
+        if (hit_cnt < min_prior) return false;
+        return !is_varying_structured_template(kStem, hit_pos, hit_cnt);
+    };
+    // 2. Sustained degenerative n-gram loop inside sliding window (strictly scoped to current phase!):
+    const int32_t kG    = in_thinking ? 16 : 32;
+    const int32_t kWin  = in_thinking ? 360 : 512;
+    const int32_t kHits = in_thinking ? 7 : 10;
+    if (n >= kG * (kHits + 2) && check_ngram_window(kG, kWin, kHits)) return true;
+
+    // 3. Complementary Thinking Soft-Loop Guard (paraphrased doubt & repeated coordinate-planning spirals):
+    //    Checked every 32 tokens once thinking >= 640 tok:
+    //    (a) Word-trigram unique-ratio guard (skips numeric-heavy math derivations where >=22% words have digits).
+    //    (b) Exact multi-word phrase repeat guard (catches repeated planning sentences like
+    //        "Need draw beak/pouch maybe after wing?..." even with coordinates, while immune to Collatz chains).
+    if (in_thinking && tok_opt && n >= 640 && (n & 31) == 0) {
+        const int32_t w_beg = std::max<int32_t>(0, n - 480);
+        std::vector<int32_t> slice(base + w_beg, base + n);
+        const std::string tail_txt = tok_opt->decode(slice);
+        struct WordRef { const char* p; size_t len; bool has_alpha; };
+        std::vector<WordRef> words;
+        words.reserve(400);
+        size_t digit_words = 0;
+        const char* s = tail_txt.data();
+        const size_t slen = tail_txt.size();
+        size_t i = 0;
+        while (i < slen) {
+            while (i < slen && static_cast<unsigned char>(s[i]) <= ' ') ++i;
+            size_t j = i;
+            bool has_digit = false, has_alpha = false;
+            while (j < slen && static_cast<unsigned char>(s[j]) > ' ') {
+                const unsigned char ch = static_cast<unsigned char>(s[j]);
+                if (ch >= '0' && ch <= '9') has_digit = true;
+                else if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch >= 0x80u) has_alpha = true;
+                ++j;
+            }
+            if (j > i) {
+                words.push_back({s + i, j - i, has_alpha});
+                if (has_digit) ++digit_words;
+            }
+            i = j;
+        }
+        auto hash_words = [&](size_t wi, int k_words, int& out_alpha, size_t& out_bytes) -> uint64_t {
+            uint64_t h = 0xCBF29CE484222325ULL;
+            out_alpha = 0;
+            out_bytes = 0;
+            for (int k = 0; k < k_words; ++k) {
+                const auto& w = words[wi + static_cast<size_t>(k)];
+                if (w.has_alpha) ++out_alpha;
+                out_bytes += w.len;
+                for (size_t c = 0; c < w.len; ++c) {
+                    h ^= static_cast<uint8_t>(w.p[c]);
                     h *= 0x100000001B3ULL;
                 }
-                if (h == 0) h = 1;
-                uint32_t slot = static_cast<uint32_t>(h ^ (h >> 32)) & kMask;
-                while (cnts[slot] != 0 && keys[slot] != h) {
-                    slot = (slot + 1u) & kMask;
+                h ^= 0xFFu;
+                h *= 0x100000001B3ULL;
+            }
+            return (h == 0) ? 1ULL : h;
+        };
+        if (words.size() >= 280 && digit_words * 100u < words.size() * 22u) {
+            constexpr uint32_t kWMask = 1023u;
+            uint64_t wkeys[1024];
+            uint8_t  wused[1024];
+            std::memset(wused, 0, sizeof(wused));
+            const size_t tot_tri = words.size() - 2;
+            size_t unique_tri = 0;
+            for (size_t wi = 0; wi < tot_tri; ++wi) {
+                int dummy_a = 0; size_t dummy_b = 0;
+                const uint64_t h = hash_words(wi, 3, dummy_a, dummy_b);
+                uint32_t slot = static_cast<uint32_t>(h ^ (h >> 32)) & kWMask;
+                while (wused[slot] && wkeys[slot] != h) slot = (slot + 1u) & kWMask;
+                if (!wused[slot]) {
+                    wused[slot] = 1;
+                    wkeys[slot] = h;
+                    ++unique_tri;
                 }
-                if (cnts[slot] == 0) {
-                    keys[slot] = h;
-                    cnts[slot] = 1;
-                } else {
-                    if (++cnts[slot] >= thresh) return true;
-                }
+            }
+            const size_t repeated_tri = tot_tri - unique_tri;
+            if (repeated_tri * 100u >= tot_tri * 65u) return true;
+        }
+        auto check_phrase_repeat = [&](int k_words, int min_alpha, size_t min_bytes, int min_occ) -> bool {
+            if (words.size() < static_cast<size_t>(k_words * min_occ)) return false;
+            std::vector<uint64_t> hs;
+            hs.reserve(words.size());
+            for (size_t wi = 0; wi + static_cast<size_t>(k_words) <= words.size(); ++wi) {
+                int na = 0; size_t nb = 0;
+                const uint64_t h = hash_words(wi, k_words, na, nb);
+                if (na >= min_alpha && nb >= min_bytes) hs.push_back(h);
+            }
+            if (static_cast<int>(hs.size()) < min_occ) return false;
+            std::sort(hs.begin(), hs.end());
+            int run = 1;
+            for (size_t k = 1; k < hs.size(); ++k) {
+                run = (hs[k] == hs[k - 1]) ? (run + 1) : 1;
+                if (run >= min_occ) return true;
             }
             return false;
         };
-        if (has_hot_ngram(4, 256, 12) || has_hot_ngram(3, 220, 24)) return true;
-
-        // 3B. Complementary Word-Trigram Unique-Ratio Soft-Loop Guard (paraphrased long reasoning spirals):
-        //     Checked every 32 tokens once thinking >= 640 tok; skips numeric-heavy math derivations
-        //     (Collatz/AIME step chains where >22% of words contain digits) and catches genuine verbal
-        //     paraphrased doubt spirals where >= 65% of word trigrams repeat over >= 280 words!
-        if (tok_opt && n >= 640 && (n & 31) == 0) {
-            const int32_t w_beg = std::max<int32_t>(0, n - 480);
-            std::vector<int32_t> slice(base + w_beg, base + n);
-            const std::string tail_txt = tok_opt->decode(slice);
-            std::vector<std::pair<const char*, size_t>> words;
-            words.reserve(400);
-            size_t digit_words = 0;
-            const char* s = tail_txt.data();
-            const size_t slen = tail_txt.size();
-            size_t i = 0;
-            while (i < slen) {
-                while (i < slen && static_cast<unsigned char>(s[i]) <= ' ') ++i;
-                size_t j = i;
-                bool has_digit = false;
-                while (j < slen && static_cast<unsigned char>(s[j]) > ' ') {
-                    if (s[j] >= '0' && s[j] <= '9') has_digit = true;
-                    ++j;
-                }
-                if (j > i) {
-                    words.emplace_back(s + i, j - i);
-                    if (has_digit) ++digit_words;
-                }
-                i = j;
-            }
-            if (words.size() >= 280 && digit_words * 100u < words.size() * 22u) {
-                constexpr uint32_t kWMask = 1023u;
-                uint64_t wkeys[1024];
-                uint8_t  wused[1024];
-                std::memset(wused, 0, sizeof(wused));
-                const size_t tot_tri = words.size() - 2;
-                size_t unique_tri = 0;
-                for (size_t wi = 0; wi < tot_tri; ++wi) {
-                    uint64_t h = 0xCBF29CE484222325ULL;
-                    for (int k = 0; k < 3; ++k) {
-                        const char* wp = words[wi + static_cast<size_t>(k)].first;
-                        const size_t wl = words[wi + static_cast<size_t>(k)].second;
-                        for (size_t c = 0; c < wl; ++c) {
-                            h ^= static_cast<uint8_t>(wp[c]);
-                            h *= 0x100000001B3ULL;
-                        }
-                        h ^= 0xFFu;
-                        h *= 0x100000001B3ULL;
-                    }
-                    if (h == 0) h = 1;
-                    uint32_t slot = static_cast<uint32_t>(h ^ (h >> 32)) & kWMask;
-                    while (wused[slot] && wkeys[slot] != h) slot = (slot + 1u) & kWMask;
-                    if (!wused[slot]) {
-                        wused[slot] = 1;
-                        wkeys[slot] = h;
-                        ++unique_tri;
-                    }
-                }
-                const size_t repeated_tri = tot_tri - unique_tri;
-                if (repeated_tri * 100u >= tot_tri * 65u) return true;
-            }
-        }
+        if (check_phrase_repeat(8, 4, 36, 4) || check_phrase_repeat(5, 4, 26, 8)) return true;
     }
     // 4. Long-output content degeneration guard (strictly gated at n >= 900):
-    //    Catches runaway enumeration loops (e.g. 9-gram repeated >= 18x or 12-gram >= 12x in 512 tokens)
-    //    while never false-triggering on legitimate structured SVGs or source files.
+    //    Catches runaway natural-language/planning loops while exempting varying-coordinate SVG/XML/code templates.
     if (!in_thinking && n >= 900) {
-        const int32_t cwin = std::max(0, n - 512);
-        auto check_content_deg = [&](int32_t kStem, int32_t min_prior) -> bool {
-            const int32_t* stail = &base[n - kStem];
-            int32_t hits = 0;
-            for (int32_t i = cwin; i + kStem <= n - kStem; ++i) {
-                if (base[i] == stail[0] &&
-                    std::memcmp(&base[i], stail, static_cast<size_t>(kStem) * sizeof(int32_t)) == 0) {
-                    if (++hits >= min_prior) return true;
-                }
-            }
-            return false;
-        };
-        if (check_content_deg(12, 11) || check_content_deg(9, 17)) return true;
+        if (check_ngram_window(12, 512, 11) || check_ngram_window(9, 512, 17)) return true;
     }
     return false;
 }
@@ -2721,7 +2491,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
     const bool exact_prompt_hit = (!has_json_fsm && !use_uva_kv_ && matched_prefix > 0 &&
                                    ids == cached_prefix_tokens_ &&
                                    adp_key == cached_adapter_key_ &&
-                                   !cached_last_top256_.empty() &&
+                                   (eff_sp.greedy || !cached_last_top256_.empty()) &&
                                    !cached_target_postnorm_last_.empty());
     const int32_t rem_prefill = static_cast<int32_t>(ids.size()) - matched_prefix;
     std::vector<std::pair<float, int32_t>> first_top256;
@@ -2888,29 +2658,10 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
     bool in_thinking = eff_sp.enable_thinking;
     int32_t think_toks = 0;
     size_t phase_tok_start = 0;
-    int32_t think_budget = tp4_detail::compute_think_budget(eff_sp.max_new_tokens, eff_sp.max_thinking_tokens, &prompt);
-    bool artifact_think_capped = (eff_sp.max_thinking_tokens == 0 &&
-                                  eff_sp.max_new_tokens >= 2048 && eff_sp.max_new_tokens <= 6144 &&
-                                  tp4_detail::has_svg_markup_hint(prompt));
-    int32_t next_artifact_check = eff_sp.max_new_tokens / 10;
-    auto should_close_think_budget = [&](int32_t last_tok, const std::vector<int32_t>& gen_vec) -> bool {
-        // Fallback CoT markup detector for prompts that don't name SVG/HTML explicitly.
-        if (!artifact_think_capped && eff_sp.max_thinking_tokens == 0 &&
-            eff_sp.max_new_tokens >= 2048 && eff_sp.max_new_tokens <= 6144 &&
-            think_toks >= next_artifact_check) {
-            next_artifact_check = think_toks + 32;
-            const std::string cot_so_far = tokenizer_.decode(gen_vec);
-            int markup_hits = tp4_detail::has_svg_markup_hint(cot_so_far) ? 2 : 0;
-            if (cot_so_far.find("<path") != std::string::npos) ++markup_hits;
-            if (cot_so_far.find("<circle") != std::string::npos || cot_so_far.find("<ellipse") != std::string::npos) ++markup_hits;
-            if (cot_so_far.find("<line") != std::string::npos || cot_so_far.find("<polygon") != std::string::npos) ++markup_hits;
-            if (markup_hits >= 2) {
-                think_budget = std::min(think_budget, eff_sp.max_new_tokens / 10);
-                artifact_think_capped = true;
-            }
-        }
+    const int32_t think_budget = tp4_detail::compute_think_budget(eff_sp.max_new_tokens, eff_sp.max_thinking_tokens, &prompt);
+    auto should_close_think_budget = [&](int32_t last_tok) -> bool {
         if (think_toks < think_budget) return false;
-        if (think_toks >= think_budget + 32 || eff_sp.max_new_tokens - think_toks <= 32) {
+        if (think_toks >= think_budget + 48 || eff_sp.max_new_tokens - think_toks <= 32) {
             return true;
         }
         const std::string piece = tokenizer_.decode_token(last_tok);
@@ -3148,6 +2899,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                 ++think_toks;
                 if (check_closed_thinking(generated)) {
                     in_thinking = false;
+                    eff_sp.enable_thinking = false;
                     phase_tok_start = generated.size();
                     if (hot_vram_active_ && hot_kv_i8_active_ && hot_eviction_bloom_.evicted_count() > 0) {
                         (void)apply_eviction_bloom_hot_patch(generated);
@@ -3162,9 +2914,9 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                 (void)apply_eviction_bloom_hot_patch(generated);
             }
 
-            // Thinking Budget & Dual-Layer Stem + Word-Trigram Loop Guard (sentence-boundary soft close!)
+            // Thinking Budget & Loop Guard (sentence-boundary soft close!)
             const bool loop_now = eff_sp.loop_guard && detect_repetition_loop(generated, in_thinking, phase_tok_start, &tokenizer_);
-            if (in_thinking && (should_close_think_budget(next_tok, generated) || loop_now) && !think_end_toks_.empty()) {
+            if (in_thinking && (should_close_think_budget(next_tok) || loop_now) && !think_end_toks_.empty()) {
                 forced_close_think_flag = true;
                 thinking_forced_closes_telemetry_.fetch_add(1, std::memory_order_relaxed);
                 if (loop_now) loop_breaks_telemetry_.fetch_add(1, std::memory_order_relaxed);
@@ -3173,6 +2925,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                 block_inj.push_back(next_tok);
                 for (int32_t t : inject) block_inj.push_back(t);
                 std::vector<int32_t> inj_out;
+                eff_sp.enable_thinking = false;
                 verify_block_tp4(block_inj, pos, spec_temp, eff_sp.seed, inj_out,
                                  &eff_sp, &generated);
                 for (int32_t t : inject) {
@@ -3294,12 +3047,8 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                     draft_ms_sum += std::chrono::duration<double, std::milli>(d1_skip - d0).count();
                     auto s0 = std::chrono::steady_clock::now();
                     record_solo_tokens(logical_solo_pos(pos), &next_tok, 1);
-                    if (eff_sp.greedy) {
-                        next_tok = run_single_token(next_tok, pos++, true, use_cuda_graph && !use_uva_kv_,
-                                                    false, adapters, active_adapters, nullptr);
-                    } else {
-                        next_tok = run_single_token_top64(next_tok, pos++, sampler, generated, eff_sp);
-                    }
+                    // Unified Top-64 M=1 bypass (handles greedy & T>0 with 100% drift/special-tag guard!)
+                    next_tok = run_single_token_top64(next_tok, pos++, sampler, generated, eff_sp);
                     ++single_steps;
                     auto s1 = std::chrono::steady_clock::now();
                     dfly_gate_.observe_single(std::chrono::duration<double, std::milli>(s1 - s0).count());
@@ -3323,15 +3072,6 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
             draft_ms_sum += draft_ms;
 
             if (used_tree) {
-                // offline on-policy calibration hook (0 overhead when env unset!)
-                static const char* s_collect_path = std::getenv("HUATENG_DFLY_COLLECT_PATH");
-                std::vector<uint16_t> h_dfly_n0;
-                if (s_collect_path && s_collect_path[0] != '\0') {
-                    h_dfly_n0.resize(cfg_.hidden_size);
-                    cudaSetDevice(0);
-                    cudaMemcpy(h_dfly_n0.data(), spec_[0].normed_MD,
-                               static_cast<size_t>(cfg_.hidden_size) * sizeof(uint16_t), cudaMemcpyDeviceToHost);
-                }
                 std::vector<int32_t> target_tokens;
                 const int32_t M_tree_pre = static_cast<int32_t>(tree.toks.size());
                 const bool was_vgraph_hot = (M_tree_pre >= 1 && M_tree_pre <= 16 && verify_graphs_captured_[M_tree_pre]);
@@ -3341,19 +3081,6 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                 auto v1 = std::chrono::steady_clock::now();
                 const double verify_ms = std::chrono::duration<double, std::milli>(v1 - v0).count();
                 verify_ms_sum += verify_ms;
-                if (s_collect_path && s_collect_path[0] != '\0' && !target_tokens.empty()) {
-                    std::vector<uint16_t> h_targ_n0(cfg_.hidden_size);
-                    cudaSetDevice(0);
-                    cudaMemcpy(h_targ_n0.data(), spec_[0].normed_MD,
-                               static_cast<size_t>(cfg_.hidden_size) * sizeof(uint16_t), cudaMemcpyDeviceToHost);
-                    if (FILE* cf = std::fopen(s_collect_path, "ab")) {
-                        int32_t tid0 = target_tokens[0];
-                        std::fwrite(&tid0, sizeof(int32_t), 1, cf);
-                        std::fwrite(h_dfly_n0.data(), sizeof(uint16_t), cfg_.hidden_size, cf);
-                        std::fwrite(h_targ_n0.data(), sizeof(uint16_t), cfg_.hidden_size, cf);
-                        std::fclose(cf);
-                    }
-                }
 
                 // Strict TVD=0 Exact Tree Walk from root 0!
                 std::vector<int32_t> win_path;
@@ -3394,7 +3121,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                     if (!emit_tok(tok)) break;
                     if (in_thinking) {
                         ++think_toks;
-                        if (check_closed_thinking(generated)) { in_thinking = false; phase_tok_start = generated.size(); }
+                        if (check_closed_thinking(generated)) { in_thinking = false; eff_sp.enable_thinking = false; phase_tok_start = generated.size(); }
                     }
                 }
                 if (!newly_committed.empty()) spec_mem_.append_accepted(newly_committed);
@@ -3421,14 +3148,9 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
             for (int32_t dt : draft_tokens) block.push_back(dt);
 
             std::vector<int32_t> target_tokens;
-            const bool use_tc_verify = eff_sp.greedy && (static_cast<int32_t>(block.size()) > 16);
             auto v0 = std::chrono::steady_clock::now();
-            if (use_tc_verify) {
-                verify_block_tc_tp4(block, pos, spec_temp, eff_sp.seed, target_tokens);
-            } else {
-                verify_block_tp4(block, pos, spec_temp, eff_sp.seed, target_tokens,
-                                 &eff_sp, &generated);
-            }
+            verify_block_tp4(block, pos, spec_temp, eff_sp.seed, target_tokens,
+                             &eff_sp, &generated);
             auto v1 = std::chrono::steady_clock::now();
             const double verify_ms = std::chrono::duration<double, std::milli>(v1 - v0).count();
             verify_ms_sum += verify_ms;
@@ -3459,14 +3181,14 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                 if (!emit_tok(tok)) break;
                 if (in_thinking) {
                     ++think_toks;
-                    if (check_closed_thinking(generated)) { in_thinking = false; phase_tok_start = generated.size(); }
+                    if (check_closed_thinking(generated)) { in_thinking = false; eff_sp.enable_thinking = false; phase_tok_start = generated.size(); }
                 }
             }
             if (!newly_committed.empty()) spec_mem_.append_accepted(newly_committed);
             if (hit_eos || stream_canceled || static_cast<int32_t>(generated.size()) >= eff_sp.max_new_tokens) break;
 
             // Commit exact post-norm target hidden state at `accepted` for next DFly2.1 step & advance pos
-            commit_verified_hidden(accepted, use_tc_verify);
+            commit_verified_hidden(accepted, false);
             pos += (accepted + 1);
             next_tok = target_tokens[accepted];
         }
@@ -3526,14 +3248,60 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
         }
     }
 
-    // Deterministic Zero-VRAM RFC-8259 JSON & JSON-Schema FSM Decode Path!
-    //   Uses Two-Tier Static CUDA Graph Top-256 + zero-recompute normed_fp16 full-vocab fallback (~95 tok/s, 2.1x!).
-    if (has_json_fsm) {
-        ensure_vocab_fsm_index();
-        JsonGrammarFsm fsm(*eff_sp.json_schema_fsm, eff_sp.enable_thinking);
-        const bool can_fast_fsm = active_adapters.empty() && !profile_breakdown && (use_cuda_graph || use_uva_kv_);
-        if (logits.size() < static_cast<size_t>(cfg_.vocab_size)) logits.resize(cfg_.vocab_size, -1e9f);
-        next_tok = fsm.pick_best_legal_token(logits, vocab_fsm_idx_);
+    // Unified Autoregressive Decode Loop (JSON-FSM / Fast Top-64 T>0 / Greedy Graph / UVA 1M / LoRA)
+    {
+        const bool use_top64_mode = (!has_json_fsm && active_adapters.empty() &&
+                                     !profile_breakdown && (use_cuda_graph || use_uva_kv_) &&
+                                     (eff_sp.greedy || eff_sp.top_k <= 256));
+        const bool can_fast_fsm = has_json_fsm && active_adapters.empty() && !profile_breakdown &&
+                                  (use_cuda_graph || use_uva_kv_);
+        std::unique_ptr<JsonGrammarFsm> fsm;
+        if (has_json_fsm) {
+            ensure_vocab_fsm_index();
+            fsm = std::make_unique<JsonGrammarFsm>(*eff_sp.json_schema_fsm, eff_sp.enable_thinking);
+            if (logits.size() < static_cast<size_t>(cfg_.vocab_size)) logits.resize(cfg_.vocab_size, -1e9f);
+            next_tok = fsm->pick_best_legal_token(logits, vocab_fsm_idx_);
+        } else if (use_top64_mode) {
+            if (!handoff_to_uva) {
+                if (!exact_prompt_hit && !short_suffix_prefilled && !logits.empty()) {
+                    next_tok = sampler.sample(logits, generated, eff_sp);
+                }
+            } else {
+                next_tok = run_single_token_top64(next_tok, pos++, sampler, generated, eff_sp);
+            }
+        } else {
+            if (handoff_to_uva) {
+                next_tok = run_single_token(next_tok, pos++, eff_sp.greedy, false, false,
+                                            adapters, active_adapters, eff_sp.greedy ? nullptr : &logits);
+                if (!eff_sp.greedy) next_tok = sampler.sample(logits, generated, eff_sp);
+            } else if (!eff_sp.greedy && !exact_prompt_hit && !short_suffix_prefilled && !logits.empty()) {
+                next_tok = sampler.sample(logits, generated, eff_sp);
+            }
+        }
+
+        int32_t ar_step = 0;
+        auto advance_ar_token = [&](int32_t cur_tok, bool force_greedy_no_sample) -> int32_t {
+            if (force_greedy_no_sample) {
+                return run_single_token(cur_tok, pos++, true, use_cuda_graph && !use_uva_kv_, false,
+                                        adapters, active_adapters, nullptr);
+            }
+            if (has_json_fsm) {
+                if (can_fast_fsm) {
+                    return run_single_token_json_fsm(cur_tok, pos++, *fsm, generated, eff_sp, logits);
+                }
+                (void)run_single_token(cur_tok, pos++, false, false, false, adapters, active_adapters, &logits);
+                return fsm->pick_best_legal_token(logits, vocab_fsm_idx_);
+            }
+            if (use_top64_mode) {
+                return run_single_token_top64(cur_tok, pos++, sampler, generated, eff_sp);
+            }
+            const bool prof_step = profile_breakdown && (ar_step++ < 3);
+            int32_t out_id = run_single_token(
+                cur_tok, pos++, eff_sp.greedy, use_cuda_graph && !use_uva_kv_, prof_step,
+                adapters, active_adapters, eff_sp.greedy ? nullptr : &logits);
+            return eff_sp.greedy ? out_id : sampler.sample(logits, generated, eff_sp);
+        };
+
         while (!stream_canceled && static_cast<int32_t>(generated.size()) < eff_sp.max_new_tokens) {
             if (next_tok == cfg_.eos_token_id) {
                 if (in_thinking && think_end_toks_.size() == 1 &&
@@ -3548,15 +3316,20 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
             }
             generated.push_back(next_tok);
             history.push_back(next_tok);
-            fsm.advance(vocab_fsm_idx_.token_bytes(next_tok));
+            if (fsm) fsm->advance(vocab_fsm_idx_.token_bytes(next_tok));
             if (!emit_tok(next_tok)) break;
             if (in_thinking) {
                 ++think_toks;
-                if (check_closed_thinking(generated)) { in_thinking = false; phase_tok_start = generated.size(); }
+                if (check_closed_thinking(generated)) {
+                    in_thinking = false;
+                    eff_sp.enable_thinking = false;
+                    phase_tok_start = generated.size();
+                }
             }
-            if (fsm.is_complete()) { hit_eos_flag = true; break; }
+            if (fsm && fsm->is_complete()) { hit_eos_flag = true; break; }
+
             const bool loop_now = eff_sp.loop_guard && detect_repetition_loop(generated, in_thinking, phase_tok_start, &tokenizer_);
-            if (in_thinking && (should_close_think_budget(next_tok, generated) || loop_now) && !think_end_toks_.empty()) {
+            if (in_thinking && (should_close_think_budget(next_tok) || loop_now) && !think_end_toks_.empty()) {
                 forced_close_think_flag = true;
                 thinking_forced_closes_telemetry_.fetch_add(1, std::memory_order_relaxed);
                 if (loop_now) loop_breaks_telemetry_.fetch_add(1, std::memory_order_relaxed);
@@ -3565,16 +3338,16 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                     const int32_t rem = eff_sp.max_new_tokens - static_cast<int32_t>(generated.size());
                     Status cap_st = ensure_decode_kv_capacity(2, rem, dummy_mig);
                     if (!cap_st) return cap_st;
-                    (void)run_single_token(next_tok, pos++, true, use_cuda_graph && !use_uva_kv_, false,
-                                           adapters, active_adapters, nullptr);
-                    int32_t it = think_end_toks_[k];
+                    (void)advance_ar_token(next_tok, !use_top64_mode);
+                    const int32_t it = think_end_toks_[k];
                     generated.push_back(it);
                     history.push_back(it);
-                    fsm.advance(vocab_fsm_idx_.token_bytes(it));
+                    if (fsm) fsm->advance(vocab_fsm_idx_.token_bytes(it));
                     if (!emit_tok(it)) break;
                     next_tok = it;
                 }
                 in_thinking = false;
+                eff_sp.enable_thinking = false;
                 phase_tok_start = generated.size();
                 if (stream_canceled) break;
             } else if (!in_thinking && loop_now) {
@@ -3582,135 +3355,13 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                 loop_breaks_telemetry_.fetch_add(1, std::memory_order_relaxed);
                 break;
             }
-            if (static_cast<int32_t>(generated.size()) < eff_sp.max_new_tokens) {
-                bool dummy_mig = false;
-                const int32_t rem = eff_sp.max_new_tokens - static_cast<int32_t>(generated.size());
-                Status cap_st = ensure_decode_kv_capacity(2, rem, dummy_mig);
-                if (!cap_st) return cap_st;
-                if (can_fast_fsm) {
-                    next_tok = run_single_token_json_fsm(next_tok, pos++, fsm, generated, eff_sp, logits);
-                } else {
-                    (void)run_single_token(next_tok, pos++, false, false, false, adapters, active_adapters, &logits);
-                    next_tok = fsm.pick_best_legal_token(logits, vocab_fsm_idx_);
-                }
-            } else {
-                break;
-            }
-        }
-    } else if (!eff_sp.greedy && active_adapters.empty() && !profile_breakdown &&
-               (use_cuda_graph || use_uva_kv_) && (eff_sp.top_k <= 256)) {
-        if (!handoff_to_uva) {
-            if (!exact_prompt_hit && !short_suffix_prefilled) {
-                next_tok = sampler.sample(logits, generated, eff_sp);
-            }
-        } else {
-            // next_tok was already committed into generated/history at the end of can_spec; advance 1 token into UVA!
-            next_tok = run_single_token_top64(next_tok, pos++, sampler, generated, eff_sp);
-        }
-        while (!stream_canceled && static_cast<int32_t>(generated.size()) < eff_sp.max_new_tokens) {
-            if (next_tok == cfg_.eos_token_id) {
-                if (in_thinking && think_end_toks_.size() == 1 &&
-                    static_cast<int32_t>(generated.size()) + 16 < eff_sp.max_new_tokens) {
-                    forced_close_think_flag = true;
-                    thinking_forced_closes_telemetry_.fetch_add(1, std::memory_order_relaxed);
-                    next_tok = think_end_toks_[0];
-                } else {
-                    hit_eos_flag = true;
-                    break;
-                }
-            }
-            generated.push_back(next_tok);
-            history.push_back(next_tok);
-            if (!emit_tok(next_tok)) break;
-            if (in_thinking) {
-                ++think_toks;
-                if (check_closed_thinking(generated)) { in_thinking = false; phase_tok_start = generated.size(); }
-            }
-            const bool loop_now = eff_sp.loop_guard && detect_repetition_loop(generated, in_thinking, phase_tok_start, &tokenizer_);
-            if (in_thinking && (should_close_think_budget(next_tok, generated) || loop_now) && !think_end_toks_.empty()) {
-                forced_close_think_flag = true;
-                thinking_forced_closes_telemetry_.fetch_add(1, std::memory_order_relaxed);
-                if (loop_now) loop_breaks_telemetry_.fetch_add(1, std::memory_order_relaxed);
-                for (size_t k = 0; k < think_end_toks_.size() && static_cast<int32_t>(generated.size()) < eff_sp.max_new_tokens; ++k) {
-                    next_tok = run_single_token_top64(next_tok, pos++, sampler, generated, eff_sp);
-                    int32_t it = think_end_toks_[k];
-                    generated.push_back(it);
-                    history.push_back(it);
-                    if (!emit_tok(it)) break;
-                    next_tok = it;
-                }
-                in_thinking = false;
-                phase_tok_start = generated.size();
-                if (stream_canceled) break;
-            } else if (!in_thinking && loop_now) {
-                hit_loop_flag = true;
-                loop_breaks_telemetry_.fetch_add(1, std::memory_order_relaxed);
-                break;
-            }
-            if (static_cast<int32_t>(generated.size()) < eff_sp.max_new_tokens) {
-                bool dummy_mig = false;
-                const int32_t rem = eff_sp.max_new_tokens - static_cast<int32_t>(generated.size());
-                Status cap_st = ensure_decode_kv_capacity(2, rem, dummy_mig);
-                if (!cap_st) return cap_st;
-                next_tok = run_single_token_top64(next_tok, pos++, sampler, generated, eff_sp);
-            } else {
-                break;
-            }
-        }
-    } else {
-        // Standard Non-Speculative Autoregressive Decode (Static CUDA Graph greedy, UVA 1M greedy, or LoRA)
-        if (handoff_to_uva) {
-            next_tok = run_single_token(next_tok, pos++, eff_sp.greedy, false, false,
-                                        adapters, active_adapters, eff_sp.greedy ? nullptr : &logits);
-        }
-        int32_t non_spec_step = 0;
-        while (!stream_canceled && static_cast<int32_t>(generated.size()) < eff_sp.max_new_tokens) {
-            if (!eff_sp.greedy) {
-                next_tok = sampler.sample(logits, generated, eff_sp);
-            }
-            if (next_tok == cfg_.eos_token_id) { hit_eos_flag = true; break; }
-            generated.push_back(next_tok);
-            history.push_back(next_tok);
-            if (!emit_tok(next_tok)) break;
-            if (in_thinking) {
-                ++think_toks;
-                if (check_closed_thinking(generated)) { in_thinking = false; phase_tok_start = generated.size(); }
-            }
-            const bool loop_now = eff_sp.loop_guard && detect_repetition_loop(generated, in_thinking, phase_tok_start, &tokenizer_);
-            if (in_thinking && (should_close_think_budget(next_tok, generated) || loop_now) && !think_end_toks_.empty()) {
-                forced_close_think_flag = true;
-                thinking_forced_closes_telemetry_.fetch_add(1, std::memory_order_relaxed);
-                if (loop_now) loop_breaks_telemetry_.fetch_add(1, std::memory_order_relaxed);
-                for (size_t k = 0; k < think_end_toks_.size() && static_cast<int32_t>(generated.size()) < eff_sp.max_new_tokens; ++k) {
-                    (void)run_single_token(next_tok, pos++, true, use_cuda_graph && !use_uva_kv_, false,
-                                           adapters, active_adapters, nullptr);
-                    int32_t it = think_end_toks_[k];
-                    generated.push_back(it);
-                    history.push_back(it);
-                    if (!emit_tok(it)) break;
-                    next_tok = it;
-                }
-                in_thinking = false;
-                phase_tok_start = generated.size();
-                if (stream_canceled) break;
-            } else if (!in_thinking && loop_now) {
-                hit_loop_flag = true;
-                loop_breaks_telemetry_.fetch_add(1, std::memory_order_relaxed);
-                break;
-            }
-            if (static_cast<int32_t>(generated.size()) < eff_sp.max_new_tokens) {
-                bool dummy_mig = false;
-                const int32_t rem = eff_sp.max_new_tokens - static_cast<int32_t>(generated.size());
-                Status cap_st = ensure_decode_kv_capacity(2, rem, dummy_mig);
-                if (!cap_st) return cap_st;
-                bool prof_step = profile_breakdown && (non_spec_step < 3);
-                next_tok = run_single_token(
-                    next_tok, pos++, eff_sp.greedy, use_cuda_graph && !use_uva_kv_, prof_step,
-                    adapters, active_adapters, eff_sp.greedy ? nullptr : &logits);
-                ++non_spec_step;
-            } else {
-                break;
-            }
+
+            if (static_cast<int32_t>(generated.size()) >= eff_sp.max_new_tokens) break;
+            bool dummy_mig = false;
+            const int32_t rem = eff_sp.max_new_tokens - static_cast<int32_t>(generated.size());
+            Status cap_st = ensure_decode_kv_capacity(2, rem, dummy_mig);
+            if (!cap_st) return cap_st;
+            next_tok = advance_ar_token(next_tok, false);
         }
     }
     if (h_step_) { h_step_->rope_delta = 0; h_step_->hot_kv_i8 = 0; }

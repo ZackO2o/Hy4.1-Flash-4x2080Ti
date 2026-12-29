@@ -20,12 +20,6 @@ void launch_batched_embed_to_ihc4(
     const half* embed_table, const int32_t* d_token_ids,
     float* streams_M4D, int32_t M, int32_t D, cudaStream_t stream);
 
-// Batched fused iHC dynamic_coeff + pre_mix + RMSNorm -> normed_fp16[M, D] & h_post[M, 4]
-void launch_batched_ihc_pre_rmsnorm(
-    const float* streams_M4D, const float* hc_fn_8x4D, const float* hc_base_8, const float* hc_scale_2,
-    const float* rms_weight, float* out_h_post_M4, half* out_normed_MD,
-    int32_t M, int32_t D, float hc_eps, float rms_eps, cudaStream_t stream);
-
 // Multi-Token hc_fn-Shared Fused iHC pre_mix + RMSNorm + Per-Token INT8 Quant!
 //   out_normed_MD_opt may be nullptr when FP16 normed activation is not needed.
 void launch_batched_ihc_pre_rmsnorm_quant(
@@ -106,11 +100,6 @@ void launch_quant_fp16_to_int8_per_token(
     const half* x_fp16, int8_t* x_i8, float* x_scales,
     int32_t M, int32_t K, cudaStream_t stream);
 
-// Batched dynamic per-token FP32 -> INT8 quantization: X[M, K] -> X_i8[M, K], scales[M]
-void launch_quant_fp32_to_int8_per_token(
-    const float* x_fp32, int8_t* x_i8, float* x_scales,
-    int32_t M, int32_t K, cudaStream_t stream);
-
 // Batched dynamic per-token per-group-128 FP32 -> INT8 quantization for W4A8 MoE!
 // X[M, K] -> X_i8[M, K], scales[M, K/128]
 void launch_quant_fp32_to_int8_g128(
@@ -139,13 +128,6 @@ void launch_sm75_w8a8_imma_gemm_fp16(
     half* Y_fp16, int32_t M, int32_t N, int32_t K,
     bool sigmoid_mul_inplace, cudaStream_t stream,
     bool accumulate = false, int32_t out_stride = 0, int32_t out_col0 = 0);
-
-// SM75 FP8 Block-128 Tensor Core GEMM (543 TFLOPS inner FP16-accum per 128-blk -> outer FP32 accum!)
-// Mode 0: write FP32 to Y_fp32; Mode 1: write FP16 to Y_fp16; Mode 2: Y_fp16[m,n] *= sigmoid(acc)
-void launch_sm75_fp8_b128_tc_gemm(
-    const half* X_fp16, const uint8_t* W_fp8, const float* block_scales,
-    float* Y_fp32, half* Y_fp16, int32_t M, int32_t N, int32_t K,
-    int32_t mode, cudaStream_t stream);
 
 // SM75 FP16 Tensor Core GEMM (strict FP32 accum): Y_fp32[M, N] = X_fp16[M, K] @ W_fp16[N, K]^T
 //   Optional out_stride/out_col0 supports 2-way NVLink row-sharded FP16 Master Router!

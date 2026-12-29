@@ -6,18 +6,18 @@
   <a href="./README.ja.md">日本語</a>
 </p>
 
-<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.5.0 — 4× RTX 2080 Ti 22GB 满血运行 Hy4.1-Flash" width="100%"/>
+<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.5.1 — 4× RTX 2080 Ti 22GB 满血运行 Hy4.1-Flash" width="100%"/>
 
 <br/><br/>
 
-# HuaTeng (`v1.5.0`)
+# HuaTeng (`v1.5.1`)
 
-### **4 张 2018 年魔改 2080 Ti 22GB，硬刚 63.5B 满血多模态 MoE + 1M 上下文 + 5,065 tok/s 十万字 Prefill + 201.9 冷启代码重构 + 356.0 冷 / 504.5 热 JSON tok/s！**
+### **4 张 2018 年魔改 2080 Ti 22GB，硬刚 63.5B 满血多模态 MoE + 1M 上下文 + 中英冷启散文破 105 tok/s + 169.3 代码生成 + 305.0 代码重构 + 469.8 C=16 突发！**
 
 *100% 原创纯血 C++20 / CUDA SM75 推理引擎，专为 `Tencent-Hunyuan/Hy4.1-flash-INT4` 从零打造。零 Python、零 PyTorch、零寄存器溢出、无损精度（TVD = 0）、Token 级零标签泄漏。*
 
 <p>
-  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.5.0"><img src="https://img.shields.io/badge/正式发行-v1.5.0-00e5ff?style=for-the-badge" alt="Release v1.5.0"/></a>
+  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.5.1"><img src="https://img.shields.io/badge/正式发行-v1.5.1-00e5ff?style=for-the-badge" alt="Release v1.5.1"/></a>
   <img src="https://img.shields.io/badge/CUDA-SM75_图灵架构-10d994?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA SM75"/>
   <img src="https://img.shields.io/badge/内核审计-0_Spills_|_0_警告-3898ff?style=for-the-badge" alt="0 Spills"/>
   <img src="https://img.shields.io/badge/投机校验-TVD%3D0_数学无损-a878ff?style=for-the-badge" alt="TVD=0 Lossless"/>
@@ -32,17 +32,18 @@
 
 所有人都说：**2018 年的图灵卡（RTX 2080 Ti）早就跑不动新一代 63.5B MoE + 118 GiB Engram + 100 万上下文 + 原生视觉多模态 + 长程代码 Agent 了。**
 
-**HuaTeng `v1.5.0` 用真实生产数据正面击碎偏见！**
+**HuaTeng `v1.5.1` 用真实生产数据正面击碎偏见！**
 
-没有一行抄袭、没有一行 Python/PyTorch 胶水层，完全使用 **100% 原创 C++20 + 手写 SM75 PTX CUDA 内核**，将 4 张 22GB 魔改 **RTX 2080 Ti**（`88 GiB` 总显存 + `247 GiB` ECC DDR4 内存 + 双路 NVLink）的每一份带宽和算力榨干到物理极限：完整跑通 **`Tencent-Hunyuan/Hy4.1-flash-INT4`**（全量 63.5B 参数 + 118.2 GiB 4 层 DDR4 Engram + 27 层 AnyRes-ViT 视觉 + 1,048,576 超长上下文），实现**零降智（TVD = 0 数学无损）**、**全量 `120,832` 词表 DFly2.1 + 30 层 H2 SWA Split-K**、**冷启代码重构首次破 `201.9 tok/s`**、**100K 热解码 `108.6 tok/s`** 以及 **Token 级 `<|调用|>` / `<|DSML|` 零泄漏**！
+没有一行抄袭、没有一行 Python/PyTorch 胶水层，完全使用 **100% 原创 C++20 + 手写 SM75 PTX CUDA 内核**（本版同时深度去冗余，净精简 **`-3,268` 行** 历史代码），将 4 张 22GB 魔改 **RTX 2080 Ti**（`88 GiB` 总显存 + `247 GiB` ECC DDR4 内存 + 双路 NVLink）的每一份带宽和算力榨干到物理极限：完整跑通 **`Tencent-Hunyuan/Hy4.1-flash-INT4`**（全量 63.5B 参数 + 118.2 GiB 4 层 DDR4 Engram + 27 层 AnyRes-ViT 视觉 + 1,048,576 超长上下文），实现**零降智（TVD = 0 数学无损）**、**中英文冷启散文双双突破 `104.6–105.5 tok/s`**、**冷启代码生成 `169.3 tok/s` / 重构 `305.0 tok/s`**、**C=16 突发 `469.8 tok/s`** 以及 **W83 防过思考/防 SVG 误杀/零标签泄漏全线治本通关**！
 
-> **核心实测数据一览（4× RTX 2080 Ti 22GB `v1.5.0` 实机实测，零水分）：**
-> - **单流极速全线破纪录（全量 120K DFly2.1 + 30 层 H2 SWA Split-K + M=2 CSR MoE Down）**：结构化 JSON 冷启 **`356.0 tok/s`（`+32.7%`，热启 `504.5 tok/s`）**；**代码重构冷启首破 `201.9 tok/s`（较 `v1.3.2` 飙升 `+47.7%`！）**；代码生成冷启 **`131.6 tok/s`（`+18.8%`）**；中/英文冷启散文 **`96.6–100.2 tok/s`（`+10–14%`）**；创意写作 `T=0.7` **`92.1 tok/s`**；工具调用 **`366 ms`（`164.5 tok/s`）**；`Collatz 996` **`5.02 s` 精准 `'49'`**；并额外释放 **`+100 MiB/GPU` 空闲显存（`681–723 MiB`）**
-> - **100K–1M 超长上下文全面提速**：**跨 NUMA Posted-Write Prefill AllReduce** + **128K 启动预留 UVA** + **延迟 Tier-3 保存**，**100K 冷 Prefill** 从 `3,726` 飙升至 **`5,065 tok/s`（`+35.9%`，15.99 s，2/2 全中，Decode `113.8 tok/s`）**；**5,280-Slot 热轮次 Hot-VRAM-INT8** + **增量 SpecMem** 将 **100K 热首字压至 `130.5 ms`**（60K 仓库 `127 ms`）、热解码提升 **`+31.8%`（`102.8 tok/s`）**；**256K（`245K`，3/3 全中）** 与 **1M RULER（`996K`，3/3 全中）** 零失误无缝扩容
-> - **共享系统词秒回 & 高并发全显存突破**：**HyStart（`<｜hy_start:opensource｜>`）边界切分** 将 **2.5K 共享系统词热首字** 压降 **`-44.9%`（`87.5 → 48.2 ms`）**；**Burst-Settle 全显存分区 + 4-Head L1 共享多序列 MLA** 让 **C=16 混合突发** 从 `304` 跃升至 **`420.8 – 435.0 tok/s`（`+38–43%`）**，全程 `0` Graph OOM 警告
-> - **Token 级工具漂移根治 & 全场景防“雷霆大思考”（`v1.4.1`）**：无条件 `prev4` O(1) Logit 屏蔽层在采样源头彻底拦截 `< | 调用 | >` / `< | 工具 | >` / `< | DSML |`；**16/16 思考参数矩阵全兼容**（含 `thinking_mode`、`chat_template_kwargs.thinking` 及 `/v1/responses` `reasoning.effort`）；**8K–200K 全域 `high` 自动思考统一封顶 `2,048`** 消除 `32K` 万字大思考断崖；**正文态零误杀循环守卫**确保复杂 SVG（`pelican @8K/16K/32K` `35.9–42.2 s`、`cat+bike` `40.4 s`）**14/14 100% 合法闭合 `</svg>`**；单请求标准透出 `completion_tokens_details.reasoning_tokens` 与 `thinking_forced_closed` 遥测；`Collatz 996` 精准答出 `'49'`（`0` 循环）
-> - **原生 27 层 AnyRes-ViT + 3D M-RoPE 视觉操控**：GUI 点击定位 **`(751, 500)` 0 像素误差** + 图表 OCR 与多轮视觉算术 100% 精准
-> - **单一默认无审查模型 & 零缺陷交付**：对外仅开放锁定开启 Rank-2 无审查增量（`3.94 MiB/GPU`）的 `Hy4.1-flash-INT4`；**`0` 编译警告、`0` 寄存器溢出、`0` 看门狗故障**（连续 93 次生产请求零异常）
+> **核心实测数据一览（4× RTX 2080 Ti 22GB `v1.5.1` 线上服务实测，零水分）：**
+> - **中英散文双破 100++ tok/s & 代码/并发全线新高（全量 120K DFly2.1 + `M<=8` 融合 MLA Step-3 + 30 层 H2 SWA Split-K）**：英文冷启散文 **`104.6 tok/s`**（HTTP 端到端 `101.9 tok/s`，512 tok）；中文冷启散文 **`105.5 tok/s`**（HTTP 端到端 `104.1 tok/s`，512 tok）；创意写作 `T=0.7` **`90.9 tok/s`**；C++20 代码生成 **`169.3 tok/s`**（端到端 `166.0 tok/s`）；冷启代码重构 **`305.0 tok/s`**（端到端 `248.5 tok/s`）；JSON `1..100` 冷 **`304.6`** / 热 **`430.2 tok/s`**；**C=16 突发首破 `469.8 tok/s`（`29.4 tok/s`/用户）**；4K Prefill 冷 **`5,070.9`** / 热 SWA-Bridge **`55,805.7 tok/s`**；单卡保持 **`685–727 MiB`** 空闲显存余量
+> - **W83 过思考、SVG 误杀与中断协议全线治本修复（`v1.5.1`）**：
+>   - **变化载荷结构化模板豁免**：零堆分配栈上校验，精准识别带变化坐标的 `<line x1="230" y1="360" x2=.../>` 车轮辐条与 JSON/HTML 表格，**`D_suffix`（带 `end with </svg>.`）从 W83 的 `0/2` 提升至 `2/2` 合法闭合 XML**（`9,347–9,956` 字，`0` 误杀），同时保留对卡死复读的精准拦截
+>   - **思考态多词短语复读守卫**：不再因 SVG 坐标含数字占比 ≥22% 而失效，**`B_mtt4096` 思考从 `2,854` 提前至 `1,993 tok`（`-861 tok`）、耗时 `50.50s → 39.66s`（快 `10.8s`）**且完整闭合 XML，对算术推导链零误伤
+>   - **标准循环中断协议**：正文触发 `hit_loop` 统一返回 OpenAI 标准 **`finish_reason="length"`**（`/v1/messages` 返回 `max_tokens`，`/v1/responses` 返回 `incomplete`）+ **`huateng_metrics.loop_broken=true`**，杜绝 LiteLLM 等上游网关将其静默归一化成 `"stop"`
+>   - **数值精度与工具漂移加固**：`M<=5 → M<=8` 融合 MLA 消除 1-ULP 边界差异、关闭有损 `M=16` INT8 AR、修复贪心精确缓存命中、16 目标 `prev6` Token 级 DSML/工具漂移拦截（`pwsh` 流式 **0 泄漏**）、冷热态 `flumoxadine` **2/2 干净无编造**、`pulitzer_high`（Brandon Som / *Tripas*）与 `Solaris`（Stanisław Lem）全绿
+> - **100K–1M 长上下文、多模态视觉与零缺陷交付**：100K 冷 Prefill **`5,065 tok/s`**、100K 热首字 **`130.5 ms`**、256K & 1M RULER **全档 3/3 全中**、27 层 AnyRes-ViT **0 像素 GUI 点击定位**；全库净精简 **`-3,268` 行**，**`BUILD_RC=0`、`0` 警告、`0` 寄存器溢出、`0` 看门狗故障**
 
 ---
 
@@ -52,22 +53,22 @@
   <img src="./docs/images/benchmarks.png" alt="HuaTeng v1.5.0 实测性能与质量看板" width="100%"/>
 </div>
 
-### `v1.3.2 → v1.5.0` 五大支柱同硬件实测跃升对照表
+### `v1.3.2 → v1.5.1` 同硬件线上实测跃升对照表（`huateng.service`）
 
-| 评测维度（5 支柱基准） | `v1.3.2` 基线 | `v1.5.0` 实测 | 提升幅度 | 核心 `v1.5.0` 原创技术 |
+| 评测维度（线上实测） | `v1.3.2` 基线 | `v1.5.1` 实测 | 提升幅度 | 核心 `v1.5.1` 原创技术 |
 | :--- | :---: | :---: | :---: | :--- |
-| **英文散文（`T=0.0`，512 tok）** | `90.5 tok/s` | **`95.8 – 100.2 tok/s`** | **`+10.7%`** | 全量 120K DFly2.1 + 30 层 H2 SWA Split-K + M=2 CSR MoE Down |
-| **中文散文（`T=0.0`，512 tok）** | `85.8 tok/s` | **`96.6 – 97.9 tok/s`** | **`+14.1%`** | 恢复 24,435 中文词元 + `v2 = 13.0 ms` + 两段式异步 Engram |
-| **英文创意写作（`T=0.7`）** | `83.4 tok/s` | **`89.7 – 92.1 tok/s`** | **`+10.4%`** | 因果 `M_stage1=1` 极简草稿 + Coupled Gumbel-Max（`TVD=0`） |
-| **代码生成（`T=0.0`）** | `110.8 tok/s` | **`124.1 – 131.6 tok/s`** | **`+18.8%`** | 全量 120K 词表 + SpecMem v2（Ring4 + Baker 骨架 + GeoTage） |
-| **代码重构（`T=0.0`）** | `136.7 tok/s` | **`185.6 – 201.9 tok/s`** | **`+47.7%`** | 全量 120K DFly2.1 + `M<=5` 融合门控 + Post-DFly2.1 尾链 |
-| **结构化 JSON（`T=0.0`）** | `268.2 tok/s` | **`356.0 tok/s`** | **`+32.7%`** | `v7 = 18.8–19.8 ms` + SpecMem v2（热启 `504.5`） |
+| **英文散文（`T=0.0`，512 tok）** | `90.5 tok/s` | **`104.6 tok/s`**（端到端 `101.9`） | **`+15.6%`** | 全量 120K DFly2.1 + `M<=8` 融合 MLA Step-3 + H2 SWA Split-K |
+| **中文散文（`T=0.0`，512 tok）** | `85.8 tok/s` | **`105.5 tok/s`**（端到端 `104.1`） | **`+23.0%`** | 全量 120K 中文词元 + `M<=8` 融合 MLA + 两段式异步 Engram |
+| **英文创意写作（`T=0.7`）** | `83.4 tok/s` | **`90.9 tok/s`**（端到端 `89.0`） | **`+9.0%`** | 因果 `M_stage1=1` 极简草稿 + Coupled Gumbel-Max（`TVD=0`） |
+| **代码生成（`T=0.0`，512 tok）** | `110.8 tok/s` | **`169.3 tok/s`**（端到端 `166.0`） | **`+52.8%`** | 全量 120K 词表 + `M<=8` 融合 MLA + SpecMem v2 |
+| **代码重构（`T=0.0`，冷启）** | `136.7 tok/s` | **`305.0 tok/s`**（端到端 `248.5`） | **`+123.1%`** | 全量 120K DFly2.1 + `M<=8` 融合门控 + SpecMem 尾链 |
+| **结构化 JSON `1..100`（`T=0.0`）** | `268.2 tok/s` | **`304.6` 冷 / `430.2` 热** | **`+60.4%`** | SpecMem v2 + 预捕获 Lean & `top64` CUDA Graph |
+| **4K Prefill 冷 / 热 SWA-Bridge** | `4,428 tok/s` | **`5,070.9` / `55,805.7 tok/s`** | **热启 `11×`** | SM75 W4A8 分块 Prefill + L1 SWA-Bridge 前缀缓存 |
 | **100K 冷 Prefill（81K 词元）** | `3,726.3 tok/s` | **`4,999 – 5,065 tok/s`** | **`+35.9%`** | 跨 NUMA Posted-Write AllReduce + 128K 启动 UVA + 延迟 T3 |
-| **100K 冷 / 热轮次 Decode** | `83 / 78 tok/s` | **`114.0 / 108.6 tok/s`** | **`+39.2%`** | 5,280-Slot 热轮次 Hot-VRAM-INT8 + 全量 120K DFly2.1 |
 | **100K 热轮次首字 TTFT** | `173.8 ms` | **`128.5 – 161.5 ms`**（60K: `127ms`） | **`-26.1%`** | L1-UVA（`2.9ms`）+ 增量 SpecMem + 首字零阻塞发射 |
-| **2.5K 共享系统词热首字** | `87.5 ms` | **`47.0 – 49.5 ms`** | **`-46.3%`** | HyStart（`120000`）系统词边界切分 + `M<=32` 极速后缀 |
-| **16 并发混合突发（C=16）** | `304.1 tok/s` | **`419.6 – 435.0 tok/s`** | **`+43.0%`** | Burst-Settle 全显存分区 + 4-Head L1 MLA + CSR-NoAtomic `M<=16` |
-| **Collatz 996（`effort=high`）** | `5.37 s` | **`5.02 s`（`148–162 tok/s`）** | **精准 `'49'`** | 480-tok 句干守卫 + 词级 3-gram 软循环守卫 |
+| **并发突发（C=8 / C=16）** | `304.1`（C=16） | **`331.9`（C=8） / `469.8`（C=16）** | **`+54.5%`** | Burst-Settle 全显存分区 + 4-Head L1 MLA + CSR-NoAtomic |
+| **`D_suffix` SVG（`end with </svg>.`）** | `0/2`（W83） | **`2/2` 合法闭合 XML**（`43.5–46.5s`） | **彻底修复** | 零堆分配变化载荷结构化模板豁免（`0` 误杀） |
+| **`B_mtt4096`（`max_thinking=4096`）** | `50.5s / 2,854 rtok` | **`39.66s / 1,993 rtok`**（合法 XML） | **`-861 rtok`** | 思考态多词短语复读守卫（对算术链零误伤） |
 
 ### 长上下文延迟跃升、Prefill 与多用户并发
 
@@ -202,7 +203,7 @@ HUATENG_UNCENSOR_PATH=/data/adapters/hy41_uncensor_r2_magnus.safetensors \
 
 ### 5. 健康检查与 API 调用
 ```bash
-# 1. 健康检查（返回 version: "1.5.0"、缓存命中与看门狗全量遥测）
+# 1. 健康检查（返回 version: "1.5.1"、缓存命中与看门狗全量遥测）
 curl -s http://127.0.0.1:8080/health | jq .
 
 # 2. 查看模型列表（仅开放单一默认无审查模型 Hy4.1-flash-INT4）

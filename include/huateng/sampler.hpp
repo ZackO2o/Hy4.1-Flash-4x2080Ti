@@ -37,7 +37,7 @@ struct SamplingParams {
     float   temperature = 0.7f;
     float   top_p = 0.9f;
     int32_t top_k = 40;
-    float   repetition_penalty = 1.05f;
+    float   repetition_penalty = 1.0f;
     int32_t max_new_tokens = 2048;
     uint64_t seed = 42;
     bool    greedy = false;
@@ -100,15 +100,17 @@ public:
     static inline bool is_drifted_tool_drift_token(int32_t tid,
                                                    const int32_t* prev_toks,
                                                    size_t n_prev) {
-        // Fast O(1) reject for 99.99% of vocabulary tokens (only 12 target drift tokens exist).
-        const bool is_call_kw = (tid == 5663 || tid == 1528 || tid == 4722 || tid == 66074 || tid == 3020 || tid == 3937); // '调用','调','工具','函数调用','函数','参数'
-        const bool is_ds_kw   = (tid == 6881 || tid == 24102 || tid == 8117 || tid == 29180); // 'DS',' DS','ds',' ds'
-        const bool is_ml_kw   = (tid == 3989 || tid == 2001); // 'ML', 'ml'
+        // Fast O(1) reject for 99.99% of vocabulary tokens (audited against Hy4.1 tokenizer.json).
+        const bool is_call_kw = (tid == 5663 || tid == 1528 || tid == 4722 || tid == 66074 ||
+                                 tid == 3020 || tid == 3937 || tid == 93705); // '调用','调','工具','函数调用','函数','参数','调用函数'
+        const bool is_ds_kw   = (tid == 6881 || tid == 24102 || tid == 8117 || tid == 29180 || tid == 46073); // 'DS',' DS','ds',' ds','Ds'
+        const bool is_ml_kw   = (tid == 3989 || tid == 2001 || tid == 13113 || tid == 21106); // 'ML','ml',' ml',' ML'
         if (!is_call_kw && !is_ds_kw && !is_ml_kw) return false;
         if (!prev_toks || n_prev < 1) return false;
 
         auto is_open_angle = [](int32_t t) {
-            return t == 27 || t == 676 || t == 358 || t == 2101 || t == 26203 || t == 108649; // <, ' <', </, ' </', ＜, ' ＜'
+            // '<', ' <', '</', ' </', '＜', ' ＜', '><', '}<'
+            return t == 27 || t == 676 || t == 358 || t == 2101 || t == 26203 || t == 108649 || t == 1442 || t == 34503;
         };
         auto is_pipe_tok = [](int32_t t) {
             return t == 91 || t == 368 || t == 32243 || t == 31215 || t == 43505; // |, ' |', ｜, │, ∣
@@ -132,9 +134,9 @@ public:
         if (is_call_kw || is_ds_kw) {
             return has_angle_pipe_prefix(n_prev);
         }
-        // `ML` / `ml` immediately after `DS`/` DS`/`ds`/` ds` preceded by `<|` / `< |` / `<｜` / `＜｜`
+        // `ML` / `ml` immediately after `DS`/` DS`/`ds`/` ds`/`Ds` preceded by `<|` / `< |` / `}< |` / `<｜` / `＜｜`
         const int32_t p1 = prev_toks[n_prev - 1];
-        if (p1 == 6881 || p1 == 24102 || p1 == 8117 || p1 == 29180) {
+        if (p1 == 6881 || p1 == 24102 || p1 == 8117 || p1 == 29180 || p1 == 46073) {
             return has_angle_pipe_prefix(n_prev - 1);
         }
         return false;

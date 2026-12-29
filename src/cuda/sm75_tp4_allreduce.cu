@@ -152,82 +152,6 @@ __global__ void tp4_hier_allreduce_fp32_kernel(
     }
 }
 
-__global__ void tp4_broadcast_rank0_kernel(
-    int32_t rank, float* __restrict__ d_buf, Tp4CommChannel* __restrict__ ch,
-    uint32_t* __restrict__ d_epoch, int32_t n_elems) {
-    __shared__ uint32_t s_ep;
-    const uint32_t epoch = next_epoch(d_epoch, &s_ep);
-    const int tid = threadIdx.x;
-    const int n4 = n_elems >> 2;
-    auto* buf4 = reinterpret_cast<float4*>(d_buf);
-    auto* ch4  = reinterpret_cast<float4*>(ch->sock0_sum);
-
-    if (rank == 0) {
-        for (int i = tid; i < n4; i += blockDim.x) ch4[i] = buf4[i];
-        __syncthreads();
-        if (tid == 0) {
-            st_release_sys_u32(&ch->arrive_stage1[0], epoch);
-            for (int r = 1; r < 4; ++r) wait_sys_epoch(&ch->arrive_stage2[r], epoch);
-        }
-    } else {
-        if (tid == 0) wait_sys_epoch(&ch->arrive_stage1[0], epoch);
-        __syncthreads();
-        for (int i = tid; i < n4; i += blockDim.x) buf4[i] = ch4[i];
-        __syncthreads();
-        if (tid == 0) st_release_sys_u32(&ch->arrive_stage2[rank], epoch);
-    }
-}
-
-__global__ void tp4_distributed_argmax_kernel(
-    int32_t rank,
-    const float* __restrict__ d_local_logits,
-    int32_t local_vocab,
-    int32_t vocab_offset,
-    Tp4CommChannel* __restrict__ ch,
-    uint32_t* __restrict__ d_epoch,
-    int32_t* __restrict__ d_global_best_id) {
-    __shared__ uint32_t s_ep;
-    const uint32_t epoch = next_epoch(d_epoch, &s_ep);
-    __shared__ float s_val[256];
-    __shared__ int32_t s_idx[256];
-    const int tid = threadIdx.x;
-
-    float best_v = -1e30f;
-    int32_t best_i = vocab_offset;
-    for (int i = tid; i < local_vocab; i += blockDim.x) {
-        float v = d_local_logits[i];
-        if (v > best_v) { best_v = v; best_i = i + vocab_offset; }
-    }
-    s_val[tid] = best_v;
-    s_idx[tid] = best_i;
-    __syncthreads();
-    for (int stride = 128; stride > 0; stride >>= 1) {
-        if (tid < stride && s_val[tid + stride] > s_val[tid]) {
-            s_val[tid] = s_val[tid + stride];
-            s_idx[tid] = s_idx[tid + stride];
-        }
-        __syncthreads();
-    }
-
-    if (tid == 0) {
-        ch->rank_max_val[rank] = s_val[0];
-        ch->rank_max_idx[rank] = s_idx[0];
-        st_release_sys_u32(&ch->argmax_stage1[rank], epoch);
-        for (int r = 0; r < 4; ++r) wait_sys_epoch(&ch->argmax_stage1[r], epoch);
-
-        float gv = ch->rank_max_val[0];
-        int32_t gi = ch->rank_max_idx[0];
-        for (int r = 1; r < 4; ++r) {
-            if (ch->rank_max_val[r] > gv) {
-                gv = ch->rank_max_val[r];
-                gi = ch->rank_max_idx[r];
-            }
-        }
-        *d_global_best_id = gi;
-        st_release_sys_u32(&ch->argmax_stage2[rank], epoch);
-        for (int r = 0; r < 4; ++r) wait_sys_epoch(&ch->argmax_stage2[r], epoch);
-    }
-}
 
 // -----------------------------------------------------------------------------
 // SPLIT-HALF 2-CHANNEL FP16 PREFILL ALLREDUCE (32 CTAs, saturates NVLink + DUAL PCIe 0<->2 & 1<->3!)
@@ -635,127 +559,6 @@ __device__ __forceinline__ void ht_l2_prefetch_range(const uint8_t* base, size_t
 //   Cuts cross-socket PCIe & NVLink bytes in HALF using vectorized uint4 (8 halfs/xfer)
 //   AND saves 1 full cross-socket PCIe barrier vs split-half (with optional co-launched L2 prefetch)!
 // -----------------------------------------------------------------------------
-__global__ void __launch_bounds__(512) tp4_hier_allreduce_smallM_fp16_kernel(
-    int32_t rank,
-    float* __restrict__ d_buf_fp32,
-    float* __restrict__ d_my_scratch,
-    float* __restrict__ d_nvlink_peer_scratch,
-    Tp4CommChannel* __restrict__ my_ch,
-    Tp4CommChannel* __restrict__ peer_ch,
-    uint32_t* __restrict__ d_epoch,
-    int32_t n_elems,
-    const uint8_t* __restrict__ pf0 = nullptr, size_t pf0_bytes = 0,
-    const uint8_t* __restrict__ pf1 = nullptr, size_t pf1_bytes = 0,
-    const uint8_t* __restrict__ pf2 = nullptr, size_t pf2_bytes = 0) {
-    if (blockIdx.x > 0) {
-        const int wtid = (blockIdx.x - 1) * blockDim.x + threadIdx.x;
-        const int wstr = (gridDim.x - 1) * blockDim.x;
-        ht_l2_prefetch_range(pf0, pf0_bytes, wtid, wstr);
-        ht_l2_prefetch_range(pf1, pf1_bytes, wtid, wstr);
-        ht_l2_prefetch_range(pf2, pf2_bytes, wtid, wstr);
-        return;
-    }
-    __shared__ uint32_t s_ep;
-    const uint32_t epoch = next_epoch(d_epoch, &s_ep);
-    const int tid = threadIdx.x;
-    const bool is_socket_leader = (rank == 0 || rank == 2);
-    const int peer_rank = rank ^ 1;
-    const int other_leader = (rank == 0) ? 2 : 0;
-
-    const int n8 = n_elems >> 3;
-    const int32_t slot_off8 = static_cast<int32_t>((epoch & 1u) * (HT_AR_MAX_ELEMS >> 3));
-    auto* buf4      = reinterpret_cast<float4*>(d_buf_fp32);
-    auto* my_scr8   = reinterpret_cast<uint4*>(d_my_scratch) + slot_off8;
-    auto* peer_scr8 = reinterpret_cast<uint4*>(d_nvlink_peer_scratch) + slot_off8;
-
-    auto pack8 = [](float4 a, float4 b) -> uint4 {
-        uint4 out;
-        auto* h2 = reinterpret_cast<half2*>(&out);
-        h2[0] = __floats2half2_rn(a.x, a.y);
-        h2[1] = __floats2half2_rn(a.z, a.w);
-        h2[2] = __floats2half2_rn(b.x, b.y);
-        h2[3] = __floats2half2_rn(b.z, b.w);
-        return out;
-    };
-    auto add_unpack8 = [](uint4 u, uint4 v, float4& o0, float4& o1) -> uint4 {
-        const auto* ha = reinterpret_cast<const half2*>(&u);
-        const auto* hb = reinterpret_cast<const half2*>(&v);
-        float2 f0 = __half22float2(ha[0]), g0 = __half22float2(hb[0]);
-        float2 f1 = __half22float2(ha[1]), g1 = __half22float2(hb[1]);
-        float2 f2 = __half22float2(ha[2]), g2 = __half22float2(hb[2]);
-        float2 f3 = __half22float2(ha[3]), g3 = __half22float2(hb[3]);
-        o0 = make_float4(f0.x + g0.x, f0.y + g0.y, f1.x + g1.x, f1.y + g1.y);
-        o1 = make_float4(f2.x + g2.x, f2.y + g2.y, f3.x + g3.x, f3.y + g3.y);
-        uint4 out;
-        auto* ho = reinterpret_cast<half2*>(&out);
-        ho[0] = __floats2half2_rn(o0.x, o0.y);
-        ho[1] = __floats2half2_rn(o0.z, o0.w);
-        ho[2] = __floats2half2_rn(o1.x, o1.y);
-        ho[3] = __floats2half2_rn(o1.z, o1.w);
-        return out;
-    };
-
-    if (!is_socket_leader) {
-        for (int i = tid; i < n8; i += blockDim.x) {
-            my_scr8[i] = pack8(buf4[i * 2], buf4[i * 2 + 1]);
-        }
-        __syncthreads();
-        if (tid == 0) {
-            st_release_sys_u32(&my_ch->arrive_stage1[rank], epoch);
-            wait_sys_epoch(&my_ch->arrive_stage3[peer_rank], epoch);
-        }
-        __syncthreads();
-        for (int i = tid; i < n8; i += blockDim.x) {
-            uint4 p = peer_scr8[i];
-            const auto* hp = reinterpret_cast<const half2*>(&p);
-            float2 f0 = __half22float2(hp[0]), f1 = __half22float2(hp[1]);
-            float2 f2 = __half22float2(hp[2]), f3 = __half22float2(hp[3]);
-            buf4[i * 2]     = make_float4(f0.x, f0.y, f1.x, f1.y);
-            buf4[i * 2 + 1] = make_float4(f2.x, f2.y, f3.x, f3.y);
-        }
-    } else {
-        if (tid == 0) wait_sys_epoch(&my_ch->arrive_stage1[peer_rank], epoch);
-        __syncthreads();
-
-        // Posted PCIe Write into remote peer_ch + Local-NUMA Read from my_ch (0 cross-UPI reads!)
-        auto* peer_dst8 = reinterpret_cast<uint4*>(peer_ch->sock0_sum) + slot_off8;
-        auto* my_src8   = reinterpret_cast<uint4*>(my_ch->sock0_sum) + slot_off8;
-
-        for (int i = tid; i < n8; i += blockDim.x) {
-            uint4 mine = pack8(buf4[i * 2], buf4[i * 2 + 1]);
-            uint4 peer = peer_scr8[i];
-            float4 s0, s1;
-            uint4 s8 = add_unpack8(mine, peer, s0, s1);
-            buf4[i * 2]     = s0;
-            buf4[i * 2 + 1] = s1;
-            peer_dst8[i]    = s8;
-        }
-        __syncthreads();
-        if (tid == 0) {
-            st_release_sys_u32(&peer_ch->arrive_stage2[rank], epoch);
-            wait_sys_epoch(&my_ch->arrive_stage2[other_leader], epoch);
-        }
-        __syncthreads();
-
-        for (int i = tid; i < n8; i += blockDim.x) {
-            uint4 mine  = pack8(buf4[i * 2], buf4[i * 2 + 1]);
-            uint4 other = my_src8[i];
-            float4 t0, t1;
-            uint4 t8 = add_unpack8(mine, other, t0, t1);
-            my_scr8[i] = t8;
-            // Symmetric FP16 round-trip across ALL 4 ranks & ALL M=1..15 (0 cross-rank/M drift!)
-            const auto* ht = reinterpret_cast<const half2*>(&t8);
-            float2 r0 = __half22float2(ht[0]), r1 = __half22float2(ht[1]);
-            float2 r2 = __half22float2(ht[2]), r3 = __half22float2(ht[3]);
-            buf4[i * 2]     = make_float4(r0.x, r0.y, r1.x, r1.y);
-            buf4[i * 2 + 1] = make_float4(r2.x, r2.y, r3.x, r3.y);
-        }
-        __syncthreads();
-        if (tid == 0) {
-            st_release_sys_u32(&my_ch->arrive_stage3[rank], epoch);
-        }
-    }
-}
 
 // Fused DFly2.1 Small-M NUMA Posted-Write FP16 AllReduce + Post-RMSNorm + Residual Add
 __global__ void __launch_bounds__(512) tp4_hier_allreduce_smallM_fp16_resadd_kernel(
@@ -1312,8 +1115,8 @@ __global__ void __launch_bounds__(512) tp4_split2ch_fp16_ar_fused_ihc_kernel(
 }
 
 // Zero-Spill 12KB-SMEM Multi-SM Parallel (opt Fused Rank-2 Uncensor) + Post-RMSNorm + iHC
-//   Direct float4[768] SMEM eliminates generic pointer promotion -> 0 bytes stack frame, 0 bytes spills!
-__global__ void __launch_bounds__(256, 2) tp4_post_rmsnorm_ihc_multism_kernel(
+//   512 threads (16 warps) -> bit-identical FP32 reduction tree to M=1..3 smallM_kernel!
+__global__ void __launch_bounds__(512) tp4_post_rmsnorm_ihc_multism_kernel(
     const float* __restrict__ d_branch_MD,
     float*       __restrict__ d_streams_M4D,
     const float* __restrict__ d_h_post_M4,
@@ -1326,15 +1129,15 @@ __global__ void __launch_bounds__(256, 2) tp4_post_rmsnorm_ihc_multism_kernel(
     const uint8_t* __restrict__ d_unc_mask = nullptr) {
     const int m = blockIdx.x;
     if (m >= M) return;
-    __shared__ float s_red[8];
-    __shared__ float s_red1[8];
+    __shared__ float s_red[16];
+    __shared__ float s_red1[16];
     __shared__ float s_hp[4];
     __shared__ float4 s_b4[768]; // Exact 12 KB -> 0 spill!
     const int tid  = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
     if (tid < 4) s_hp[tid] = d_h_post_M4[m * 4 + tid];
-    const int D4   = D >> 2; // 768 float4s -> 3 iters/thread!
+    const int D4   = D >> 2; // 768 float4s
     const float4* b4 = reinterpret_cast<const float4*>(d_branch_MD + static_cast<size_t>(m) * D);
 
     const bool do_unc = (unc_u_2D != nullptr && unc_v_2D != nullptr && unc_scale != 0.0f) &&
@@ -1345,7 +1148,7 @@ __global__ void __launch_bounds__(256, 2) tp4_post_rmsnorm_ihc_multism_kernel(
             const float4* v0_4 = reinterpret_cast<const float4*>(unc_v_2D);
             const float4* v1_4 = reinterpret_cast<const float4*>(unc_v_2D + D);
             float d0 = 0.0f, d1 = 0.0f;
-            for (int i = tid; i < D4; i += 256) {
+            for (int i = tid; i < D4; i += 512) {
                 float4 v = b4[i];
                 s_b4[i] = v;
                 float4 a = __ldg(&v0_4[i]);
@@ -1361,10 +1164,10 @@ __global__ void __launch_bounds__(256, 2) tp4_post_rmsnorm_ihc_multism_kernel(
             if (lane == 0) { s_red[warp] = d0; s_red1[warp] = d1; }
             __syncthreads();
             if (warp == 0) {
-                float t0 = (lane < 8) ? s_red[lane]  : 0.0f;
-                float t1 = (lane < 8) ? s_red1[lane] : 0.0f;
+                float t0 = (lane < 16) ? s_red[lane]  : 0.0f;
+                float t1 = (lane < 16) ? s_red1[lane] : 0.0f;
                 #pragma unroll
-                for (int off = 4; off > 0; off >>= 1) {
+                for (int off = 8; off > 0; off >>= 1) {
                     t0 += __shfl_down_sync(0xFFFFFFFFu, t0, off);
                     t1 += __shfl_down_sync(0xFFFFFFFFu, t1, off);
                 }
@@ -1376,7 +1179,7 @@ __global__ void __launch_bounds__(256, 2) tp4_post_rmsnorm_ihc_multism_kernel(
         const float4* u0_4 = reinterpret_cast<const float4*>(unc_u_2D);
         const float4* u1_4 = reinterpret_cast<const float4*>(unc_u_2D + D);
         float sq = 0.0f;
-        for (int i = tid; i < D4; i += 256) {
+        for (int i = tid; i < D4; i += 512) {
             float4 v = s_b4[i];
             float4 a = __ldg(&u0_4[i]);
             float4 b = __ldg(&u1_4[i]);
@@ -1393,9 +1196,9 @@ __global__ void __launch_bounds__(256, 2) tp4_post_rmsnorm_ihc_multism_kernel(
             if (lane == 0) s_red[warp] = sq;
             __syncthreads();
             if (warp == 0) {
-                float t = (lane < 8) ? s_red[lane] : 0.0f;
+                float t = (lane < 16) ? s_red[lane] : 0.0f;
                 #pragma unroll
-                for (int off = 4; off > 0; off >>= 1) t += __shfl_down_sync(0xFFFFFFFFu, t, off);
+                for (int off = 8; off > 0; off >>= 1) t += __shfl_down_sync(0xFFFFFFFFu, t, off);
                 if (lane == 0) s_red[0] = rsqrtf(t / static_cast<float>(D) + rms_eps);
             }
             __syncthreads();
@@ -1403,7 +1206,7 @@ __global__ void __launch_bounds__(256, 2) tp4_post_rmsnorm_ihc_multism_kernel(
         }
     } else if (d_post_norm_w) {
         float sq = 0.0f;
-        for (int i = tid; i < D4; i += 256) {
+        for (int i = tid; i < D4; i += 512) {
             float4 v = b4[i];
             s_b4[i] = v;
             sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sq))));
@@ -1413,21 +1216,21 @@ __global__ void __launch_bounds__(256, 2) tp4_post_rmsnorm_ihc_multism_kernel(
         if (lane == 0) s_red[warp] = sq;
         __syncthreads();
         if (warp == 0) {
-            float t = (lane < 8) ? s_red[lane] : 0.0f;
+            float t = (lane < 16) ? s_red[lane] : 0.0f;
             #pragma unroll
-            for (int off = 4; off > 0; off >>= 1) t += __shfl_down_sync(0xFFFFFFFFu, t, off);
+            for (int off = 8; off > 0; off >>= 1) t += __shfl_down_sync(0xFFFFFFFFu, t, off);
             if (lane == 0) s_red[0] = rsqrtf(t / static_cast<float>(D) + rms_eps);
         }
         __syncthreads();
         inv = s_red[0];
     } else {
-        for (int i = tid; i < D4; i += 256) s_b4[i] = b4[i];
+        for (int i = tid; i < D4; i += 512) s_b4[i] = b4[i];
     }
 
     __syncthreads();
     const float4* w4 = reinterpret_cast<const float4*>(d_post_norm_w);
     float4* s_ptr = reinterpret_cast<float4*>(d_streams_M4D + static_cast<size_t>(m) * (4 * D));
-    for (int i = tid; i < D4; i += 256) {
+    for (int i = tid; i < D4; i += 512) {
         float4 b = s_b4[i];
         if (d_post_norm_w) {
             float4 w = __ldg(&w4[i]);
@@ -1448,7 +1251,7 @@ __global__ void __launch_bounds__(256, 2) tp4_post_rmsnorm_ihc_multism_kernel(
 //   for M = 2 and M = 3 (24 KB / 36 KB SMEM -> eliminates 84 extra kernels & 84 HBM roundtrips!)
 // -----------------------------------------------------------------------------
 template <int M_FIX>
-__global__ void __launch_bounds__(512) tp4_hier_fp16_ar_fused_ihc_m23_kernel(
+__global__ void __launch_bounds__(512) tp4_hier_fp16_ar_fused_ihc_smallM_kernel(
     int32_t rank,
     float* __restrict__ d_branch_MD,
     float* __restrict__ d_streams_M4D,
@@ -1683,241 +1486,6 @@ __global__ void __launch_bounds__(512) tp4_hier_fp16_ar_fused_ihc_m23_kernel(
     }
 }
 
-// -----------------------------------------------------------------------------
-// Ultra-Low-Latency 3-Barrier Hierarchical FP16 AllReduce + Fused
-//   (opt Linear Rank-2 Uncensor) + Post-RMSNorm + iHC (M=1!) + Co-Launched L2 Prefetch CTAs!
-//   - blockIdx.x > 0: 8 helper CTAs issue prefetch.global.L2 on next-sublayer weights during PCIe RTT!
-//   - blockIdx.x == 0: 3-barrier AllReduce + Rank-2 Uncensor + Post-RMSNorm + iHC entirely in SMEM!
-// -----------------------------------------------------------------------------
-__global__ void __launch_bounds__(512) tp4_hier_fp16_ar_fused_ihc_m1_kernel(
-    int32_t rank,
-    float* __restrict__ d_branch_D,
-    float* __restrict__ d_streams_4D,
-    const float* __restrict__ d_h_post_4,
-    const float* __restrict__ d_post_norm_w,
-    float* __restrict__ d_my_scratch,
-    float* __restrict__ d_nvlink_peer_scratch,
-    Tp4CommChannel* __restrict__ my_ch,
-    Tp4CommChannel* __restrict__ peer_ch,
-    uint32_t* __restrict__ d_epoch,
-    int32_t D, float rms_eps,
-    const uint8_t* __restrict__ pf0 = nullptr, size_t pf0_bytes = 0,
-    const uint8_t* __restrict__ pf1 = nullptr, size_t pf1_bytes = 0,
-    const uint8_t* __restrict__ pf2 = nullptr, size_t pf2_bytes = 0,
-    const float*   __restrict__ unc_u_2D = nullptr,
-    const float*   __restrict__ unc_v_2D = nullptr,
-    float          unc_scale = 0.0f,
-    const int32_t* __restrict__ d_unc_en = nullptr) {
-    if (blockIdx.x > 0) {
-        const int wtid = (blockIdx.x - 1) * blockDim.x + threadIdx.x;
-        const int wstr = (gridDim.x - 1) * blockDim.x;
-        ht_l2_prefetch_range(pf0, pf0_bytes, wtid, wstr);
-        ht_l2_prefetch_range(pf1, pf1_bytes, wtid, wstr);
-        ht_l2_prefetch_range(pf2, pf2_bytes, wtid, wstr);
-        return;
-    }
-    __shared__ uint32_t s_ep;
-    __shared__ float s_red[16];
-    __shared__ float s_red1[16];
-    __shared__ alignas(16) float s_b1[3072];
-    const uint32_t epoch = next_epoch(d_epoch, &s_ep);
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-
-    const bool is_leader = (rank == 0 || rank == 2);
-    const int peer = rank ^ 1;
-    const int other_leader = (rank == 0) ? 2 : 0;
-
-    const int n8 = D >> 3;
-    const int32_t slot_off8 = static_cast<int32_t>((epoch & 1u) * (HT_AR_MAX_ELEMS >> 3));
-    auto* buf4      = reinterpret_cast<float4*>(d_branch_D);
-    auto* sb4       = reinterpret_cast<float4*>(s_b1);
-    auto* my_scr8   = reinterpret_cast<uint4*>(d_my_scratch) + slot_off8;
-    auto* peer_scr8 = reinterpret_cast<uint4*>(d_nvlink_peer_scratch) + slot_off8;
-
-    if (!is_leader) {
-        if (tid < n8) {
-            float4 a = buf4[tid * 2];
-            float4 b = buf4[tid * 2 + 1];
-            uint4 out;
-            auto* h2 = reinterpret_cast<half2*>(&out);
-            h2[0] = __floats2half2_rn(a.x, a.y);
-            h2[1] = __floats2half2_rn(a.z, a.w);
-            h2[2] = __floats2half2_rn(b.x, b.y);
-            h2[3] = __floats2half2_rn(b.z, b.w);
-            my_scr8[tid] = out;
-        }
-        __syncthreads();
-        if (tid == 0) {
-            st_release_sys_u32(&my_ch->arrive_stage1[rank], epoch);
-            wait_sys_epoch(&my_ch->arrive_stage3[peer], epoch);
-        }
-        __syncthreads();
-        if (tid < n8) {
-            uint4 p = peer_scr8[tid];
-            const auto* hp = reinterpret_cast<const half2*>(&p);
-            float2 f0 = __half22float2(hp[0]), f1 = __half22float2(hp[1]);
-            float2 f2 = __half22float2(hp[2]), f3 = __half22float2(hp[3]);
-            sb4[tid * 2]     = make_float4(f0.x, f0.y, f1.x, f1.y);
-            sb4[tid * 2 + 1] = make_float4(f2.x, f2.y, f3.x, f3.y);
-        }
-        __syncthreads();
-    } else {
-        float4 loc0, loc1;
-        if (tid < n8) {
-            loc0 = buf4[tid * 2];
-            loc1 = buf4[tid * 2 + 1];
-        }
-        if (tid == 0) wait_sys_epoch(&my_ch->arrive_stage1[peer], epoch);
-        __syncthreads();
-
-        auto* peer_dst8 = reinterpret_cast<uint4*>(peer_ch->sock0_sum) + slot_off8;
-        auto* my_src8   = reinterpret_cast<uint4*>(my_ch->sock0_sum) + slot_off8;
-
-        float4 sum0, sum1;
-        if (tid < n8) {
-            // Symmetric FP16 round-trip on local operand matching m23/smallM/split2ch (0 cross-rank/M drift!)
-            float2 l0 = __half22float2(__floats2half2_rn(loc0.x, loc0.y));
-            float2 l1 = __half22float2(__floats2half2_rn(loc0.z, loc0.w));
-            float2 l2 = __half22float2(__floats2half2_rn(loc1.x, loc1.y));
-            float2 l3 = __half22float2(__floats2half2_rn(loc1.z, loc1.w));
-            uint4 p = peer_scr8[tid];
-            const auto* hp = reinterpret_cast<const half2*>(&p);
-            float2 f0 = __half22float2(hp[0]), f1 = __half22float2(hp[1]);
-            float2 f2 = __half22float2(hp[2]), f3 = __half22float2(hp[3]);
-            float4 p0 = make_float4(l0.x + f0.x, l0.y + f0.y, l1.x + f1.x, l1.y + f1.y);
-            float4 p1 = make_float4(l2.x + f2.x, l2.y + f2.y, l3.x + f3.x, l3.y + f3.y);
-            uint4 out;
-            auto* ho = reinterpret_cast<half2*>(&out);
-            ho[0] = __floats2half2_rn(p0.x, p0.y);
-            ho[1] = __floats2half2_rn(p0.z, p0.w);
-            ho[2] = __floats2half2_rn(p1.x, p1.y);
-            ho[3] = __floats2half2_rn(p1.z, p1.w);
-            peer_dst8[tid] = out;
-            float2 q0 = __half22float2(ho[0]), q1 = __half22float2(ho[1]);
-            float2 q2 = __half22float2(ho[2]), q3 = __half22float2(ho[3]);
-            sum0 = make_float4(q0.x, q0.y, q1.x, q1.y);
-            sum1 = make_float4(q2.x, q2.y, q3.x, q3.y);
-        }
-        __syncthreads();
-        if (tid == 0) {
-            st_release_sys_u32(&peer_ch->arrive_stage2[rank], epoch);
-            wait_sys_epoch(&my_ch->arrive_stage2[other_leader], epoch);
-        }
-        __syncthreads();
-
-        if (tid < n8) {
-            uint4 ot = my_src8[tid];
-            const auto* ho = reinterpret_cast<const half2*>(&ot);
-            float2 g0 = __half22float2(ho[0]), g1 = __half22float2(ho[1]);
-            float2 g2 = __half22float2(ho[2]), g3 = __half22float2(ho[3]);
-            float4 t0 = make_float4(sum0.x + g0.x, sum0.y + g0.y, sum0.z + g1.x, sum0.w + g1.y);
-            float4 t1 = make_float4(sum1.x + g2.x, sum1.y + g2.y, sum1.z + g3.x, sum1.w + g3.y);
-            uint4 out;
-            auto* h2 = reinterpret_cast<half2*>(&out);
-            h2[0] = __floats2half2_rn(t0.x, t0.y);
-            h2[1] = __floats2half2_rn(t0.z, t0.w);
-            h2[2] = __floats2half2_rn(t1.x, t1.y);
-            h2[3] = __floats2half2_rn(t1.z, t1.w);
-            my_scr8[tid] = out;
-            float2 r0 = __half22float2(h2[0]), r1 = __half22float2(h2[1]);
-            float2 r2 = __half22float2(h2[2]), r3 = __half22float2(h2[3]);
-            sb4[tid * 2]     = make_float4(r0.x, r0.y, r1.x, r1.y);
-            sb4[tid * 2 + 1] = make_float4(r2.x, r2.y, r3.x, r3.y);
-        }
-        __syncthreads();
-        if (tid == 0) {
-            st_release_sys_u32(&my_ch->arrive_stage3[rank], epoch);
-        }
-    }
-
-    // FUSED EPILOGUE: (opt Linear Rank-2 Uncensor) + Post-RMSNorm + iHC Identity Post-Add straight from 12 KB SMEM s_b1!
-    const int D4 = D >> 2; // 768 float4s
-    if (unc_u_2D != nullptr && unc_v_2D != nullptr && unc_scale != 0.0f && (!d_unc_en || (*d_unc_en != 0))) {
-        const float4* v0_4 = reinterpret_cast<const float4*>(unc_v_2D);
-        const float4* v1_4 = reinterpret_cast<const float4*>(unc_v_2D + D);
-        const float4* u0_4 = reinterpret_cast<const float4*>(unc_u_2D);
-        const float4* u1_4 = reinterpret_cast<const float4*>(unc_u_2D + D);
-        float d0 = 0.0f, d1 = 0.0f;
-        for (int i = tid; i < D4; i += 512) {
-            float4 v = sb4[i];
-            float4 a = __ldg(&v0_4[i]);
-            float4 b = __ldg(&v1_4[i]);
-            d0 = fmaf(v.x, a.x, fmaf(v.y, a.y, fmaf(v.z, a.z, fmaf(v.w, a.w, d0))));
-            d1 = fmaf(v.x, b.x, fmaf(v.y, b.y, fmaf(v.z, b.z, fmaf(v.w, b.w, d1))));
-        }
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            d0 += __shfl_down_sync(0xFFFFFFFFu, d0, off);
-            d1 += __shfl_down_sync(0xFFFFFFFFu, d1, off);
-        }
-        if (lane == 0) { s_red[warp] = d0; s_red1[warp] = d1; }
-        __syncthreads();
-        if (warp == 0) {
-            float t0 = (lane < 16) ? s_red[lane]  : 0.0f;
-            float t1 = (lane < 16) ? s_red1[lane] : 0.0f;
-            #pragma unroll
-            for (int off = 8; off > 0; off >>= 1) {
-                t0 += __shfl_down_sync(0xFFFFFFFFu, t0, off);
-                t1 += __shfl_down_sync(0xFFFFFFFFu, t1, off);
-            }
-            if (lane == 0) { s_red[0] = -unc_scale * t0; s_red1[0] = -unc_scale * t1; }
-        }
-        __syncthreads();
-        const float c0 = s_red[0], c1 = s_red1[0];
-        for (int i = tid; i < D4; i += 512) {
-            float4 v = sb4[i];
-            float4 a = __ldg(&u0_4[i]);
-            float4 b = __ldg(&u1_4[i]);
-            v.x = fmaf(c1, b.x, fmaf(c0, a.x, v.x));
-            v.y = fmaf(c1, b.y, fmaf(c0, a.y, v.y));
-            v.z = fmaf(c1, b.z, fmaf(c0, a.z, v.z));
-            v.w = fmaf(c1, b.w, fmaf(c0, a.w, v.w));
-            sb4[i] = v;
-        }
-        __syncthreads();
-    }
-    const float4* w4 = reinterpret_cast<const float4*>(d_post_norm_w);
-    float inv = 1.0f;
-    if (d_post_norm_w) {
-        float sq = 0.0f;
-        for (int i = tid; i < D4; i += 512) {
-            float4 v = sb4[i];
-            sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sq))));
-        }
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
-        if (lane == 0) s_red[warp] = sq;
-        __syncthreads();
-        if (warp == 0) {
-            float t = (lane < 16) ? s_red[lane] : 0.0f;
-            #pragma unroll
-            for (int off = 8; off > 0; off >>= 1) t += __shfl_down_sync(0xFFFFFFFFu, t, off);
-            if (lane == 0) s_red[0] = rsqrtf(t / static_cast<float>(D) + rms_eps);
-        }
-        __syncthreads();
-        inv = s_red[0];
-    }
-
-    const float p0 = d_h_post_4[0], p1 = d_h_post_4[1], p2 = d_h_post_4[2], p3 = d_h_post_4[3];
-    float4* s0 = reinterpret_cast<float4*>(d_streams_4D + 0 * D);
-    float4* s1 = reinterpret_cast<float4*>(d_streams_4D + 1 * D);
-    float4* s2 = reinterpret_cast<float4*>(d_streams_4D + 2 * D);
-    float4* s3 = reinterpret_cast<float4*>(d_streams_4D + 3 * D);
-    for (int i = tid; i < D4; i += 512) {
-        float4 b = sb4[i];
-        if (d_post_norm_w) {
-            float4 w = __ldg(&w4[i]);
-            b.x *= inv * w.x; b.y *= inv * w.y; b.z *= inv * w.z; b.w *= inv * w.w;
-        }
-        float4 a0 = s0[i]; a0.x = fmaf(p0, b.x, a0.x); a0.y = fmaf(p0, b.y, a0.y); a0.z = fmaf(p0, b.z, a0.z); a0.w = fmaf(p0, b.w, a0.w); s0[i] = a0;
-        float4 a1 = s1[i]; a1.x = fmaf(p1, b.x, a1.x); a1.y = fmaf(p1, b.y, a1.y); a1.z = fmaf(p1, b.z, a1.z); a1.w = fmaf(p1, b.w, a1.w); s1[i] = a1;
-        float4 a2 = s2[i]; a2.x = fmaf(p2, b.x, a2.x); a2.y = fmaf(p2, b.y, a2.y); a2.z = fmaf(p2, b.z, a2.z); a2.w = fmaf(p2, b.w, a2.w); s2[i] = a2;
-        float4 a3 = s3[i]; a3.x = fmaf(p3, b.x, a3.x); a3.y = fmaf(p3, b.y, a3.y); a3.z = fmaf(p3, b.z, a3.z); a3.w = fmaf(p3, b.w, a3.w); s3[i] = a3;
-    }
-    // Zero post-epilogue release wait thanks to epoch&1 double-buffered scratch & sock_sum!
-}
 
 // =============================================================================
 // M >= 8 Cross-PCIe Group-128 INT8 2x-Compressed Split-Half AllReduce
@@ -2079,14 +1647,6 @@ __global__ void __launch_bounds__(512) tp4_split2ch_g128i8_ar_kernel(
     }
 }
 
-void Tp4Communicator::allreduce_smallM_fp16(int32_t rank, float* d_buf_fp32, int32_t n_elems, cudaStream_t stream) {
-    int peer = rank ^ 1;
-    Tp4CommChannel* my_ch   = (rank < 2) ? ch_ : ch_s1_;
-    Tp4CommChannel* peer_ch = (rank < 2) ? ch_s1_ : ch_;
-    tp4_hier_allreduce_smallM_fp16_kernel<<<1, 512, 0, stream>>>(
-        rank, d_buf_fp32, d_peer_scratch_[rank], d_peer_scratch_[peer],
-        my_ch, peer_ch, d_epoch_[rank], n_elems);
-}
 
 void Tp4Communicator::allreduce_smallM_fp16_resadd(
     int32_t rank, float* d_buf_fp32, float* d_h_MD,
@@ -2127,25 +1687,25 @@ void Tp4Communicator::allreduce_fp16_fused_rmsnorm_ihc(
     int peer = rank ^ 1;
     Tp4CommChannel* my_ch   = (rank < 2) ? ch_ : ch_s1_;
     Tp4CommChannel* peer_ch = (rank < 2) ? ch_s1_ : ch_;
-    if (M == 1) {
-        tp4_hier_fp16_ar_fused_ihc_m1_kernel<<<ar_grid, 512, 0, stream>>>(
+    if (M == 1 && D == 3072) {
+        tp4_hier_fp16_ar_fused_ihc_smallM_kernel<1><<<ar_grid, 512, 0, stream>>>(
             rank, d_branch_MD, d_streams_M4D, d_h_post_M4, d_post_norm_w,
             d_peer_scratch_[rank], d_peer_scratch_[peer], my_ch, peer_ch, d_epoch_[rank], D, rms_eps,
-            p0, b0, p1, b1, p2, b2, u_u, u_v, u_s, u_e);
+            p0, b0, p1, b1, p2, b2, u_u, u_v, u_s, u_e, u_m);
     } else if (M == 2 && D == 3072) {
-        tp4_hier_fp16_ar_fused_ihc_m23_kernel<2><<<ar_grid, 512, 0, stream>>>(
+        tp4_hier_fp16_ar_fused_ihc_smallM_kernel<2><<<ar_grid, 512, 0, stream>>>(
             rank, d_branch_MD, d_streams_M4D, d_h_post_M4, d_post_norm_w,
             d_peer_scratch_[rank], d_peer_scratch_[peer], my_ch, peer_ch, d_epoch_[rank], D, rms_eps,
             p0, b0, p1, b1, p2, b2, u_u, u_v, u_s, u_e, u_m);
     } else if (M == 3 && D == 3072) {
-        tp4_hier_fp16_ar_fused_ihc_m23_kernel<3><<<ar_grid, 512, 0, stream>>>(
+        tp4_hier_fp16_ar_fused_ihc_smallM_kernel<3><<<ar_grid, 512, 0, stream>>>(
             rank, d_branch_MD, d_streams_M4D, d_h_post_M4, d_post_norm_w,
             d_peer_scratch_[rank], d_peer_scratch_[peer], my_ch, peer_ch, d_epoch_[rank], D, rms_eps,
             p0, b0, p1, b1, p2, b2, u_u, u_v, u_s, u_e, u_m);
     } else {
         static const int32_t s_ar_i8_min_m = []() {
             const char* e = std::getenv("HUATENG_DECODE_AR_I8_MIN_M");
-            return (e && e[0]) ? std::atoi(e) : 16;
+            return (e && e[0]) ? std::atoi(e) : 0;
         }();
         if (s_ar_i8_min_m > 0 && M >= s_ar_i8_min_m && M <= 32 && ((M * D) & 255) == 0) {
             tp4_split2ch_g128i8_ar_kernel<<<ar_grid, 512, 0, stream>>>(
@@ -2157,15 +1717,12 @@ void Tp4Communicator::allreduce_fp16_fused_rmsnorm_ihc(
                 d_peer_scratch_[rank], d_peer_scratch_[peer], my_ch, peer_ch, d_epoch_[rank], M, D, rms_eps,
                 p0, b0, p1, b1, p2, b2);
         }
-        tp4_post_rmsnorm_ihc_multism_kernel<<<M, 256, 0, stream>>>(
+        tp4_post_rmsnorm_ihc_multism_kernel<<<M, 512, 0, stream>>>(
             d_branch_MD, d_streams_M4D, d_h_post_M4, d_post_norm_w, M, D, rms_eps,
             u_u, u_v, u_s, u_e, u_m);
     }
 }
 
-void Tp4Communicator::broadcast_from_rank0_fp32(int32_t rank, float* d_buf, int32_t n_elems, cudaStream_t stream) {
-    tp4_broadcast_rank0_kernel<<<1, 256, 0, stream>>>(rank, d_buf, ch_, d_epoch_[rank], n_elems);
-}
 
 // =============================================================================
 // 1-Barrier PUSH Double-Buffered Intra-NVLink P2P (~1.8 us, 0 remote poll!)
@@ -2700,107 +2257,6 @@ void Tp4Communicator::nvlink_allgather_fp32_fp16_router_topk(
 
 // 1-Barrier Pure-VRAM NVLink Pair FP16 AllReduce + optional Post-RMSNorm + Residual Add (~1.8 us!)
 //   Eliminates all 10 cross-socket PCIe AllReduces in NVLink-only TP=2 DFly2.1 (solo M<=7 & batch B<=16)!
-__global__ void __launch_bounds__(256) nvlink_pair_ar_smallM_fp16_resadd_kernel(
-    float*       __restrict__ d_buf_fp32,
-    float*       __restrict__ d_h_MD,
-    const float* __restrict__ d_post_norm_w,
-    int32_t M, int32_t D, float rms_eps,
-    const float*    __restrict__ my_nv_buf,
-    float*          __restrict__ peer_nv_buf,
-    const uint32_t* __restrict__ my_flag,
-    uint32_t*       __restrict__ peer_flag,
-    uint32_t*       __restrict__ d_nv_epoch) {
-    __shared__ uint32_t s_ep;
-    __shared__ float s_red[8];
-    const uint32_t ep = next_epoch(d_nv_epoch, &s_ep);
-    const int tid  = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int slot = ep & 1u;
-
-    const uint4* my8 = reinterpret_cast<const uint4*>(my_nv_buf   + static_cast<size_t>(slot) * 65536);
-    uint4*       pr8 = reinterpret_cast<uint4*>(peer_nv_buf + static_cast<size_t>(slot) * 65536);
-    float4*      b4  = reinterpret_cast<float4*>(d_buf_fp32);
-    const int n8 = (M * D) >> 3;
-
-    // 1. Posted NVLink FP16 PUSH directly to peer's VRAM slot (2x smaller than FP32!)
-    for (int i = tid; i < n8; i += 256) {
-        float4 a = b4[i * 2];
-        float4 b = b4[i * 2 + 1];
-        uint4 out;
-        auto* h2 = reinterpret_cast<half2*>(&out);
-        h2[0] = __floats2half2_rn(a.x, a.y);
-        h2[1] = __floats2half2_rn(a.z, a.w);
-        h2[2] = __floats2half2_rn(b.x, b.y);
-        h2[3] = __floats2half2_rn(b.z, b.w);
-        pr8[i] = out;
-    }
-    __syncthreads();
-    if (tid == 0) {
-        st_release_sys_u32(peer_flag, ep);
-        wait_sys_epoch(my_flag, ep);
-    }
-    __syncthreads();
-
-    // 2. Sum peer's pushed FP16 payload with local d_buf_fp32 + optional Post-RMSNorm + Residual Add into d_h_MD!
-    const int D8 = D >> 3; // 384 uint4s per token
-    const float4* w4 = reinterpret_cast<const float4*>(d_post_norm_w);
-    for (int m = 0; m < M; ++m) {
-        const int off8 = m * D8;
-        float4* bm4 = b4 + static_cast<size_t>(off8) * 2;
-        float4* hm4 = reinterpret_cast<float4*>(d_h_MD + static_cast<size_t>(m) * D);
-        if (d_post_norm_w) {
-            float sq = 0.0f;
-            for (int i = tid; i < D8; i += 256) {
-                float4 a0 = bm4[i * 2], a1 = bm4[i * 2 + 1];
-                uint4 p = my8[off8 + i];
-                const auto* hp = reinterpret_cast<const half2*>(&p);
-                float2 f0 = __half22float2(hp[0]), f1 = __half22float2(hp[1]);
-                float2 f2 = __half22float2(hp[2]), f3 = __half22float2(hp[3]);
-                a0.x += f0.x; a0.y += f0.y; a0.z += f1.x; a0.w += f1.y;
-                a1.x += f2.x; a1.y += f2.y; a1.z += f3.x; a1.w += f3.y;
-                bm4[i * 2] = a0; bm4[i * 2 + 1] = a1;
-                sq = fmaf(a0.x, a0.x, fmaf(a0.y, a0.y, fmaf(a0.z, a0.z, fmaf(a0.w, a0.w, sq))));
-                sq = fmaf(a1.x, a1.x, fmaf(a1.y, a1.y, fmaf(a1.z, a1.z, fmaf(a1.w, a1.w, sq))));
-            }
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
-            if (lane == 0) s_red[warp] = sq;
-            __syncthreads();
-            if (warp == 0) {
-                float t = (lane < 8) ? s_red[lane] : 0.0f;
-                #pragma unroll
-                for (int off = 4; off > 0; off >>= 1) t += __shfl_down_sync(0xFFFFFFFFu, t, off);
-                if (lane == 0) s_red[0] = rsqrtf(t / static_cast<float>(D) + rms_eps);
-            }
-            __syncthreads();
-            const float inv = s_red[0];
-            for (int i = tid; i < D8; i += 256) {
-                float4 a0 = bm4[i * 2], a1 = bm4[i * 2 + 1];
-                float4 wn0 = __ldg(&w4[i * 2]), wn1 = __ldg(&w4[i * 2 + 1]);
-                float4 h0 = hm4[i * 2], h1 = hm4[i * 2 + 1];
-                h0.x = fmaf(a0.x * inv, wn0.x, h0.x); h0.y = fmaf(a0.y * inv, wn0.y, h0.y);
-                h0.z = fmaf(a0.z * inv, wn0.z, h0.z); h0.w = fmaf(a0.w * inv, wn0.w, h0.w);
-                h1.x = fmaf(a1.x * inv, wn1.x, h1.x); h1.y = fmaf(a1.y * inv, wn1.y, h1.y);
-                h1.z = fmaf(a1.z * inv, wn1.z, h1.z); h1.w = fmaf(a1.w * inv, wn1.w, h1.w);
-                hm4[i * 2] = h0; hm4[i * 2 + 1] = h1;
-            }
-            __syncthreads();
-        } else {
-            for (int i = tid; i < D8; i += 256) {
-                float4 a0 = bm4[i * 2], a1 = bm4[i * 2 + 1];
-                uint4 p = my8[off8 + i];
-                const auto* hp = reinterpret_cast<const half2*>(&p);
-                float2 f0 = __half22float2(hp[0]), f1 = __half22float2(hp[1]);
-                float2 f2 = __half22float2(hp[2]), f3 = __half22float2(hp[3]);
-                float4 h0 = hm4[i * 2], h1 = hm4[i * 2 + 1];
-                h0.x += a0.x + f0.x; h0.y += a0.y + f0.y; h0.z += a0.z + f1.x; h0.w += a0.w + f1.y;
-                h1.x += a1.x + f2.x; h1.y += a1.y + f2.y; h1.z += a1.z + f3.x; h1.w += a1.w + f3.y;
-                hm4[i * 2] = h0; hm4[i * 2 + 1] = h1;
-            }
-        }
-    }
-}
 
 void Tp4Communicator::nvlink_pair_allreduce_fp32(
     int32_t rank, float* d_buf, int32_t n_elems, cudaStream_t stream) {
@@ -2811,16 +2267,6 @@ void Tp4Communicator::nvlink_pair_allreduce_fp32(
         d_nvlink_flag_[rank], d_nvlink_flag_[peer], d_nvlink_epoch_[rank]);
 }
 
-void Tp4Communicator::nvlink_pair_allreduce_smallM_fp16_resadd(
-    int32_t rank, float* d_buf_fp32, float* d_h_MD,
-    const float* d_post_norm_w_opt,
-    int32_t M, int32_t D, float rms_eps, cudaStream_t stream) {
-    int peer = rank ^ 1;
-    nvlink_pair_ar_smallM_fp16_resadd_kernel<<<1, 256, 0, stream>>>(
-        d_buf_fp32, d_h_MD, d_post_norm_w_opt, M, D, rms_eps,
-        d_nvlink_buf_[rank], d_nvlink_buf_[peer],
-        d_nvlink_flag_[rank], d_nvlink_flag_[peer], d_nvlink_epoch_[rank]);
-}
 
 void Tp4Communicator::nvlink_pair_allreduce_dual_quant_unc_alpha(
     int32_t rank,
@@ -2908,40 +2354,6 @@ __global__ void pf_nvlink_unpack_pair_fp16_kernel(
     }
 }
 
-__global__ void pf_nvlink_push_fp16_kernel(const float* __restrict__ src, half* __restrict__ peer_slot_h, int32_t n_elems) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const int n8 = n_elems >> 3;
-    const float4* s4 = reinterpret_cast<const float4*>(src);
-    uint4* d8 = reinterpret_cast<uint4*>(peer_slot_h);
-    for (int i = idx; i < n8; i += gridDim.x * blockDim.x) {
-        float4 a = s4[i * 2], b = s4[i * 2 + 1];
-        uint4 p; auto* h2 = reinterpret_cast<half2*>(&p);
-        h2[0] = __floats2half2_rn(a.x, a.y); h2[1] = __floats2half2_rn(a.z, a.w);
-        h2[2] = __floats2half2_rn(b.x, b.y); h2[3] = __floats2half2_rn(b.z, b.w);
-        d8[i] = p;
-    }
-}
-
-__global__ void pf_nvlink_add_fp16_kernel(float* __restrict__ dst, const half* __restrict__ my_slot_h, int32_t n_elems) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const int n8 = n_elems >> 3;
-    float4* d4 = reinterpret_cast<float4*>(dst);
-    const uint4* s8 = reinterpret_cast<const uint4*>(my_slot_h);
-    for (int i = idx; i < n8; i += gridDim.x * blockDim.x) {
-        uint4 p = s8[i];
-        const auto* h2 = reinterpret_cast<const half2*>(&p);
-        float2 f0 = __half22float2(h2[0]), f1 = __half22float2(h2[1]);
-        float2 f2 = __half22float2(h2[2]), f3 = __half22float2(h2[3]);
-        float4 a = d4[i * 2], b = d4[i * 2 + 1];
-        d4[i * 2]     = make_float4(a.x + f0.x, a.y + f0.y, a.z + f1.x, a.w + f1.y);
-        d4[i * 2 + 1] = make_float4(b.x + f2.x, b.y + f2.y, b.z + f3.x, b.w + f3.y);
-    }
-}
-
-void Tp4Communicator::nvlink_batched_allgather_fp32(
-    int32_t rank, float* d_mat_M_full, int32_t M, int32_t half_cols, cudaStream_t stream) {
-    nvlink_batched_allgather_pair_fp16(rank, d_mat_M_full, half_cols, nullptr, 0, M, stream);
-}
 
 void Tp4Communicator::nvlink_batched_allgather_pair_fp16(
     int32_t rank, float* d_A_full, int32_t half_A, float* d_B_full, int32_t half_B,
@@ -2977,18 +2389,6 @@ __global__ void pf_nvlink_add_fp16_inplace_kernel(half* __restrict__ dst, const 
     }
 }
 
-void Tp4Communicator::nvlink_batched_pair_reduce_fp32(
-    int32_t rank, float* d_buf_fp32, int32_t n_elems, cudaStream_t stream) {
-    const uint32_t ep = ++ag_epoch_[rank];
-    const int peer = rank ^ 1;
-    const size_t slot_off = static_cast<size_t>(ep & 1u) * static_cast<size_t>(prefill_max_elems_ >> 1);
-    auto* my_h   = static_cast<half*>(d_pf_ag_half_[rank]) + slot_off;
-    auto* peer_h = static_cast<half*>(d_pf_ag_half_[peer]) + slot_off;
-    constexpr int kBlocks = 32;
-    pf_nvlink_push_fp16_kernel<<<kBlocks, 256, 0, stream>>>(d_buf_fp32, peer_h, n_elems);
-    pf_nv_signal_wait_kernel<<<1, 1, 0, stream>>>(&d_pf_nv_flags_[rank][4], &d_pf_nv_flags_[peer][4], ep);
-    pf_nvlink_add_fp16_kernel<<<kBlocks, 256, 0, stream>>>(d_buf_fp32, my_h, n_elems);
-}
 
 __global__ void pf_nvlink_push_raw_fp16_kernel(const half* __restrict__ src, half* __restrict__ peer_slot_h, int32_t n_elems) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -3144,12 +2544,6 @@ void Tp4Communicator::nvlink_sync_sp2_streams_fp32(
     pf_nv_signal_wait_kernel<<<1, 1, 0, stream>>>(&d_pf_nv_flags_[rank][4], &d_pf_nv_flags_[peer][4], ep2);
 }
 
-void Tp4Communicator::distributed_argmax(int32_t rank, const float* d_local_logits,
-                                         int32_t local_vocab, int32_t vocab_offset,
-                                         int32_t* d_global_best_id, cudaStream_t stream) {
-    tp4_distributed_argmax_kernel<<<1, 256, 0, stream>>>(
-        rank, d_local_logits, local_vocab, vocab_offset, ch_, d_epoch_[rank], d_global_best_id);
-}
 
 void Tp4Communicator::distributed_argmax_scalar(int32_t rank, const float* d_my_val, const int32_t* d_my_idx,
                                                 int32_t* d_global_best_id, cudaStream_t stream) {

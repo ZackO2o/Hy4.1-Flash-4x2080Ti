@@ -212,200 +212,7 @@ __global__ void __launch_bounds__(128) sm75_tp4_moe_down_reduce_kernel(
 // EP=4 Batched Active-Expert SM75 Kernel (SMEM-cached x + Magic-Bias half2 dequant!)
 // Each GPU rank r ONLY executes Top-16 experts whose ID lies in [expert_begin, expert_end)
 // -----------------------------------------------------------------------------
-__global__ void __launch_bounds__(128) sm75_ep4_gate_up_swiglu_kernel(
-    const uint8_t* __restrict__ vram_slab_base,
-    size_t bytes_per_expert,
-    const int32_t* __restrict__ d_local_slot_map, // [128]: local slot index in this GPU's slab
-    const int32_t* __restrict__ d_topk_ids,       // [16]
-    int32_t expert_begin,                         // rank * 128
-    int32_t expert_end,                           // (rank + 1) * 128
-    const half* __restrict__ x_latent,            // [1536]
-    half* __restrict__ mid_batched,               // [16, 1536]
-    int32_t inter_dim,
-    int32_t dim,
-    float swiglu_limit) {
-    const int32_t k_idx = blockIdx.y;
-    const int32_t eid = d_topk_ids[k_idx];
-    if (eid < expert_begin || eid >= expert_end) return;
 
-    const int32_t slot = d_local_slot_map[eid - expert_begin];
-    if (slot < 0) return;
-
-    // Cache entire 1536-dim FP16 latent input in 3 KB SMEM once per CTA!
-    __shared__ alignas(16) half s_x[1536];
-    const uint4* x4 = reinterpret_cast<const uint4*>(x_latent);
-    uint4* sx4 = reinterpret_cast<uint4*>(s_x);
-    for (int i = threadIdx.x; i < (dim >> 3); i += blockDim.x) {
-        sx4[i] = x4[i];
-    }
-    __syncthreads();
-
-    const int32_t row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    const int32_t lane = threadIdx.x & 31;
-    if (row >= inter_dim) return;
-
-    const size_t mat_w_bytes = static_cast<size_t>(inter_dim) * (dim >> 3) * 4;
-    const size_t mat_s_bytes = static_cast<size_t>(inter_dim) * (dim >> 7) * 2;
-    const uint8_t* base = vram_slab_base + static_cast<size_t>(slot) * bytes_per_expert;
-
-    const uint32_t* W_gate = reinterpret_cast<const uint32_t*>(base);
-    const half*     S_gate = reinterpret_cast<const half*>(base + mat_w_bytes);
-    const uint32_t* W_up   = reinterpret_cast<const uint32_t*>(base + mat_w_bytes + mat_s_bytes);
-    const half*     S_up   = reinterpret_cast<const half*>(base + 2 * mat_w_bytes + mat_s_bytes);
-
-    const int32_t num_groups = dim >> 7;
-    const int32_t words_per_row = dim >> 3;
-    const size_t w_off = static_cast<size_t>(row) * words_per_row;
-    const size_t s_off = static_cast<size_t>(row) * num_groups;
-
-    const int32_t half_warp = lane >> 4;
-    const int32_t j = lane & 15;
-
-    float g_acc = 0.0f, u_acc = 0.0f;
-    for (int32_t g = half_warp; g < num_groups; g += 2) {
-        const uint32_t pg = __ldcs(&W_gate[w_off + (g << 4) + j]);
-        const uint32_t pu = __ldcs(&W_up[w_off + (g << 4) + j]);
-        const float sg = __half2float(__ldg(&S_gate[s_off + g]));
-        const float su = __half2float(__ldg(&S_up[s_off + g]));
-        const half* xg = s_x + (g << 7) + j;
-
-        half2 x04 = __halves2half2(xg[0],  xg[64]);
-        half2 x15 = __halves2half2(xg[16], xg[80]);
-        half2 x26 = __halves2half2(xg[32], xg[96]);
-        half2 x37 = __halves2half2(xg[48], xg[112]);
-
-        half2 gs2 = __hmul2(unpack_int4_pair_to_half2(pg),       x04);
-        gs2       = __hfma2(unpack_int4_pair_to_half2(pg >> 4),  x15, gs2);
-        gs2       = __hfma2(unpack_int4_pair_to_half2(pg >> 8),  x26, gs2);
-        gs2       = __hfma2(unpack_int4_pair_to_half2(pg >> 12), x37, gs2);
-
-        half2 us2 = __hmul2(unpack_int4_pair_to_half2(pu),       x04);
-        us2       = __hfma2(unpack_int4_pair_to_half2(pu >> 4),  x15, us2);
-        us2       = __hfma2(unpack_int4_pair_to_half2(pu >> 8),  x26, us2);
-        us2       = __hfma2(unpack_int4_pair_to_half2(pu >> 12), x37, us2);
-
-        float2 gf = __half22float2(gs2);
-        float2 uf = __half22float2(us2);
-        g_acc = fmaf(gf.x + gf.y, sg, g_acc);
-        u_acc = fmaf(uf.x + uf.y, su, u_acc);
-    }
-
-    g_acc = warp_reduce_sum(g_acc);
-    u_acc = warp_reduce_sum(u_acc);
-    if (lane == 0) {
-        float silu_g = g_acc / (1.0f + __expf(-g_acc));
-        float val = fminf(fmaxf(silu_g * u_acc, -swiglu_limit), swiglu_limit);
-        mid_batched[static_cast<size_t>(k_idx) * inter_dim + row] = __float2half(val);
-    }
-}
-
-__global__ void __launch_bounds__(128) sm75_ep4_down_reduce_kernel(
-    const uint8_t* __restrict__ vram_slab_base,
-    size_t bytes_per_expert,
-    const int32_t* __restrict__ d_local_slot_map,
-    const int32_t* __restrict__ d_topk_ids,
-    const float* __restrict__ d_topk_weights,
-    int32_t expert_begin,
-    int32_t expert_end,
-    const half* __restrict__ mid_batched,
-    float* __restrict__ y_latent_partial,
-    int32_t dim,
-    int32_t inter_dim,
-    int32_t topk) {
-    // Identify active local experts once in SMEM!
-    __shared__ alignas(16) half s_x[1536];
-    __shared__ int32_t s_k_idx[16];
-    __shared__ int32_t s_slots[16];
-    __shared__ float   s_weights[16];
-    __shared__ int32_t s_count;
-
-    if (threadIdx.x == 0) {
-        int cnt = 0;
-        for (int k = 0; k < topk; ++k) {
-            int eid = d_topk_ids[k];
-            if (eid >= expert_begin && eid < expert_end) {
-                int sl = d_local_slot_map[eid - expert_begin];
-                if (sl >= 0) {
-                    s_k_idx[cnt]   = k;
-                    s_slots[cnt]   = sl;
-                    s_weights[cnt] = d_topk_weights[k];
-                    ++cnt;
-                }
-            }
-        }
-        s_count = cnt;
-    }
-    __syncthreads();
-
-    const int32_t row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    const int32_t lane = threadIdx.x & 31;
-
-    const int32_t count = s_count;
-    if (count == 0) {
-        if (row < dim && lane == 0) y_latent_partial[row] = 0.0f;
-        return;
-    }
-
-    const size_t mat_w_bytes = static_cast<size_t>(inter_dim) * (dim >> 3) * 4;
-    const size_t mat_s_bytes = static_cast<size_t>(inter_dim) * (dim >> 7) * 2;
-    const size_t down_w_off = 2 * (mat_w_bytes + mat_s_bytes);
-    const size_t down_s_off = down_w_off + mat_w_bytes;
-
-    const int32_t num_groups = inter_dim >> 7;
-    const int32_t words_per_row = inter_dim >> 3;
-    const size_t w_row_off = static_cast<size_t>(row) * words_per_row;
-    const size_t s_row_off = static_cast<size_t>(row) * num_groups;
-
-    const int32_t half_warp = lane >> 4;
-    const int32_t j = lane & 15;
-
-    float total_out = 0.0f;
-    for (int32_t a = 0; a < count; ++a) {
-        // Cooperatively load this active expert's 1536-dim intermediate into 3 KB SMEM!
-        const uint4* xm4 = reinterpret_cast<const uint4*>(mid_batched + static_cast<size_t>(s_k_idx[a]) * inter_dim);
-        uint4* sx4 = reinterpret_cast<uint4*>(s_x);
-        for (int i = threadIdx.x; i < (inter_dim >> 3); i += blockDim.x) {
-            sx4[i] = xm4[i];
-        }
-        __syncthreads();
-
-        if (row < dim) {
-            const uint8_t* base = vram_slab_base + static_cast<size_t>(s_slots[a]) * bytes_per_expert;
-            const uint32_t* W_down = reinterpret_cast<const uint32_t*>(base + down_w_off);
-            const half*     S_down = reinterpret_cast<const half*>(base + down_s_off);
-            const float     rw     = s_weights[a];
-
-            float acc = 0.0f;
-            for (int32_t g = half_warp; g < num_groups; g += 2) {
-                const uint32_t pd = __ldcs(&W_down[w_row_off + (g << 4) + j]);
-                const float sd = __half2float(__ldg(&S_down[s_row_off + g]));
-                const half* xg = s_x + (g << 7) + j;
-
-                half2 x04 = __halves2half2(xg[0],  xg[64]);
-                half2 x15 = __halves2half2(xg[16], xg[80]);
-                half2 x26 = __halves2half2(xg[32], xg[96]);
-                half2 x37 = __halves2half2(xg[48], xg[112]);
-
-                half2 ds2 = __hmul2(unpack_int4_pair_to_half2(pd),       x04);
-                ds2       = __hfma2(unpack_int4_pair_to_half2(pd >> 4),  x15, ds2);
-                ds2       = __hfma2(unpack_int4_pair_to_half2(pd >> 8),  x26, ds2);
-                ds2       = __hfma2(unpack_int4_pair_to_half2(pd >> 12), x37, ds2);
-
-                float2 df = __half22float2(ds2);
-                acc = fmaf(df.x + df.y, sd, acc);
-            }
-            total_out = fmaf(rw, acc, total_out);
-        }
-        __syncthreads();
-    }
-
-    if (row < dim) {
-        total_out = warp_reduce_sum(total_out);
-        if (lane == 0) {
-            y_latent_partial[row] = total_out;
-        }
-    }
-}
 
 // -----------------------------------------------------------------------------
 // 1. SM75 Vectorized Group-128 Symmetric INT4 W4A16 GEMV (with __ldcs streaming)
@@ -686,96 +493,10 @@ __global__ void sm75_fp16_gemv_kernel(
 // -----------------------------------------------------------------------------
 // 3b. SM75 FP16-Weight x FP32-Input GEMV (zero FP16 truncation for 1-AllReduce fused MLP!)
 // -----------------------------------------------------------------------------
-__global__ void __launch_bounds__(256) sm75_fp16w_fp32x_gemv_kernel(
-    const half* __restrict__ W,
-    const float* __restrict__ x,
-    float* __restrict__ y,
-    int32_t N,
-    int32_t K,
-    float alpha,
-    bool accumulate) {
-    const int32_t row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    const int32_t lane = threadIdx.x & 31;
-    if (row >= N) return;
-
-    const int32_t K8 = K >> 3;
-    const uint4*  w4 = reinterpret_cast<const uint4*>(W + static_cast<size_t>(row) * K);
-    const float4* x4 = reinterpret_cast<const float4*>(x);
-
-    float acc = 0.0f;
-    for (int32_t i = lane; i < K8; i += 32) {
-        uint4 wv = __ldcs(&w4[i]);
-        float4 xa = __ldg(&x4[i * 2]);
-        float4 xb = __ldg(&x4[i * 2 + 1]);
-        const half2* wh = reinterpret_cast<const half2*>(&wv);
-        float2 w0 = __half22float2(wh[0]);
-        float2 w1 = __half22float2(wh[1]);
-        float2 w2 = __half22float2(wh[2]);
-        float2 w3 = __half22float2(wh[3]);
-        acc = fmaf(w0.x, xa.x, acc);
-        acc = fmaf(w0.y, xa.y, acc);
-        acc = fmaf(w1.x, xa.z, acc);
-        acc = fmaf(w1.y, xa.w, acc);
-        acc = fmaf(w2.x, xb.x, acc);
-        acc = fmaf(w2.y, xb.y, acc);
-        acc = fmaf(w3.x, xb.z, acc);
-        acc = fmaf(w3.y, xb.w, acc);
-    }
-
-    acc = warp_reduce_sum(acc);
-    if (lane == 0) {
-        if (accumulate) y[row] += alpha * acc;
-        else            y[row] = alpha * acc;
-    }
-}
 
 // -----------------------------------------------------------------------------
 // 3c. Fused FP16 Gate+Up+Clamped-SwiGLU GEMV (reads x ONCE, eliminates intermediate global traffic!)
 // -----------------------------------------------------------------------------
-__global__ void __launch_bounds__(128) sm75_fp16_gate_up_swiglu_kernel(
-    const half* __restrict__ W_gate,
-    const half* __restrict__ W_up,
-    const half* __restrict__ x,
-    half* __restrict__ mid_out,
-    int32_t N,
-    int32_t K,
-    float swiglu_limit) {
-    const int32_t row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    const int32_t lane = threadIdx.x & 31;
-    if (row >= N) return;
-
-    const int32_t K8 = K >> 3;
-    const uint4* wg4 = reinterpret_cast<const uint4*>(W_gate + static_cast<size_t>(row) * K);
-    const uint4* wu4 = reinterpret_cast<const uint4*>(W_up   + static_cast<size_t>(row) * K);
-    const uint4* x4  = reinterpret_cast<const uint4*>(x);
-
-    float g_acc = 0.0f, u_acc = 0.0f;
-    for (int32_t i = lane; i < K8; i += 32) {
-        uint4 wgv = __ldcs(&wg4[i]);
-        uint4 wuv = __ldcs(&wu4[i]);
-        uint4 xv  = __ldg(&x4[i]);
-        const half2* wgh = reinterpret_cast<const half2*>(&wgv);
-        const half2* wuh = reinterpret_cast<const half2*>(&wuv);
-        const half2* xh  = reinterpret_cast<const half2*>(&xv);
-        #pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            float2 xf  = __half22float2(xh[p]);
-            float2 wgf = __half22float2(wgh[p]);
-            float2 wuf = __half22float2(wuh[p]);
-            g_acc = fmaf(wgf.x, xf.x, g_acc);
-            g_acc = fmaf(wgf.y, xf.y, g_acc);
-            u_acc = fmaf(wuf.x, xf.x, u_acc);
-            u_acc = fmaf(wuf.y, xf.y, u_acc);
-        }
-    }
-    g_acc = warp_reduce_sum(g_acc);
-    u_acc = warp_reduce_sum(u_acc);
-    if (lane == 0) {
-        float silu_g = g_acc / (1.0f + __expf(-g_acc));
-        float val = fminf(fmaxf(silu_g * u_acc, -swiglu_limit), swiglu_limit);
-        mid_out[row] = __float2half(val);
-    }
-}
 
 // -----------------------------------------------------------------------------
 // 4. 128-BIT uint4 SM75 Block-128x128 FP8 (E4M3) GEMV (ZERO SMEM bank conflicts!)
@@ -936,14 +657,6 @@ __global__ void __launch_bounds__(128, 4) sm75_cert_int8_fp32x_gemv_kernel(
 
 } // namespace
 
-void launch_sm75_int4_g128_gemv(
-    const uint32_t* W_packed, const half* scales, const half* x, float* y,
-    int32_t N, int32_t K, float alpha, bool accumulate, cudaStream_t stream) {
-    constexpr int kWarpsPerBlock = 8;
-    int blocks = (N + kWarpsPerBlock - 1) / kWarpsPerBlock;
-    sm75_int4_g128_gemv_kernel<<<blocks, kWarpsPerBlock * 32, 0, stream>>>(
-        W_packed, scales, x, y, N, K, alpha, accumulate);
-}
 
 void launch_sm75_latent_expert_int4(
     const uint32_t* W_gate, const half* S_gate,
@@ -979,23 +692,6 @@ void launch_sm75_batched_latent_moe_int4(
         mid_batched_16xI, y_latent_out, dim, inter_dim, topk);
 }
 
-void launch_sm75_ep4_latent_moe_int4(
-    const uint8_t* vram_slab_base, size_t bytes_per_expert,
-    const int32_t* d_local_slot_map, const int32_t* d_topk_ids, const float* d_topk_weights,
-    int32_t expert_begin, int32_t expert_end,
-    const half* x_latent, half* mid_batched_16xI, float* y_latent_partial,
-    int32_t dim, int32_t inter_dim, int32_t topk, float swiglu_limit, cudaStream_t stream) {
-    constexpr int kWarpsPerBlock = 4;
-    dim3 grid_gu((inter_dim + kWarpsPerBlock - 1) / kWarpsPerBlock, topk, 1);
-    sm75_ep4_gate_up_swiglu_kernel<<<grid_gu, kWarpsPerBlock * 32, 0, stream>>>(
-        vram_slab_base, bytes_per_expert, d_local_slot_map, d_topk_ids,
-        expert_begin, expert_end, x_latent, mid_batched_16xI, inter_dim, dim, swiglu_limit);
-
-    int blocks_dn = (dim + kWarpsPerBlock - 1) / kWarpsPerBlock;
-    sm75_ep4_down_reduce_kernel<<<blocks_dn, kWarpsPerBlock * 32, 0, stream>>>(
-        vram_slab_base, bytes_per_expert, d_local_slot_map, d_topk_ids, d_topk_weights,
-        expert_begin, expert_end, mid_batched_16xI, y_latent_partial, dim, inter_dim, topk);
-}
 
 void launch_sm75_fp16_gemv(
     const half* W, const half* x, float* y,
@@ -1006,23 +702,6 @@ void launch_sm75_fp16_gemv(
         W, x, y, N, K, alpha, accumulate);
 }
 
-void launch_sm75_fp16w_fp32x_gemv(
-    const half* W, const float* x, float* y,
-    int32_t N, int32_t K, float alpha, bool accumulate, cudaStream_t stream) {
-    constexpr int kWarpsPerBlock = 4;
-    int blocks = (N + kWarpsPerBlock - 1) / kWarpsPerBlock;
-    sm75_fp16w_fp32x_gemv_kernel<<<blocks, kWarpsPerBlock * 32, 0, stream>>>(
-        W, x, y, N, K, alpha, accumulate);
-}
-
-void launch_sm75_fp16_gate_up_swiglu(
-    const half* W_gate, const half* W_up, const half* x, half* mid_out,
-    int32_t N, int32_t K, float swiglu_limit, cudaStream_t stream) {
-    constexpr int kWarpsPerBlock = 4;
-    int blocks = (N + kWarpsPerBlock - 1) / kWarpsPerBlock;
-    sm75_fp16_gate_up_swiglu_kernel<<<blocks, kWarpsPerBlock * 32, 0, stream>>>(
-        W_gate, W_up, x, mid_out, N, K, swiglu_limit);
-}
 
 void launch_sm75_tp4_latent_moe_int4(
     const uint8_t* vram_slab_base, size_t bytes_per_shard,
@@ -1052,23 +731,6 @@ void launch_sm75_fp8_b128_gemv(
         W_fp8, block_scales, x, y, nullptr, N, K);
 }
 
-void launch_sm75_fp8_b128_gemv_fp16(
-    const uint8_t* W_fp8, const float* block_scales, const half* x, half* y_fp16,
-    int32_t N, int32_t K, cudaStream_t stream) {
-    constexpr int kWarpsPerBlock = 4;
-    int blocks = (N + kWarpsPerBlock - 1) / kWarpsPerBlock;
-    sm75_fp8_b128_gemv_u4_kernel<1><<<blocks, kWarpsPerBlock * 32, 0, stream>>>(
-        W_fp8, block_scales, x, nullptr, y_fp16, N, K);
-}
-
-void launch_sm75_fp8_b128_sigmoid_gate_mul(
-    const uint8_t* W_fp8, const float* block_scales, const half* x, half* attn_inout,
-    int32_t N, int32_t K, cudaStream_t stream) {
-    constexpr int kWarpsPerBlock = 4;
-    int blocks = (N + kWarpsPerBlock - 1) / kWarpsPerBlock;
-    sm75_fp8_b128_gemv_u4_kernel<2><<<blocks, kWarpsPerBlock * 32, 0, stream>>>(
-        W_fp8, block_scales, x, nullptr, attn_inout, N, K);
-}
 
 void launch_sm75_cert_int8_gemv(
     const int8_t* W_i8, const float* row_scales, const half* x, float* y,

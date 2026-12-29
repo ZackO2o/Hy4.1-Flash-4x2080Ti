@@ -361,7 +361,7 @@ int main(int argc, char** argv) {
                 auto uptime_s = std::chrono::duration_cast<std::chrono::seconds>(
                     std::chrono::steady_clock::now() - server_start_tp).count();
                 std::ostringstream oss;
-                oss << "{\"status\":\"ok\",\"engine\":\"HuaTeng\",\"version\":\"1.5.0\""
+                oss << "{\"status\":\"ok\",\"engine\":\"HuaTeng\",\"version\":\"1.5.1\""
                     << ",\"engram_63b\":" << (tp4.engram_loaded() ? "true" : "false")
                     << ",\"fp16_master_router\":true,\"hybrid_kv_i8\":true,\"json_schema_fsm\":true"
                     << ",\"anthropic_messages\":true,\"responses_api\":true,\"swarm_fanout\":true"
@@ -626,33 +626,17 @@ int main(int argc, char** argv) {
                 }
                 std::shared_ptr<const huateng::CompiledJsonSchema> compiled_fsm;
                 {
-                    size_t rfs = 0, rfe = 0;
-                    if (jidx.find("response_format", rfs, rfe) && rfs < rfe) {
-                        std::string rf_raw = req_body.substr(rfs, rfe - rfs);
-                        if (rf_raw != "null") {
-                            std::string rf_type, schema_str, rf_err, rf_code;
-                            if (!validate_response_format_obj(rf_raw, false, rf_type, schema_str, rf_err, rf_code)) {
-                                pr.valid = false;
-                                pr.err_msg = std::move(rf_err);
-                                pr.err_code = std::move(rf_code);
-                                return pr;
-                            }
-                            if (rf_type == "json_object") {
-                                if (!extra_sys.empty()) extra_sys += "\n";
-                                extra_sys += "Respond with a single valid RFC-8259 JSON object only. Do not include markdown code fences or explanatory prose.";
-                                compiled_fsm = std::make_shared<huateng::CompiledJsonSchema>();
-                            } else if (rf_type == "vision_box_2d") {
-                                if (!extra_sys.empty()) extra_sys += "\n";
-                                extra_sys += "Locate target objects and respond ONLY with a valid JSON object matching "
-                                             "{\"boxes\":[{\"label\":\"...\",\"box_2d\":[ymin,xmin,ymax,xmax]}]} with coordinates normalized 0..1000.";
-                                compiled_fsm = std::make_shared<huateng::CompiledJsonSchema>(huateng::CompiledJsonSchema::make_vision_box_2d());
-                            } else if (rf_type == "json_schema") {
-                                if (!extra_sys.empty()) extra_sys += "\n";
-                                extra_sys += "Respond ONLY with a single raw JSON data object (NOT the schema definition itself, no markdown code fences) whose fields match this JSON Schema: " + schema_str;
-                                compiled_fsm = std::make_shared<huateng::CompiledJsonSchema>(
-                                    huateng::CompiledJsonSchema::parse_from_json(schema_str));
-                            }
-                        }
+                    std::string rf_hint, rf_err, rf_code;
+                    if (!parse_response_format_fsm(req_body, "response_format", false,
+                                                   compiled_fsm, rf_hint, rf_err, rf_code, &jidx)) {
+                        pr.valid = false;
+                        pr.err_msg = std::move(rf_err);
+                        pr.err_code = std::move(rf_code);
+                        return pr;
+                    }
+                    if (!rf_hint.empty()) {
+                        if (!extra_sys.empty()) extra_sys += "\n";
+                        extra_sys += rf_hint;
                     }
                 }
                 if (!extra_sys.empty()) {
@@ -665,13 +649,7 @@ int main(int argc, char** argv) {
                 pr.req_sp.suppress_tool_tags = (!pr.has_tools || tool_choice == "none");
                 pr.req_sp.strip_noise_prefill = (jidx.str("context_guard", "") == "strip_noise");
                 pr.req_sp.confidence_audit = jidx.boolean("confidence_audit", false);
-                {
-                    std::string pstr = jidx.str("priority", "interactive");
-                    if (pstr == "critical") pr.req_sp.priority = huateng::RequestPriority::CRITICAL;
-                    else if (pstr == "worker") pr.req_sp.priority = huateng::RequestPriority::WORKER;
-                    else if (pstr == "background") pr.req_sp.priority = huateng::RequestPriority::BACKGROUND;
-                    else pr.req_sp.priority = huateng::RequestPriority::INTERACTIVE;
-                }
+                pr.req_sp.priority = parse_priority_str(jidx.str("priority", "interactive"));
                 {
                     const int cfd = huateng::OpenAIServer::current_client_fd();
                     if (cfd >= 0) {
@@ -716,7 +694,7 @@ int main(int argc, char** argv) {
                 int32_t req_top_k = jidx.i32("top_k", pr.req_sp.top_k);
                 pr.req_sp.top_k = std::clamp(req_top_k, 1, 256);
                 float req_rep = jidx.f32("repetition_penalty", pr.req_sp.repetition_penalty);
-                pr.req_sp.repetition_penalty = std::isfinite(req_rep) ? std::clamp(req_rep, 1.0f, 2.0f) : 1.05f;
+                pr.req_sp.repetition_penalty = std::isfinite(req_rep) ? std::clamp(req_rep, 1.0f, 2.0f) : 1.0f;
                 parse_stop_sequences(req_body, pr.req_sp.stop_sequences, &jidx);
                 uint64_t user_seed = 0;
                 if (jidx.u64("seed", user_seed)) {
@@ -744,75 +722,9 @@ int main(int argc, char** argv) {
                     }
                 }
 
-                // Complete Thinking Parameter Matrix:
-                //   - reasoning_effort: high/xhigh/medium/low (ON) | none/no_think/off (OFF)
-                //   - enable_thinking: true/false
-                //   - chat_template_kwargs.enable_thinking / chat_template_kwargs.thinking: true/false
-                //   - thinking_mode: "on"/"enabled"/"true" | "off"/"disabled"/"false"
-                //   - thinking: bool (true/false) OR {"type": "enabled"|"disabled", "budget_tokens": N}
-                //   - max_thinking_tokens / thinking_budget / thinking.budget_tokens
-                std::string effort = jidx.str("reasoning_effort", "");
-                int32_t ethink = jidx.tristate_bool("enable_thinking");
-                if (ethink < 0) {
-                    size_t ctks = 0, ctke = 0;
-                    if (jidx.find("chat_template_kwargs", ctks, ctke) &&
-                        ctks < ctke && req_body[ctks] == '{') {
-                        std::string ctk_obj = req_body.substr(ctks, ctke - ctks);
-                        ethink = top_json_tristate_bool(ctk_obj, "enable_thinking");
-                        if (ethink < 0) {
-                            ethink = top_json_tristate_bool(ctk_obj, "thinking");
-                        }
-                    }
-                }
-                if (ethink < 0) {
-                    std::string tmode = jidx.str("thinking_mode", "");
-                    if (tmode == "on" || tmode == "enabled" || tmode == "true") ethink = 1;
-                    else if (tmode == "off" || tmode == "disabled" || tmode == "false") ethink = 0;
-                }
-                int32_t think_obj_budget = 0;
-                {
-                    size_t ts = 0, te = 0;
-                    if (jidx.find("thinking", ts, te) && ts < te) {
-                        if (req_body[ts] == '{') {
-                            std::string tobj = req_body.substr(ts, te - ts);
-                            std::string ttype = top_json_str(tobj, "type", "");
-                            if (ttype == "enabled") ethink = 1;
-                            else if (ttype == "disabled") ethink = 0;
-                            think_obj_budget = std::max(0, top_json_int(tobj, "budget_tokens", 0));
-                        } else if (req_body.compare(ts, 4, "true") == 0) {
-                            ethink = 1;
-                        } else if (req_body.compare(ts, 5, "false") == 0) {
-                            ethink = 0;
-                        }
-                    }
-                }
-                pr.enable_thinking = (effort == "xhigh" || effort == "high" || effort == "medium" || effort == "low" || ethink == 1);
-                if (effort == "no_think" || effort == "none" || effort == "off" || ethink == 0) pr.enable_thinking = false;
+                resolve_thinking_params(req_body, pr.req_sp.max_new_tokens,
+                                        pr.enable_thinking, pr.req_sp.max_thinking_tokens, &jidx);
                 pr.req_sp.enable_thinking = pr.enable_thinking;
-                int32_t req_think_budget = std::max(0, jidx.i32("max_thinking_tokens", 0));
-                if (req_think_budget <= 0) req_think_budget = std::max(0, jidx.i32("thinking_budget", 0));
-                if (req_think_budget <= 0) req_think_budget = think_obj_budget;
-                // Honor distinct reasoning_effort tiers when no explicit token budget was provided:
-                //   low=512 (snappy agent/browser/GUI steps), medium=1280 (balanced), high=auto(<=2048), xhigh=8192!
-                if (req_think_budget <= 0 && pr.enable_thinking) {
-                    if (effort == "low") {
-                        req_think_budget = 512;
-                    } else if (effort == "medium") {
-                        req_think_budget = 1280;
-                    } else if (effort == "xhigh") {
-                        req_think_budget = 8192;
-                    }
-                }
-                if (req_think_budget > 0 && pr.req_sp.max_new_tokens > 1) {
-                    const int32_t reserve_answer = std::min<int32_t>(
-                        std::max<int32_t>(64, (pr.req_sp.max_new_tokens * 25) / 100),
-                        std::max<int32_t>(1, pr.req_sp.max_new_tokens / 2));
-                    const int32_t max_allowed_think = std::max<int32_t>(1, pr.req_sp.max_new_tokens - reserve_answer);
-                    req_think_budget = std::min(req_think_budget, max_allowed_think);
-                } else if (pr.req_sp.max_new_tokens <= 1) {
-                    req_think_budget = 0;
-                }
-                pr.req_sp.max_thinking_tokens = req_think_budget;
                 int32_t lg = jidx.tristate_bool("loop_guard");
                 pr.req_sp.loop_guard = (lg < 0) ? true : (lg != 0);
 
@@ -1163,7 +1075,7 @@ int main(int argc, char** argv) {
                 // If a tool call was truncated/malformed during streaming, strip broken markup
                 // (never leak raw XML/DSML tags) and only emit clean prose if present!
                 if (pr.has_tools && in_tool_call_span && !has_parsed_calls && !hit_stop_seq) {
-                    std::string fallback = strip_hy41_tool_blocks(tool_span_buf, pr.req_sp.suppress_tool_tags);
+                    std::string fallback = strip_hy41_tool_blocks(tool_span_buf, true);
                     if (!fallback.empty()) (void)flush_delta(fallback, false);
                 }
                 if (has_parsed_calls) {
@@ -1183,8 +1095,7 @@ int main(int argc, char** argv) {
                 const int32_t exact_comp = (outcome.completion_tokens > 0) ? outcome.completion_tokens : comp_toks;
                 total_completion_tokens.fetch_add(static_cast<uint64_t>(std::max(0, exact_comp)), std::memory_order_relaxed);
                 const char* fin_reason = has_parsed_calls ? "tool_calls"
-                                       : (outcome.hit_loop ? "loop_detected"
-                                       : ((outcome.hit_length && !hit_stop_seq) ? "length" : "stop"));
+                                       : ((outcome.hit_loop || (outcome.hit_length && !hit_stop_seq)) ? "length" : "stop");
                 std::ostringstream fin;
                 fin << "data: {\"id\":\"" << req_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
                     << created_ts << ",\"model\":\"" << esc_model
@@ -1199,6 +1110,7 @@ int main(int argc, char** argv) {
                     << ",\"cached_tokens\":" << outcome.cached_tokens
                     << ",\"reasoning_tokens\":" << outcome.reasoning_tokens
                     << ",\"thinking_forced_closed\":" << (outcome.thinking_forced_closed ? "true" : "false")
+                    << ",\"loop_broken\":" << (outcome.hit_loop ? "true" : "false")
                     << ",\"uncensored\":" << (pr.eff_unc ? "true" : "false")
                     << ",\"thinking\":" << (pr.enable_thinking ? "true" : "false") << "}}\n\n"
                     << "data: [DONE]\n\n";
@@ -1304,22 +1216,15 @@ int main(int argc, char** argv) {
                     int32_t comp_toks = (outcome.completion_tokens > 0)
                         ? outcome.completion_tokens
                         : static_cast<int32_t>(tp4.tokenizer().encode(reply, false).size());
-                    std::string reasoning_str, content_str, clean_content;
-                    split_hy41_thinking(reply, pr.enable_thinking, reasoning_str, content_str);
-                    const bool stopped = trim_at_stop_sequences(content_str, pr.req_sp.stop_sequences);
+                    std::string reasoning_str, content_str;
                     std::vector<huateng::ToolCallItem> parsed_calls;
-                    bool tc_truncated = false;
-                    const bool has_parsed_calls = pr.has_tools && !stopped &&
-                                                  parse_hy41_tool_calls(content_str, clean_content, parsed_calls,
-                                                                        &pr.tool_param_types, &tc_truncated, true);
-                    if (has_parsed_calls) content_str = clean_content;
-                    else if (tc_truncated || pr.req_sp.suppress_tool_tags ||
-                             find_tool_tag_start(content_str, nullptr, pr.req_sp.suppress_tool_tags) != std::string::npos) {
-                        content_str = strip_hy41_tool_blocks(content_str, pr.req_sp.suppress_tool_tags);
-                    }
+                    bool stopped = false;
+                    const bool has_parsed_calls = finalize_assistant_reply(
+                        reply, pr.enable_thinking, pr.req_sp.stop_sequences,
+                        pr.has_tools, pr.req_sp.suppress_tool_tags, &pr.tool_param_types,
+                        reasoning_str, content_str, parsed_calls, stopped);
                     const char* fin_reason = has_parsed_calls ? "tool_calls"
-                                           : (outcome.hit_loop ? "loop_detected"
-                                           : ((outcome.hit_length && !stopped) ? "length" : "stop"));
+                                           : ((outcome.hit_loop || (outcome.hit_length && !stopped)) ? "length" : "stop");
                     int64_t created_ts = static_cast<int64_t>(
                         std::chrono::duration_cast<std::chrono::seconds>(
                             std::chrono::system_clock::now().time_since_epoch()).count());
@@ -1362,6 +1267,7 @@ int main(int argc, char** argv) {
                         << ",\"cached_tokens\":" << outcome.cached_tokens
                         << ",\"reasoning_tokens\":" << outcome.reasoning_tokens
                         << ",\"thinking_forced_closed\":" << (outcome.thinking_forced_closed ? "true" : "false")
+                        << ",\"loop_broken\":" << (outcome.hit_loop ? "true" : "false")
                         << ",\"uncensored\":" << (pr.eff_unc ? "true" : "false")
                         << ",\"thinking\":" << (pr.enable_thinking ? "true" : "false") << "}";
                     if (pr.req_sp.confidence_audit && !reply.empty()) {

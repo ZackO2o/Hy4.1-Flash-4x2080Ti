@@ -46,9 +46,6 @@ public:
     // Launches hierarchical AllReduce on `rank` (in-place on `d_buf[n_elems]`, 100% CUDA Graph safe!)
     void allreduce_fp32(int32_t rank, float* d_buf, int32_t n_elems, cudaStream_t stream);
 
-    // Fast 512-thread FP16 Hierarchical AllReduce for Small-M (M=2..8, 100% CUDA Graph safe!)
-    void allreduce_smallM_fp16(int32_t rank, float* d_buf_fp32, int32_t n_elems, cudaStream_t stream);
-
     // Fused DFly2.1 Small-M FP16 AllReduce + optional Post-RMSNorm + Residual Add (-10 kernels/draft!)
     void allreduce_smallM_fp16_resadd(
         int32_t rank, float* d_buf_fp32, float* d_h_MD,
@@ -98,9 +95,6 @@ public:
     void nvlink_sync_sp2_streams_fp32(int32_t rank, float* d_my_streams, const float* d_peer_streams,
                                       int32_t M0, int32_t M1, int32_t stride_floats, cudaStream_t stream);
 
-    // Broadcasts [n_elems] FP32 from GPU 0 to all 4 GPUs (100% CUDA Graph safe!)
-    void broadcast_from_rank0_fp32(int32_t rank, float* d_buf, int32_t n_elems, cudaStream_t stream);
-
     // Ultra-low-latency 1-Barrier Double-Buffered Intra-NVLink P2P Primitives (~1.5 us, 0 PCIe hops!)
     //   Pair (0<->1) and (2<->3): each rank owns half of A and/or B, exchanges directly over 51.56 GB/s NVLink!
     void nvlink_allgather_pair_fp32(
@@ -123,13 +117,6 @@ public:
     void nvlink_pair_allreduce_fp32(
         int32_t rank, float* d_buf, int32_t n_elems, cudaStream_t stream);
 
-    // 1-Barrier Pure-VRAM NVLink Pair FP16 AllReduce + optional Post-RMSNorm + Residual Add (~1.8 us!)
-    //   Replaces all 10 cross-socket PCIe AllReduces in NVLink-only TP=2 DFly2.1 Stage-1 & Batch DFly!
-    void nvlink_pair_allreduce_smallM_fp16_resadd(
-        int32_t rank, float* d_buf_fp32, float* d_h_MD,
-        const float* d_post_norm_w_opt,
-        int32_t M, int32_t D, float rms_eps, cudaStream_t stream);
-
     // Fused NVLink Pair-Reduce + Hidden-Latency Dual Group-128 Quant + Exact FP32 FFN Uncensor Alpha!
     //   Eliminates 40 quant_dual launches + 40 latent_fp32 HBM write/read roundtrips + precomputes alpha[M,2] in 0 us!
     void nvlink_pair_allreduce_dual_quant_unc_alpha(
@@ -141,20 +128,11 @@ public:
         cudaStream_t stream);
 
     // Multi-CTA Batched Prefill Intra-NVLink P2P AllGather & Pair-Reduce (pure-VRAM FP16!)
-    void nvlink_batched_allgather_fp32(
-        int32_t rank, float* d_mat_M_full, int32_t M, int32_t half_cols, cudaStream_t stream);
     void nvlink_batched_allgather_pair_fp16(
         int32_t rank, float* d_A_full, int32_t half_A, float* d_B_full, int32_t half_B,
         int32_t M, cudaStream_t stream);
-    void nvlink_batched_pair_reduce_fp32(
-        int32_t rank, float* d_buf_fp32, int32_t n_elems, cudaStream_t stream);
     void nvlink_batched_pair_reduce_fp16(
         int32_t rank, void* d_buf_fp16, int32_t n_elems, cudaStream_t stream);
-
-    // Distributed TP=4 exact Argmax across 4 vocab shards (30,208 rows each -> exact global argmax!)
-    void distributed_argmax(int32_t rank, const float* d_local_logits,
-                            int32_t local_vocab, int32_t vocab_offset,
-                            int32_t* d_global_best_id, cudaStream_t stream);
 
     // Distributed 4-rank scalar (val, idx) argmax for 0-ULP Two-Stage HeadScreen (~3 us!)
     void distributed_argmax_scalar(int32_t rank, const float* d_my_val, const int32_t* d_my_idx,

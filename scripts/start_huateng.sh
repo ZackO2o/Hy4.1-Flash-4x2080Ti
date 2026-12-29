@@ -16,7 +16,7 @@ if [ ! -x "${BIN}" ]; then
   exit 1
 fi
 
-echo "[HuaTeng v1.5.0] Ensuring NVIDIA persistence mode..."
+echo "[HuaTeng v1.5.1] Ensuring NVIDIA persistence mode..."
 nvidia-smi -pm 1 >/dev/null 2>&1 || true
 
 EXTRA_ARGS=()
@@ -24,7 +24,7 @@ if [ -n "${UNCENSOR_PATH}" ] && [ -e "${UNCENSOR_PATH}" ]; then
   EXTRA_ARGS+=(--uncensor-pack "${UNCENSOR_PATH}")
 fi
 
-echo "[HuaTeng v1.5.0] Launching 4x RTX 2080 Ti Native C++20/CUDA SM75 Server..."
+echo "[HuaTeng v1.5.1] Launching 4x RTX 2080 Ti Native C++20/CUDA SM75 Server..."
 echo "  Model   : ${MODEL_DIR}"
 echo "  Max Seq : ${MAX_SEQ}"
 echo "  Listen  : http://0.0.0.0:${PORT}"

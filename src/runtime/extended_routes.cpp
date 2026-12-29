@@ -63,46 +63,6 @@ struct ResponsesStore {
     }
 };
 
-RequestPriority parse_priority_str(const std::string& p) {
-    if (p == "critical")   return RequestPriority::CRITICAL;
-    if (p == "worker")     return RequestPriority::WORKER;
-    if (p == "background") return RequestPriority::BACKGROUND;
-    return RequestPriority::INTERACTIVE;
-}
-
-bool parse_response_format_fsm(const std::string& body,
-                               const std::string& key,
-                               bool allow_flat_schema,
-                               std::shared_ptr<const CompiledJsonSchema>& out_fsm,
-                               std::string& out_sys_hint,
-                               std::string& out_err_msg,
-                               std::string& out_err_code) {
-    out_fsm.reset();
-    out_sys_hint.clear();
-    out_err_msg.clear();
-    out_err_code.clear();
-    size_t rfs = 0, rfe = 0;
-    if (!find_top_level_json_val(body, key, rfs, rfe) || rfs >= rfe) return true;
-    std::string rf_raw = body.substr(rfs, rfe - rfs);
-    if (rf_raw == "null") return true;
-    std::string rf_type, schema_str;
-    if (!validate_response_format_obj(rf_raw, allow_flat_schema, rf_type, schema_str, out_err_msg, out_err_code)) {
-        return false;
-    }
-    if (rf_type == "json_object") {
-        out_sys_hint = "Respond with a single valid RFC-8259 JSON object only. No markdown fences.";
-        out_fsm = std::make_shared<CompiledJsonSchema>();
-    } else if (rf_type == "vision_box_2d") {
-        out_sys_hint = "Locate all target objects and output ONLY a valid JSON object matching "
-                       "{\"boxes\":[{\"label\":\"...\",\"box_2d\":[ymin,xmin,ymax,xmax]}]} with coordinates normalized 0..1000.";
-        out_fsm = std::make_shared<CompiledJsonSchema>(CompiledJsonSchema::make_vision_box_2d());
-    } else if (rf_type == "json_schema") {
-        out_sys_hint = "Respond ONLY with a single raw JSON data object matching this JSON Schema: " + schema_str;
-        out_fsm = std::make_shared<CompiledJsonSchema>(CompiledJsonSchema::parse_from_json(schema_str));
-    }
-    return true;
-}
-
 } // namespace
 
 OpenAIServer::ExtraRouteHandler make_extended_route_handler(
@@ -378,30 +338,15 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
             const ToolParamTypes tool_param_types = extract_tool_param_types(tool_defs);
 
             std::string req_model = top_json_str(body, "model", "Hy4.1-flash-INT4");
-            bool enable_think = false;
-            int32_t think_budget = 0;
-            {
-                size_t ts = 0, te = 0;
-                if (find_top_level_json_val(body, "thinking", ts, te) && ts < te && body[ts] == '{') {
-                    std::string tobj = body.substr(ts, te - ts);
-                    if (top_json_str(tobj, "type", "") == "enabled") {
-                        enable_think = true;
-                        think_budget = std::max(0, top_json_int(tobj, "budget_tokens", 0));
-                    }
-                }
-            }
             SamplingParams rsp = default_sp;
             rsp.max_new_tokens = std::clamp(req_max, 1, Hy41Tp4Runner::kMaxOutputTokens);
             float t = top_json_float(body, "temperature", default_sp.greedy ? 0.0f : default_sp.temperature);
             rsp.temperature = std::clamp(std::isfinite(t) ? t : 0.0f, 0.0f, 4.0f);
             rsp.greedy = (rsp.temperature <= 1e-5f);
+            bool enable_think = false;
+            int32_t think_budget = 0;
+            resolve_thinking_params(body, rsp.max_new_tokens, enable_think, think_budget);
             rsp.enable_thinking = enable_think;
-            if (think_budget > 0 && rsp.max_new_tokens > 1) {
-                const int32_t reserve_ans = std::min<int32_t>(
-                    std::max<int32_t>(64, (rsp.max_new_tokens * 25) / 100),
-                    std::max<int32_t>(1, rsp.max_new_tokens / 2));
-                think_budget = std::min(think_budget, std::max<int32_t>(1, rsp.max_new_tokens - reserve_ans));
-            }
             rsp.max_thinking_tokens = think_budget;
             rsp.suppress_tool_tags = tool_defs.empty();
             rsp.priority = parse_priority_str(top_json_str(body, "priority", "interactive"));
@@ -454,21 +399,16 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
                 return true;
             }
 
-            std::string reasoning_str, content_str, clean_content;
-            split_hy41_thinking(reply, enable_think, reasoning_str, content_str);
-            const bool stopped = trim_at_stop_sequences(content_str, rsp.stop_sequences);
+            std::string reasoning_str, content_str;
             std::vector<ToolCallItem> parsed_calls;
-            bool tc_truncated = false;
-            const bool has_calls = !tool_defs.empty() && !stopped &&
-                                   parse_hy41_tool_calls(content_str, clean_content, parsed_calls,
-                                                         &tool_param_types, &tc_truncated, true);
-            if (has_calls) content_str = clean_content;
-            else if (tc_truncated || tool_defs.empty() || find_tool_tag_start(content_str, nullptr, tool_defs.empty()) != std::string::npos) {
-                content_str = strip_hy41_tool_blocks(content_str, tool_defs.empty());
-            }
+            bool stopped = false;
+            const bool has_calls = finalize_assistant_reply(
+                reply, enable_think, rsp.stop_sequences,
+                !tool_defs.empty(), tool_defs.empty(), &tool_param_types,
+                reasoning_str, content_str, parsed_calls, stopped);
 
             const std::string msg_id = "msg_ht_" + std::to_string(req_id_seq.fetch_add(1, std::memory_order_relaxed));
-            const char* stop_reason = has_calls ? "tool_use" : (stopped ? "stop_sequence" : (oc.hit_length ? "max_tokens" : "end_turn"));
+            const char* stop_reason = has_calls ? "tool_use" : (stopped ? "stop_sequence" : ((oc.hit_length || oc.hit_loop) ? "max_tokens" : "end_turn"));
             total_requests.fetch_add(1, std::memory_order_relaxed);
             total_prompt_tokens.fetch_add(static_cast<uint64_t>(std::max(0, oc.prompt_tokens)), std::memory_order_relaxed);
             total_completion_tokens.fetch_add(static_cast<uint64_t>(std::max(0, oc.completion_tokens)), std::memory_order_relaxed);
@@ -634,39 +574,9 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
             float t = top_json_float(body, "temperature", default_sp.greedy ? 0.0f : default_sp.temperature);
             rsp.temperature = std::clamp(std::isfinite(t) ? t : 0.0f, 0.0f, 4.0f);
             rsp.greedy = (rsp.temperature <= 1e-5f);
-            // Support OpenAI Responses API `reasoning: {"effort": ...}` + thinking aliases
-            std::string resp_effort = top_json_str(body, "reasoning_effort", "");
-            {
-                size_t rs = 0, re = 0;
-                if (find_top_level_json_val(body, "reasoning", rs, re) && rs < re && body[rs] == '{') {
-                    std::string r_eff = top_json_str(body.substr(rs, re - rs), "effort", "");
-                    if (!r_eff.empty()) resp_effort = r_eff;
-                }
-            }
-            int32_t resp_ethink = top_json_tristate_bool(body, "enable_thinking");
-            if (resp_ethink < 0) {
-                std::string tm = top_json_str(body, "thinking_mode", "");
-                if (tm == "on" || tm == "enabled" || tm == "true") resp_ethink = 1;
-                else if (tm == "off" || tm == "disabled" || tm == "false") resp_ethink = 0;
-            }
-            bool resp_enable_think = (resp_effort == "xhigh" || resp_effort == "high" ||
-                                      resp_effort == "medium" || resp_effort == "low" || resp_ethink == 1);
-            if (resp_effort == "none" || resp_effort == "off" || resp_effort == "no_think" || resp_ethink == 0) {
-                resp_enable_think = false;
-            }
-            int32_t resp_think_budget = std::max(0, top_json_int(body, "max_thinking_tokens", 0));
-            if (resp_think_budget <= 0) resp_think_budget = std::max(0, top_json_int(body, "thinking_budget", 0));
-            if (resp_think_budget <= 0 && resp_enable_think) {
-                if (resp_effort == "low") resp_think_budget = 512;
-                else if (resp_effort == "medium") resp_think_budget = 1280;
-                else if (resp_effort == "xhigh") resp_think_budget = 8192;
-            }
-            if (resp_think_budget > 0 && rsp.max_new_tokens > 1) {
-                const int32_t reserve_ans = std::min<int32_t>(
-                    std::max<int32_t>(64, (rsp.max_new_tokens * 25) / 100),
-                    std::max<int32_t>(1, rsp.max_new_tokens / 2));
-                resp_think_budget = std::min(resp_think_budget, std::max<int32_t>(1, rsp.max_new_tokens - reserve_ans));
-            }
+            bool resp_enable_think = false;
+            int32_t resp_think_budget = 0;
+            resolve_thinking_params(body, rsp.max_new_tokens, resp_enable_think, resp_think_budget);
             rsp.enable_thinking = resp_enable_think;
             rsp.max_thinking_tokens = resp_think_budget;
             rsp.suppress_tool_tags = resp_tool_defs.empty();
@@ -698,24 +608,19 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
                 out_body = make_openai_error_json(gst.message);
                 return true;
             }
-            std::string reasoning_str, content_str, clean_content;
-            split_hy41_thinking(reply, resp_enable_think, reasoning_str, content_str);
+            std::string reasoning_str, content_str;
             std::vector<ToolCallItem> parsed_calls;
-            bool tc_truncated = false;
-            const bool has_calls = !resp_tool_defs.empty() &&
-                                   parse_hy41_tool_calls(content_str, clean_content, parsed_calls,
-                                                         &resp_tool_param_types, &tc_truncated, true);
-            if (has_calls) {
-                content_str = clean_content;
-            } else {
-                content_str = strip_hy41_tool_blocks(content_str, true);
-            }
+            bool resp_stopped = false;
+            const bool has_calls = finalize_assistant_reply(
+                reply, resp_enable_think, rsp.stop_sequences,
+                !resp_tool_defs.empty(), true, &resp_tool_param_types,
+                reasoning_str, content_str, parsed_calls, resp_stopped);
 
             const int64_t now_ts = std::chrono::duration_cast<std::chrono::seconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count();
             const std::string rid = "resp_ht_" + std::to_string(now_ts) + "_" +
                                     std::to_string(req_id_seq.fetch_add(1, std::memory_order_relaxed));
-            const std::string rstatus = oc.hit_length ? "incomplete" : "completed";
+            const std::string rstatus = (oc.hit_length || oc.hit_loop) ? "incomplete" : "completed";
 
             msgs.push_back({"assistant", content_str, reasoning_str, "", parsed_calls});
             resp_store->put({rid, req_model, now_ts, content_str, reasoning_str, msgs, oc.prompt_tokens, oc.completion_tokens, rstatus});

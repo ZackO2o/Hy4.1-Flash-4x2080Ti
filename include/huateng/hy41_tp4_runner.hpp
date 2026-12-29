@@ -683,10 +683,6 @@ private:
                           std::vector<int32_t>& out_target_tokens,
                           const SamplingParams* sp_opt = nullptr,
                           const std::vector<int32_t>* history_opt = nullptr);
-    // M=9..129 SM75 PTX Tensor Core Block Verify + Batched 0-ULP HeadScreen (1,500-2,500+ tok/s Code-Edit!)
-    void verify_block_tc_tp4(const std::vector<int32_t>& block_tokens, int32_t start_pos,
-                             float temperature, uint64_t seed,
-                             std::vector<int32_t>& out_target_tokens);
     static constexpr int32_t kEngramSegSplitLayer = 11; // SegA=[0..10] (ei=0), SegB=[11..41+Head] (ei=1..3 overlapped!)
     void record_verify_step_on_rank(int32_t r, int32_t M,
                                     int32_t l_begin = 0, int32_t l_end = 42,
@@ -1046,11 +1042,8 @@ private:
     DflyTp4Shard dfly_[kRanks];
     Tp4SpecScratch spec_[kRanks];
     SpecMemDrafter spec_mem_;
-    static constexpr int32_t kTcVerifyMaxM = 129;
-    float*   h_spec_max_val_ = nullptr; // pinned [4 * 8]
-    int32_t* h_spec_max_idx_ = nullptr; // pinned [4 * 8]
-    float*   h_tc_max_val_   = nullptr; // pinned [4 * 129] TC Verify
-    int32_t* h_tc_max_idx_   = nullptr; // pinned [4 * 129] TC Verify
+    float*   h_spec_max_val_ = nullptr; // pinned [4 * 32]
+    int32_t* h_spec_max_idx_ = nullptr; // pinned [4 * 32]
     float*   h_dfly_conf_    = nullptr; // pinned [8] confidence probabilities
     int32_t  spec_num_draft_ = 7;       // Up to 7 draft tokens (adaptive controller selects optimal K!)
     int32_t  dfly_fuse_mode_ = 2;       // 2 = LC[hidden_norm(h), embed_norm(e)] pre-norm (highest acceptance!)

@@ -34,7 +34,11 @@ int32_t TokenSampler::sample(std::vector<float>& logits,
             if (120029 < V) logits[120029] = -1e9f;
             if (120030 < V) logits[120030] = -1e9f;
         }
-        static const int32_t kDriftTids[12] = {5663, 1528, 4722, 66074, 3020, 3937, 6881, 24102, 8117, 29180, 3989, 2001};
+        static const int32_t kDriftTids[16] = {
+            5663, 1528, 4722, 66074, 3020, 3937, 93705,
+            6881, 24102, 8117, 29180, 46073,
+            3989, 2001, 13113, 21106
+        };
         for (int32_t dt : kDriftTids) {
             if (dt < V && is_drifted_tool_drift_token(dt, hptr, hsz)) logits[dt] = -1e9f;
         }

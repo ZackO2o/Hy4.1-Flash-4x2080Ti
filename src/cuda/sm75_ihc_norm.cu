@@ -65,28 +65,6 @@ __global__ void ihc_pre_mix_kernel(
 }
 
 // Single-pass iHC 4-stream post-update (reads all 4 streams into registers once -> halves VRAM traffic!)
-__global__ void ihc_post_update_kernel(
-    float* __restrict__ streams_4xD,
-    const float* __restrict__ h_res_4x4,
-    const float* __restrict__ h_post_4,
-    const float* __restrict__ branch_out_D,
-    int32_t D) {
-    const int d = blockIdx.x * blockDim.x + threadIdx.x;
-    if (d >= D) return;
-
-    const float s0 = streams_4xD[0 * D + d];
-    const float s1 = streams_4xD[1 * D + d];
-    const float s2 = streams_4xD[2 * D + d];
-    const float s3 = streams_4xD[3 * D + d];
-    const float b  = branch_out_D[d];
-
-    #pragma unroll
-    for (int row = 0; row < 4; ++row) {
-        const float* hr = h_res_4x4 + row * 4;
-        float nxt = hr[0] * s0 + hr[1] * s1 + hr[2] * s2 + hr[3] * s3 + h_post_4[row] * b;
-        streams_4xD[row * D + d] = nxt;
-    }
-}
 
 // Hy4.1-flash Parallel 16-Warp Top-16 Sigmoid + Expert Bias Router (512 threads, ~2.5 us vs 74 us!)
 __global__ void __launch_bounds__(512) sigmoid_topk_router_kernel(
@@ -173,13 +151,6 @@ void launch_ihc_pre_mix(
     ihc_pre_mix_kernel<<<blocks, 256, 0, stream>>>(streams_4xD, h_pre_4, out_D, D);
 }
 
-void launch_ihc_post_update(
-    float* streams_4xD, const float* h_res_4x4, const float* h_post_4,
-    const float* branch_out_D, int32_t D, cudaStream_t stream) {
-    int blocks = (D + 255) / 256;
-    ihc_post_update_kernel<<<blocks, 256, 0, stream>>>(
-        streams_4xD, h_res_4x4, h_post_4, branch_out_D, D);
-}
 
 void launch_sigmoid_topk_router(
     const float* logits, const float* expert_bias,

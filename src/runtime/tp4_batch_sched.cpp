@@ -734,7 +734,7 @@ Status Hy41Tp4Runner::generate_batch_hetero(const std::vector<std::string>& prom
                 gen[b].push_back(cur_tok[b]);
                 hist[b].push_back(cur_tok[b]);
                 ++total_gen_tokens;
-                if (bsp.loop_guard && !bsp.enable_thinking && detect_repetition_loop(gen[b], false)) {
+                if (bsp.loop_guard && !bsp.enable_thinking && detect_repetition_loop(gen[b], false, 0, &tokenizer_)) {
                     finished[b] = true;
                     continue;
                 }
@@ -814,7 +814,7 @@ Status Hy41Tp4Runner::generate_batch_hetero(const std::vector<std::string>& prom
                         ++total_gen_tokens;
                         ++batch_spec_accepted;
                         ++cur_pos[b];
-                        if (bsp.loop_guard && !bsp.enable_thinking && detect_repetition_loop(gen[b], false)) {
+                        if (bsp.loop_guard && !bsp.enable_thinking && detect_repetition_loop(gen[b], false, 0, &tokenizer_)) {
                             finished[b] = true;
                         }
                         cur_tok[b]  = t1;

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(HuaTeng VERSION 1.5.0 LANGUAGES CXX CUDA)
+project(HuaTeng VERSION 1.5.1 LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -54,7 +54,6 @@ add_library(huateng_core STATIC
     src/cpu/numa_worker_pool.cpp
     src/cuda/sm75_dequant_gemv.cu
     src/cuda/sm75_ihc_norm.cu
-    src/cuda/sm75_mla_swa_attn.cu
     src/cuda/sm75_mailbox_sync.cu
     src/cuda/sm75_adapter.cu
     src/cuda/sm75_ops_extra.cu

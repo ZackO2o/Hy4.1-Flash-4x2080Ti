@@ -16,13 +16,9 @@ namespace cuda_ops {
 
 static constexpr int32_t HT_SPEC_MAX_M = 32;
 
-// Fast per-token FP16/FP32 -> INT8 quantization for M <= 8 (< 1.5 us!)
+// Fast per-token FP16 -> INT8 quantization for M <= 8 (< 1.5 us!)
 void launch_quant_fp16_to_i8_smallM(
     const half* X_fp16_MK, int8_t* X_i8_MK, float* X_sc_M,
-    int32_t M, int32_t K, cudaStream_t stream);
-
-void launch_quant_fp32_to_i8_smallM(
-    const float* X_fp32_MK, int8_t* X_i8_MK, float* X_sc_M,
     int32_t M, int32_t K, cudaStream_t stream);
 
 // SM75 Hardware __dp4a Small-Batch (M <= 8) Cert-INT8 GEMM (480-576 GB/s sustained!)
@@ -54,46 +50,12 @@ void launch_sm75_cert_int8_gemm_smallM(
     int32_t M, int32_t N, int32_t K,
     int32_t mode, bool accumulate, cudaStream_t stream);
 
-// Register-tiled Small-Batch (M <= 8) Cert-INT8 GEMM taking FP32 input X (for fused 1-AllReduce routed_up!)
-void launch_sm75_cert_int8_fp32x_gemm_smallM(
-    const int8_t* W_i8, const float* row_scales,
-    const float* X_fp32_MK, float* Y_fp32_MN,
-    int32_t M, int32_t N, int32_t K,
-    bool accumulate, cudaStream_t stream);
-
-// Register-tiled Small-Batch (M <= 8) Fused FP16 Gate+Up+ClampedSwiGLU & Down
-void launch_sm75_fp16_gate_up_swiglu_smallM(
-    const half* W_gate, const half* W_up, const half* X_fp16_MK, half* mid_MN,
-    int32_t M, int32_t N, int32_t K, float swiglu_limit, cudaStream_t stream);
-
-void launch_sm75_fp16_gemm_smallM(
-    const half* W_fp16, const half* X_fp16_MK, float* Y_fp32_MN,
-    int32_t M, int32_t N, int32_t K, bool accumulate, cudaStream_t stream);
-
 // Register-tiled Small-Batch (M <= 8) Cert-INT8 Fused Gate+Up+ClampedSwiGLU (for DFly2.1 5-layer Dense MLP!)
 void launch_sm75_cert_int8_gate_up_swiglu_smallM(
     const int8_t* W_gate_i8, const float* S_gate,
     const int8_t* W_up_i8,   const float* S_up,
     const half* X_fp16_MK, half* mid_MN,
     int32_t M, int32_t N, int32_t K, float swiglu_limit, cudaStream_t stream);
-
-// Small-Batch (M <= 8) Causal Absorbed Latent-MLA Verify Attention (100%-SM-saturated 3-step!)
-//   Optionally attends to target kv_pool[0..prefix_len-1] + draft_kv_tail[0..M-1] (for DFly2.1!)
-void launch_sm75_mla_verify_smallM(
-    const half* q_all_MH256,
-    const int8_t* w_knope_T_i8_H512x192,
-    const float*  w_knope_T_sc_H512,
-    const int8_t* w_v_i8_H256x512,
-    const float*  w_v_sc_H256,
-    const half* kv_pool_576,
-    const half* draft_kv_tail_M576, // nullptr for target verify; non-null for DFly2.1!
-    const float* sink_param_H,
-    float* q_lat_MH512_scratch,
-    float* c_out_MH512_scratch,
-    half* out_all_MH256,
-    int32_t M, int32_t H_loc,
-    int32_t start_pos, int32_t max_tokens, bool is_swa, int32_t swa_window,
-    float scale, cudaStream_t stream);
 
 // Indirect-pos versions (100% Static CUDA Graph capturable! Optional tree pos/mask + rope_delta + hot_kv_i8!)
 void launch_batched_kv_norm_mrope_store_indirect(
@@ -125,18 +87,12 @@ void launch_compact_tree_kv_path(
     int32_t num_layers, int32_t start_pos, const int32_t* d_path_slots, int32_t path_len,
     cudaStream_t stream, int32_t hot_kv_i8 = 0);
 
-// Fast single/pair-CTA Top-4 local logit extractor (<12 us) + optional exact local sum_exp!
+// Fast single-CTA Top-4 local logit extractor (<12 us) + optional exact local sum_exp!
 void launch_local_topk4_single(
     const float* local_logits_V, int32_t local_vocab, int32_t vocab_offset,
     int32_t abs_pos, float temperature, uint64_t seed,
     float* out_val4, int32_t* out_idx4, cudaStream_t stream,
     float* out_sum_exp_opt = nullptr);
-
-void launch_local_topk4_pair(
-    const float* local_logits_2V, int32_t local_vocab, int32_t vocab_offset,
-    int32_t abs_pos, float temperature, uint64_t seed,
-    float* out_val2x4, int32_t* out_idx2x4, cudaStream_t stream,
-    float* out_sum_exp2_opt = nullptr);
 
 // Continuous Batching Multi-Seq (B = 1..16 independent sequences with per-seq pos & Dual-Tier Exact FP16 KV!)
 //   - When d_slot_in_uva_B != nullptr && d_slot_in_uva_B[b] != 0 && !is_swa: reads/writes NUMA-pinned UVA pool
@@ -211,13 +167,6 @@ void launch_batched_ihc_pre_rmsnorm_fast(
     const float* rms_w_D, float* out_h_post_M4, half* out_normed_MD, float* scratch_partials,
     int32_t M, int32_t D, float hc_eps, float rms_eps, cudaStream_t stream);
 
-// Fused iHC Pre + RMSNorm + Group-128 INT8 Quant (eliminates 84 quant launches/token!)
-void launch_batched_ihc_pre_rmsnorm_quant_fast(
-    const float* streams_M4D, const float* hc_fn_8x4D, const float* hc_base_8, const float* hc_scale_2,
-    const float* rms_w_D, float* out_h_post_M4, half* out_normed_MD_opt,
-    int8_t* out_x_i8_MD, float* out_x_sc_MG, float* scratch_partials,
-    int32_t M, int32_t D, float hc_eps, float rms_eps, cudaStream_t stream);
-
 // 1: FP16 hc_fn (halves 33.03 MB -> 16.52 MB!) + 32-CTA SplitK=32 (2x SM occupancy across 84 calls/step!)
 void launch_batched_ihc_pre_rmsnorm_quant_fast_f16(
     const float* streams_M4D, const half* hc_fn_f16_8x4D, const float* hc_base_8, const float* hc_scale_2,
@@ -251,12 +200,6 @@ void launch_sm75_dp4a_moe_pre_fused_smallM(
     float swiglu_limit, cudaStream_t stream,
     int32_t rtr_col0 = 0, int32_t rtr_full = 0, int32_t rdn_col0 = 0, int32_t rdn_full = 0);
 
-// Fused Dual Group-128 Quant for mlp_mid (FP16, K1=384) + latent_partial (FP32, K2=1536) (-41 launches!)
-void launch_quant_dual_fp16_fp32_to_i8_smallM(
-    const half*  A_fp16, int8_t* A_i8, float* A_sc, int32_t K1,
-    const float* B_fp32, int8_t* B_i8, float* B_sc, int32_t K2,
-    int32_t M, cudaStream_t stream);
-
 // Fused Shared_Down + Half/Full Routed_Up Group-128 __dp4a/TC GEMM -> branch_out_fp32
 //   When rup_row_cnt > 0: only rows [rup_row0 .. rup_row0 + rup_row_cnt) accumulate W_rup (2-way NVLink split!)
 //   When unc_alpha_M2 != nullptr: fuses exact linear FFN Rank-2 Uncensor (-37 kernels & -37 HBM passes!)
@@ -283,21 +226,9 @@ void launch_sm75_rank2_subspace_project_fp32(
     int32_t M, int32_t D, const int32_t* d_enabled, cudaStream_t stream,
     const uint8_t* d_row_mask_opt = nullptr);
 
-void launch_sm75_rank2_subspace_project_fp16(
-    half* Y_fp16_MD, const float* U_2D, const float* V_2D, float scale,
-    int32_t M, int32_t D, const int32_t* d_enabled, cudaStream_t stream,
-    const uint8_t* d_row_mask_opt = nullptr);
-
 void launch_sm75_rank2_subspace_dual_merge_fp32(
     float* Y_sdn_fp32_MD, const float* Y_rup_fp32_MD,
     const float* U_2D, const float* V_2D, float s_mlp, float s_rup,
-    int32_t rup_row0, int32_t rup_row_cnt,
-    int32_t M, int32_t D, const int32_t* d_enabled, cudaStream_t stream,
-    const uint8_t* d_row_mask_opt = nullptr);
-
-void launch_sm75_rank2_subspace_rup_merge_fp16(
-    half* Y_dst_fp16_MD, const half* Y_rup_fp16_MD,
-    const float* U_2D, const float* V_2D, float s_rup,
     int32_t rup_row0, int32_t rup_row_cnt,
     int32_t M, int32_t D, const int32_t* d_enabled, cudaStream_t stream,
     const uint8_t* d_row_mask_opt = nullptr);
@@ -337,18 +268,6 @@ void launch_sm75_dfly_rescore_top32(
     const int8_t* W_i8_opt, const float* S_i8_opt,
     const half* W_fp16_opt,
     int32_t M, int32_t V_loc, int32_t D, cudaStream_t stream);
-
-// Arbitrary-M (M <= 129) Batched 0-ULP HeadScreen for M=16..128 Tensor Core Verify!
-//   Uses scratch buffers (x_packed_M24x32, x_sc_M24, x_sum8_M24) sized for M tokens!
-void launch_sm75_headscreen_0ulp_batched(
-    const uint32_t* W_lm_i4, const half* S_lm_i4,
-    const half* W_lm_fp16,
-    const half* X_normed_fp16_MD,
-    float* local_logits_MV,
-    int32_t* x_g128_packed_M24x32, float* x_g128_sc_M24, int32_t* x_g128_sum8_M24,
-    int32_t M, int32_t local_vocab, int32_t vocab_offset, int32_t D,
-    const int32_t* d_start_pos, const float* d_temperature, const uint64_t* d_seed,
-    float* out_max_val_M, int32_t* out_max_idx_M, cudaStream_t stream);
 
 void launch_sm75_tp4_moe_verify_smallM(
     const uint8_t* vram_slab_base, size_t bytes_per_shard, int32_t layer_slot_offset,
@@ -401,45 +320,6 @@ void launch_sm75_w4a8_gemm_smallM(
     SpecMoeWorkspace& ws,
     int32_t M, int32_t N, int32_t K, cudaStream_t stream);
 
-void launch_sm75_w4a8_gemv_add_scaled_m1(
-    const uint32_t* W_i4, const half* S_i4,
-    const half* X_fp16_K, float* Y_fp32, const float* Y_base_opt,
-    SpecMoeWorkspace& ws,
-    int32_t N, int32_t K, float alpha, cudaStream_t stream);
-
-void launch_sm75_w4a8_gemv_add_scaled_m2(
-    const uint32_t* W_i4, const half* S_i4,
-    const half* X_fp16_2xK, float* Y0_fp32, float* Y1_fp32, const float* Y_base,
-    SpecMoeWorkspace& ws,
-    int32_t N, int32_t K, float alpha, cudaStream_t stream);
-
-// DFly2.1 Logit Correction concat: [embed_norm(e), hidden_norm(h)] (or swapped) -> concat[6144] FP16
-void launch_dfly_lc_concat(
-    const half* embed_table, int32_t prev_tok, const float* dfly_h_D, const half* dfly_normed_D,
-    const float* embed_norm_w, const float* hidden_norm_w,
-    half* out_concat_6144, int32_t D, float rms_eps, bool swap_eh, bool use_normed_h, cudaStream_t stream);
-
-// Batched M=2 LC concat (shares single dfly_h_D/dfly_normed_D across 2 sibling tokens!)
-void launch_dfly_lc_concat_pair(
-    const half* embed_table, int32_t prev_tok0, int32_t prev_tok1,
-    const float* dfly_h_D, const half* dfly_normed_D,
-    const float* embed_norm_w, const float* hidden_norm_w,
-    half* out_concat_2x6144, int32_t D, float rms_eps, bool swap_eh, bool use_normed_h, cudaStream_t stream);
-
-// Cert-INT8 GEMV with scaled accumulate:
-//   If Y_base_opt == nullptr: Y_fp32[row] += alpha * dot
-//   If Y_base_opt != nullptr: Y_fp32[row]  = Y_base_opt[row] + alpha * dot (non-destructive for tree branches!)
-void launch_sm75_cert_int8_gemv_add_scaled(
-    const int8_t* W_i8, const float* row_scales, const half* X_fp16, float* Y_fp32,
-    int32_t N, int32_t K, float alpha, cudaStream_t stream,
-    const float* Y_base_opt = nullptr);
-
-// Batched M=2 Cert-INT8 GEMV (reads W_i8 ONCE for 2 sibling LC vectors -> 2x faster LC Out!)
-void launch_sm75_cert_int8_gemv_add_scaled_m2(
-    const int8_t* W_i8, const float* row_scales, const half* X_fp16_2xK,
-    float* Y0_fp32, float* Y1_fp32, const float* Y_base,
-    int32_t N, int32_t K, float alpha, cudaStream_t stream);
-
 // Indirect-pos Stateless Counter-Based Gumbel-Max / Greedy Argmax (100% Static CUDA Graph safe!)
 void launch_local_gumbel_argmax_batched_indirect(
     const float* local_logits_MV, int32_t M, int32_t local_vocab, int32_t vocab_offset,
@@ -447,37 +327,12 @@ void launch_local_gumbel_argmax_batched_indirect(
     float* out_max_val_M, int32_t* out_max_idx_M, cudaStream_t stream,
     const int32_t* d_hot_id_map_opt = nullptr);
 
-// DFly2.1 KV Norm + Interleaved RoPE (at abs_pos = start_pos + m) -> writes draft_kv_tail_M576[m]
-void launch_dfly_kv_norm_mrope_tail(
-    const float* kv_a_M576, const float* kv_a_norm_w, half* q_buf_MH256,
-    int32_t M, int32_t num_q_heads, half* draft_kv_tail_M576,
-    int32_t start_pos, float rope_theta, float rms_eps, cudaStream_t stream);
-
 // Indirect-pos version for Static CUDA Graph capture of DFly2.1 Stage 1!
 void launch_dfly_kv_norm_mrope_tail_indirect(
     const float* kv_a_M576, const float* kv_a_norm_w, half* q_buf_MH256,
     int32_t M, int32_t num_q_heads, half* draft_kv_tail_M576,
     const int32_t* d_start_pos, float rope_theta, float rms_eps, cudaStream_t stream,
     const int32_t* d_rope_delta = nullptr);
-
-// Trained DFly2.1 confidence_head ([1, 3200] = [h_3072, lc_down_128] + bias) -> sigmoid prob!
-void launch_dfly_confidence_head(
-    const float* dfly_h_D, const half* dfly_normed_D, const float* lc_down_128,
-    const float* conf_w_3200, float conf_bias, bool use_normed_h,
-    float* out_prob, int32_t D, int32_t lc_rank, cudaStream_t stream);
-
-// Simple residual add + RMSNorm FP32->FP16 for DFly2.1 (dfly_enable_ihc = false!)
-void launch_batched_residual_add(
-    float* h_MD, const float* branch_MD, const float* post_norm_w_opt,
-    int32_t M, int32_t D, float rms_eps, cudaStream_t stream);
-
-// Stateless Counter-Based Gumbel-Max / Greedy Argmax per token on local vocab shard!
-//   If temperature <= 0.0f: exact greedy argmax!
-//   If temperature >  0.0f: exact Gumbel-Max using SplitMix64(seed, abs_pos, global_vocab_id)!
-void launch_local_gumbel_argmax_batched(
-    const float* local_logits_MV, int32_t M, int32_t local_vocab, int32_t vocab_offset,
-    int32_t start_pos, float temperature, uint64_t seed,
-    float* out_max_val_M, int32_t* out_max_idx_M, cudaStream_t stream);
 
 // Indirect Device-Arg Static CUDA Graph Launchers for Zero-Host-Overhead DFly2.1 LC & Top-4!
 void launch_dfly_lc_concat_indirect(

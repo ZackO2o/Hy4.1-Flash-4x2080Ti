@@ -1,4 +1,5 @@
 #include "huateng/openai_protocol.hpp"
+#include "huateng/json_fsm.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -2561,6 +2562,155 @@ void parse_anthropic_request(const std::string& body,
         }
         for (auto& tr : extra_tool_results) out_msgs.push_back(std::move(tr));
     }
+}
+
+RequestPriority parse_priority_str(const std::string& p) {
+    if (p == "critical")   return RequestPriority::CRITICAL;
+    if (p == "worker")     return RequestPriority::WORKER;
+    if (p == "background") return RequestPriority::BACKGROUND;
+    return RequestPriority::INTERACTIVE;
+}
+
+bool parse_response_format_fsm(const std::string& body,
+                               const std::string& key,
+                               bool allow_flat_schema,
+                               std::shared_ptr<const CompiledJsonSchema>& out_fsm,
+                               std::string& out_sys_hint,
+                               std::string& out_err_msg,
+                               std::string& out_err_code,
+                               const TopLevelJsonIndex* idx_opt) {
+    out_fsm.reset();
+    out_sys_hint.clear();
+    out_err_msg.clear();
+    out_err_code.clear();
+    size_t rfs = 0, rfe = 0;
+    const bool found = idx_opt ? idx_opt->find(key, rfs, rfe) : find_top_level_json_val(body, key, rfs, rfe);
+    if (!found || rfs >= rfe) return true;
+    std::string rf_raw = body.substr(rfs, rfe - rfs);
+    if (rf_raw == "null") return true;
+    std::string rf_type, schema_str;
+    if (!validate_response_format_obj(rf_raw, allow_flat_schema, rf_type, schema_str, out_err_msg, out_err_code)) {
+        return false;
+    }
+    if (rf_type == "json_object") {
+        out_sys_hint = "Respond with a single valid RFC-8259 JSON object only. Do not include markdown code fences or explanatory prose.";
+        out_fsm = std::make_shared<CompiledJsonSchema>();
+    } else if (rf_type == "vision_box_2d") {
+        out_sys_hint = "Locate target objects and respond ONLY with a valid JSON object matching "
+                       "{\"boxes\":[{\"label\":\"...\",\"box_2d\":[ymin,xmin,ymax,xmax]}]} with coordinates normalized 0..1000.";
+        out_fsm = std::make_shared<CompiledJsonSchema>(CompiledJsonSchema::make_vision_box_2d());
+    } else if (rf_type == "json_schema") {
+        out_sys_hint = "Respond ONLY with a single raw JSON data object (NOT the schema definition itself, no markdown code fences) whose fields match this JSON Schema: " + schema_str;
+        out_fsm = std::make_shared<CompiledJsonSchema>(CompiledJsonSchema::parse_from_json(schema_str));
+    }
+    return true;
+}
+
+void resolve_thinking_params(const std::string& body,
+                             int32_t max_new_tokens,
+                             bool& out_enable_thinking,
+                             int32_t& out_think_budget,
+                             const TopLevelJsonIndex* idx_opt) {
+    auto get_str = [&](const std::string& k) -> std::string {
+        return idx_opt ? idx_opt->str(k, "") : top_json_str(body, k, "");
+    };
+    auto get_i32 = [&](const std::string& k) -> int32_t {
+        return idx_opt ? idx_opt->i32(k, 0) : top_json_int(body, k, 0);
+    };
+    auto get_tri = [&](const std::string& k) -> int32_t {
+        return idx_opt ? idx_opt->tristate_bool(k) : top_json_tristate_bool(body, k);
+    };
+    auto find_k = [&](const std::string& k, size_t& s, size_t& e) -> bool {
+        return idx_opt ? idx_opt->find(k, s, e) : find_top_level_json_val(body, k, s, e);
+    };
+
+    std::string effort = get_str("reasoning_effort");
+    {
+        size_t rs = 0, re = 0;
+        if (find_k("reasoning", rs, re) && rs < re && body[rs] == '{') {
+            std::string r_eff = top_json_str(body.substr(rs, re - rs), "effort", "");
+            if (!r_eff.empty()) effort = std::move(r_eff);
+        }
+    }
+    int32_t ethink = get_tri("enable_thinking");
+    if (ethink < 0) {
+        size_t ctks = 0, ctke = 0;
+        if (find_k("chat_template_kwargs", ctks, ctke) && ctks < ctke && body[ctks] == '{') {
+            std::string ctk_obj = body.substr(ctks, ctke - ctks);
+            ethink = top_json_tristate_bool(ctk_obj, "enable_thinking");
+            if (ethink < 0) ethink = top_json_tristate_bool(ctk_obj, "thinking");
+        }
+    }
+    if (ethink < 0) {
+        std::string tmode = get_str("thinking_mode");
+        if (tmode == "on" || tmode == "enabled" || tmode == "true") ethink = 1;
+        else if (tmode == "off" || tmode == "disabled" || tmode == "false") ethink = 0;
+    }
+    int32_t think_obj_budget = 0;
+    {
+        size_t ts = 0, te = 0;
+        if (find_k("thinking", ts, te) && ts < te) {
+            if (body[ts] == '{') {
+                std::string tobj = body.substr(ts, te - ts);
+                std::string ttype = top_json_str(tobj, "type", "");
+                if (ttype == "enabled") ethink = 1;
+                else if (ttype == "disabled") ethink = 0;
+                think_obj_budget = std::max(0, top_json_int(tobj, "budget_tokens", 0));
+            } else if (body.compare(ts, 4, "true") == 0) {
+                ethink = 1;
+            } else if (body.compare(ts, 5, "false") == 0) {
+                ethink = 0;
+            }
+        }
+    }
+    bool en = (effort == "xhigh" || effort == "high" || effort == "medium" || effort == "low" || ethink == 1);
+    if (effort == "no_think" || effort == "none" || effort == "off" || ethink == 0) en = false;
+
+    int32_t budget = std::max(0, get_i32("max_thinking_tokens"));
+    if (budget <= 0) budget = std::max(0, get_i32("thinking_budget"));
+    if (budget <= 0) budget = think_obj_budget;
+    if (budget <= 0 && en) {
+        if (effort == "low")         budget = 512;
+        else if (effort == "medium") budget = 1280;
+        else if (effort == "xhigh")  budget = 8192;
+    }
+    if (budget > 0 && max_new_tokens > 1) {
+        const int32_t reserve_ans = std::min<int32_t>(
+            std::max<int32_t>(64, (max_new_tokens * 25) / 100),
+            std::max<int32_t>(1, max_new_tokens / 2));
+        budget = std::min(budget, std::max<int32_t>(1, max_new_tokens - reserve_ans));
+    } else if (max_new_tokens <= 1) {
+        budget = 0;
+    }
+    out_enable_thinking = en;
+    out_think_budget = budget;
+}
+
+bool finalize_assistant_reply(const std::string& raw_reply,
+                              bool enable_thinking,
+                              const std::vector<std::string>& stop_sequences,
+                              bool has_tools,
+                              bool suppress_tool_tags,
+                              const ToolParamTypes* param_types,
+                              std::string& out_reasoning,
+                              std::string& out_content,
+                              std::vector<ToolCallItem>& out_calls,
+                              bool& out_stopped) {
+    out_calls.clear();
+    split_hy41_thinking(raw_reply, enable_thinking, out_reasoning, out_content);
+    out_stopped = trim_at_stop_sequences(out_content, stop_sequences);
+    std::string clean_content;
+    bool tc_truncated = false;
+    const bool has_calls = has_tools && !out_stopped &&
+                           parse_hy41_tool_calls(out_content, clean_content, out_calls,
+                                                 param_types, &tc_truncated, true);
+    if (has_calls) {
+        out_content = std::move(clean_content);
+    } else if (tc_truncated || suppress_tool_tags ||
+               find_tool_tag_start(out_content, nullptr, true) != std::string::npos) {
+        out_content = strip_hy41_tool_blocks(out_content, true);
+    }
+    return has_calls;
 }
 
 } // namespace protocol

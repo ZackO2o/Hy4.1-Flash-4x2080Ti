@@ -192,112 +192,6 @@ __global__ void batched_embed_to_ihc4_kernel(
 }
 
 // 1 CTA per token m: computes iHC dynamic_coeff + pre_mix + RMSNorm -> normed_fp16[m, D]
-__global__ void __launch_bounds__(256) batched_ihc_pre_rmsnorm_kernel(
-    const float* __restrict__ streams_M4D,
-    const float* __restrict__ hc_fn_8x4D,
-    const float* __restrict__ hc_base_8,
-    const float* __restrict__ hc_scale_2,
-    const float* __restrict__ rms_weight,
-    float* __restrict__ out_h_post_M4,
-    half* __restrict__ out_normed_MD,
-    int32_t M,
-    int32_t D,
-    float hc_eps,
-    float rms_eps) {
-    const int m = blockIdx.x;
-    if (m >= M) return;
-
-    __shared__ float s_red[32];
-    __shared__ float s_hpre[4];
-    __shared__ alignas(16) float s_mix[3072];
-
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    const int total = 4 * D;
-    const int total4 = total >> 2;
-
-    const float* st_m = streams_M4D + static_cast<size_t>(m) * total;
-    const float4* st4 = reinterpret_cast<const float4*>(st_m);
-
-    float sq = 0.0f;
-    for (int i = tid; i < total4; i += blockDim.x) {
-        float4 v = st4[i];
-        sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sq))));
-    }
-    sq = warp_sum(sq);
-    if (lane == 0) s_red[warp] = sq;
-    __syncthreads();
-    if (warp == 0) {
-        float t = (lane < 8) ? s_red[lane] : 0.0f;
-        t = warp_sum(t);
-        if (lane == 0) s_red[0] = rsqrtf(t / static_cast<float>(total) + hc_eps);
-    }
-    __syncthreads();
-    const float inv_hc = s_red[0];
-
-    // 8 warps compute 8 rows of hc_fn in parallel with float4
-    const float4* fn4 = reinterpret_cast<const float4*>(hc_fn_8x4D + static_cast<size_t>(warp) * total);
-    float dot = 0.0f;
-    for (int i = lane; i < total4; i += 32) {
-        float4 f = __ldg(&fn4[i]);
-        float4 s = st4[i];
-        dot = fmaf(f.x, s.x, fmaf(f.y, s.y, fmaf(f.z, s.z, fmaf(f.w, s.w, dot))));
-    }
-    dot = warp_sum(dot);
-    if (lane == 0) {
-        float t = dot * inv_hc;
-        if (warp < 4) {
-            s_hpre[warp] = 1.0f / (1.0f + __expf(-(t * hc_scale_2[0] + hc_base_8[warp])));
-        } else {
-            out_h_post_M4[m * 4 + (warp - 4)] = 2.0f / (1.0f + __expf(-(t * hc_scale_2[1] + hc_base_8[warp])));
-        }
-    }
-    __syncthreads();
-
-    const float h0 = s_hpre[0], h1 = s_hpre[1], h2 = s_hpre[2], h3 = s_hpre[3];
-    const int D4 = D >> 2;
-    const float4* s0 = reinterpret_cast<const float4*>(st_m + 0 * D);
-    const float4* s1 = reinterpret_cast<const float4*>(st_m + 1 * D);
-    const float4* s2 = reinterpret_cast<const float4*>(st_m + 2 * D);
-    const float4* s3 = reinterpret_cast<const float4*>(st_m + 3 * D);
-    float4* mix4 = reinterpret_cast<float4*>(s_mix);
-
-    float msq = 0.0f;
-    for (int i = tid; i < D4; i += blockDim.x) {
-        float4 a = s0[i], b = s1[i], c = s2[i], d = s3[i];
-        float4 mv = make_float4(
-            h0 * a.x + h1 * b.x + h2 * c.x + h3 * d.x,
-            h0 * a.y + h1 * b.y + h2 * c.y + h3 * d.y,
-            h0 * a.z + h1 * b.z + h2 * c.z + h3 * d.z,
-            h0 * a.w + h1 * b.w + h2 * c.w + h3 * d.w);
-        mix4[i] = mv;
-        msq = fmaf(mv.x, mv.x, fmaf(mv.y, mv.y, fmaf(mv.z, mv.z, fmaf(mv.w, mv.w, msq))));
-    }
-    msq = warp_sum(msq);
-    if (lane == 0) s_red[warp] = msq;
-    __syncthreads();
-    if (warp == 0) {
-        float t = (lane < 8) ? s_red[lane] : 0.0f;
-        t = warp_sum(t);
-        if (lane == 0) s_red[0] = rsqrtf(t / static_cast<float>(D) + rms_eps);
-    }
-    __syncthreads();
-    const float inv_rms = s_red[0];
-
-    const float4* w4 = reinterpret_cast<const float4*>(rms_weight);
-    uint2* out4 = reinterpret_cast<uint2*>(out_normed_MD + static_cast<size_t>(m) * D);
-    for (int i = tid; i < D4; i += blockDim.x) {
-        float4 mv = mix4[i];
-        float4 wv = __ldg(&w4[i]);
-        half2 h01 = __floats2half2_rn(mv.x * inv_rms * wv.x, mv.y * inv_rms * wv.y);
-        half2 h23 = __floats2half2_rn(mv.z * inv_rms * wv.z, mv.w * inv_rms * wv.w);
-        uint2 pack;
-        pack.x = *reinterpret_cast<const uint32_t*>(&h01);
-        pack.y = *reinterpret_cast<const uint32_t*>(&h23);
-        out4[i] = pack;
-    }
-}
 
 // Single-Pass Parallel 8-Token sChunk Fused [PostAdd + hc_fn Dot] + Pre-Mix + RMSNorm + INT8 Quant!
 //   - Reads streams_M4D ONCE for BOTH PostAdd & hc_fn dot via 8 KB SMEM sChunk[8][4][16] (eliminates 8.36 GB HBM!)
@@ -997,42 +891,6 @@ __global__ void __launch_bounds__(256) quant_fp16_to_int8_per_token_kernel(
     }
 }
 
-__global__ void __launch_bounds__(256) quant_fp32_to_int8_per_token_kernel(
-    const float* __restrict__ x_fp32, int8_t* __restrict__ x_i8, float* __restrict__ x_scales,
-    int32_t M, int32_t K) {
-    const int m = blockIdx.x;
-    if (m >= M) return;
-    __shared__ float s_max[32];
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    const int K4 = K >> 2;
-    const float4* src4 = reinterpret_cast<const float4*>(x_fp32 + static_cast<size_t>(m) * K);
-    uint32_t* dst4 = reinterpret_cast<uint32_t*>(x_i8 + static_cast<size_t>(m) * K);
-
-    float mx = 1e-8f;
-    for (int i = tid; i < K4; i += blockDim.x) {
-        float4 v = src4[i];
-        mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
-    }
-    mx = warp_max(mx);
-    if (lane == 0) s_max[warp] = mx;
-    __syncthreads();
-    if (warp == 0) {
-        float t = (lane < 8) ? s_max[lane] : 1e-8f;
-        t = warp_max(t);
-        if (lane == 0) { s_max[0] = t / 127.0f; x_scales[m] = t / 127.0f; }
-    }
-    __syncthreads();
-    const float inv = 1.0f / s_max[0];
-    for (int i = tid; i < K4; i += blockDim.x) {
-        float4 v = src4[i];
-        dst4[i] = (static_cast<uint32_t>(max(-127, min(127, __float2int_rn(v.x * inv))) & 0xFF)) |
-                  (static_cast<uint32_t>(max(-127, min(127, __float2int_rn(v.y * inv))) & 0xFF) << 8) |
-                  (static_cast<uint32_t>(max(-127, min(127, __float2int_rn(v.z * inv))) & 0xFF) << 16) |
-                  (static_cast<uint32_t>(max(-127, min(127, __float2int_rn(v.w * inv))) & 0xFF) << 24);
-    }
-}
 
 // 1 warp per (token m, group g) -> 128 elements quantized in 1 warp!
 __global__ void __launch_bounds__(128) quant_fp32_to_int8_g128_kernel(
@@ -1665,129 +1523,6 @@ __global__ void __launch_bounds__(384, 2) sm75_w8a8_shared_gate_up_swiglu_quant_
 //    - Uses 543 TFLOPS FP16-accum inside each K=128 block, outer-accumulates into FP32!
 //    - Mode 0: FP32 out; Mode 1: FP16 out; Mode 2: Y_fp16 *= sigmoid(acc)
 // =============================================================================
-template <int Mode>
-__global__ void __launch_bounds__(128) sm75_fp8_b128_tc_gemm_kernel(
-    const half* __restrict__ X_fp16,
-    const uint8_t* __restrict__ W_fp8,
-    const float* __restrict__ block_scales,
-    float* __restrict__ Y_fp32,
-    half* __restrict__ Y_fp16,
-    int32_t M, int32_t N, int32_t K) {
-    constexpr int BM = 64, BN = 64, BK = 32;
-    const int bm = blockIdx.y * BM;
-    const int bn = blockIdx.x * BN;
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
-    const int wm = (warp >> 1) * 32;
-    const int wn = (warp & 1) * 32;
-    const int nb = bn >> 7;       // Every 64-row block sits inside ONE exact 128-row scale block!
-    const int k_blocks = K >> 7;
-
-    __shared__ alignas(16) half  sA[BM][BK + 8];
-    __shared__ alignas(16) half  sB[BN][BK + 8];
-    __shared__ alignas(16) float sAcc[BM][BN];
-
-    // Zero FP32 outer accumulator in SMEM
-    for (int idx = tid; idx < BM * BN; idx += blockDim.x) {
-        sAcc[idx >> 6][idx & 63] = 0.0f;
-    }
-    __syncthreads();
-
-    for (int kb = 0; kb < k_blocks; ++kb) {
-        const float bscale = __ldg(&block_scales[static_cast<size_t>(nb) * k_blocks + kb]);
-        wmma::fragment<wmma::accumulator, 16, 16, 16, half> hacc[2][2];
-        #pragma unroll
-        for (int i = 0; i < 2; ++i)
-            #pragma unroll
-            for (int j = 0; j < 2; ++j)
-                wmma::fill_fragment(hacc[i][j], __float2half(0.0f));
-
-        // 4 steps of BK=32 cover one exact 128-wide FP8 scale block at 543 TFLOPS!
-        for (int sub = 0; sub < 4; ++sub) {
-            int k0 = (kb << 7) + sub * BK;
-            // Load sA[64][32] half: 64*32*2 = 4096B = 256 uint4 -> 2 uint4/thread
-            #pragma unroll
-            for (int t = 0; t < 2; ++t) {
-                int u = tid + t * 128; // 0..255
-                int r = u >> 2;        // 0..63
-                int c8 = (u & 3) << 3; // 0,8,16,24
-                if (bm + r < M) {
-                    *reinterpret_cast<uint4*>(&sA[r][c8]) =
-                        *reinterpret_cast<const uint4*>(X_fp16 + static_cast<size_t>(bm + r) * K + k0 + c8);
-                } else {
-                    *reinterpret_cast<uint4*>(&sA[r][c8]) = make_uint4(0, 0, 0, 0);
-                }
-            }
-            // Load sB[64][32] FP8 -> half: 64*32 = 2048 bytes -> 16 bytes/thread (1 uint4!)
-            {
-                int r = tid >> 1;          // 0..63
-                int c16 = (tid & 1) << 4;  // 0 or 16
-                if (bn + r < N) {
-                    uint4 wv = *reinterpret_cast<const uint4*>(W_fp8 + static_cast<size_t>(bn + r) * K + k0 + c16);
-                    const uint8_t* wb = reinterpret_cast<const uint8_t*>(&wv);
-                    #pragma unroll
-                    for (int q = 0; q < 16; ++q) {
-                        sB[r][c16 + q] = fp8_e4m3_to_fp16(wb[q]);
-                    }
-                } else {
-                    #pragma unroll
-                    for (int q = 0; q < 16; ++q) sB[r][c16 + q] = __float2half(0.0f);
-                }
-            }
-            __syncthreads();
-
-            #pragma unroll
-            for (int kk = 0; kk < BK; kk += 16) {
-                wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> fa[2];
-                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> fb[2];
-                wmma::load_matrix_sync(fa[0], &sA[wm + 0][kk],  BK + 8);
-                wmma::load_matrix_sync(fa[1], &sA[wm + 16][kk], BK + 8);
-                wmma::load_matrix_sync(fb[0], &sB[wn + 0][kk],  BK + 8);
-                wmma::load_matrix_sync(fb[1], &sB[wn + 16][kk], BK + 8);
-
-                wmma::mma_sync(hacc[0][0], fa[0], fb[0], hacc[0][0]);
-                wmma::mma_sync(hacc[0][1], fa[0], fb[1], hacc[0][1]);
-                wmma::mma_sync(hacc[1][0], fa[1], fb[0], hacc[1][0]);
-                wmma::mma_sync(hacc[1][1], fa[1], fb[1], hacc[1][1]);
-            }
-            __syncthreads();
-        }
-
-        // Reuse sA/sB memory? Store 64x64 half block result into temporary half overlay & outer-accum into sAcc FP32!
-        __shared__ alignas(16) half sBlk[BM][BN];
-        wmma::store_matrix_sync(&sBlk[wm + 0][wn + 0],   hacc[0][0], BN, wmma::mem_row_major);
-        wmma::store_matrix_sync(&sBlk[wm + 0][wn + 16],  hacc[0][1], BN, wmma::mem_row_major);
-        wmma::store_matrix_sync(&sBlk[wm + 16][wn + 0],  hacc[1][0], BN, wmma::mem_row_major);
-        wmma::store_matrix_sync(&sBlk[wm + 16][wn + 16], hacc[1][1], BN, wmma::mem_row_major);
-        __syncthreads();
-
-        for (int idx = tid; idx < BM * BN; idx += blockDim.x) {
-            int r = idx >> 6;
-            int c = idx & 63;
-            sAcc[r][c] = fmaf(__half2float(sBlk[r][c]), bscale, sAcc[r][c]);
-        }
-        __syncthreads();
-    }
-
-    for (int idx = tid; idx < BM * BN; idx += blockDim.x) {
-        int r = idx >> 6;
-        int c = idx & 63;
-        int gm = bm + r;
-        int gn = bn + c;
-        if (gm < M && gn < N) {
-            float val = sAcc[r][c];
-            if constexpr (Mode == 0) {
-                Y_fp32[static_cast<size_t>(gm) * N + gn] = val;
-            } else if constexpr (Mode == 1) {
-                Y_fp16[static_cast<size_t>(gm) * N + gn] = __float2half(val);
-            } else {
-                float sig = 1.0f / (1.0f + __expf(-val));
-                half* p = &Y_fp16[static_cast<size_t>(gm) * N + gn];
-                *p = __float2half(__half2float(*p) * sig);
-            }
-        }
-    }
-}
 
 // =============================================================================
 // 5. FULL-RATE 543-TFLOPS SM75 PTX m16n8k8.f16 + FP32 OUTER-FLUSH GEMM
@@ -4277,14 +4012,6 @@ void launch_batched_embed_to_ihc4(
     batched_embed_to_ihc4_kernel<<<g, 256, 0, stream>>>(embed_table, d_token_ids, streams_M4D, M, D);
 }
 
-void launch_batched_ihc_pre_rmsnorm(
-    const float* streams_M4D, const float* hc_fn_8x4D, const float* hc_base_8, const float* hc_scale_2,
-    const float* rms_weight, float* out_h_post_M4, half* out_normed_MD,
-    int32_t M, int32_t D, float hc_eps, float rms_eps, cudaStream_t stream) {
-    batched_ihc_pre_rmsnorm_kernel<<<M, 256, 0, stream>>>(
-        streams_M4D, hc_fn_8x4D, hc_base_8, hc_scale_2, rms_weight, out_h_post_M4, out_normed_MD,
-        M, D, hc_eps, rms_eps);
-}
 
 void launch_batched_ihc_pre_rmsnorm_quant(
     const float* streams_M4D, const float* hc_fn_8x4D, const float* hc_base_8, const float* hc_scale_2,
@@ -4409,11 +4136,6 @@ void launch_quant_fp16_to_int8_per_token(
     quant_fp16_to_int8_per_token_kernel<<<M, 256, 0, stream>>>(x_fp16, x_i8, x_scales, M, K);
 }
 
-void launch_quant_fp32_to_int8_per_token(
-    const float* x_fp32, int8_t* x_i8, float* x_scales,
-    int32_t M, int32_t K, cudaStream_t stream) {
-    quant_fp32_to_int8_per_token_kernel<<<M, 256, 0, stream>>>(x_fp32, x_i8, x_scales, M, K);
-}
 
 void launch_quant_fp32_to_int8_g128(
     const float* x_fp32, int8_t* x_i8, float* x_scales_g128,
@@ -4484,19 +4206,6 @@ void launch_sm75_w8a8_imma_gemm_fp16(
     }
 }
 
-void launch_sm75_fp8_b128_tc_gemm(
-    const half* X_fp16, const uint8_t* W_fp8, const float* block_scales,
-    float* Y_fp32, half* Y_fp16, int32_t M, int32_t N, int32_t K,
-    int32_t mode, cudaStream_t stream) {
-    dim3 g((N + 63) / 64, (M + 63) / 64, 1);
-    if (mode == 0) {
-        sm75_fp8_b128_tc_gemm_kernel<0><<<g, 128, 0, stream>>>(X_fp16, W_fp8, block_scales, Y_fp32, Y_fp16, M, N, K);
-    } else if (mode == 1) {
-        sm75_fp8_b128_tc_gemm_kernel<1><<<g, 128, 0, stream>>>(X_fp16, W_fp8, block_scales, Y_fp32, Y_fp16, M, N, K);
-    } else {
-        sm75_fp8_b128_tc_gemm_kernel<2><<<g, 128, 0, stream>>>(X_fp16, W_fp8, block_scales, Y_fp32, Y_fp16, M, N, K);
-    }
-}
 
 // High-SM-Saturation BM=32, BN=64, BK=64 XOR-Swizzled FP16 Master Router TC GEMM!
 //   - For N=256 (4 tiles), BM=32 doubles CTA count (128+ CTAs -> 100% SM saturation on 68 SMs!)

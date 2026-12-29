@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -94,6 +95,32 @@ bool parse_ppm_bytes(const uint8_t* data, size_t len,
                      std::vector<float>& out_rgb, int32_t& out_h, int32_t& out_w);
 bool load_image_from_url_or_path(const std::string& url,
                                  std::vector<float>& out_rgb, int32_t& out_h, int32_t& out_w);
+
+// Shared HTTP route helpers (single source of truth for /v1/chat/completions, /v1/messages & /v1/responses)
+RequestPriority parse_priority_str(const std::string& p);
+bool parse_response_format_fsm(const std::string& body,
+                               const std::string& key,
+                               bool allow_flat_schema,
+                               std::shared_ptr<const CompiledJsonSchema>& out_fsm,
+                               std::string& out_sys_hint,
+                               std::string& out_err_msg,
+                               std::string& out_err_code,
+                               const TopLevelJsonIndex* idx_opt = nullptr);
+void resolve_thinking_params(const std::string& body,
+                             int32_t max_new_tokens,
+                             bool& out_enable_thinking,
+                             int32_t& out_think_budget,
+                             const TopLevelJsonIndex* idx_opt = nullptr);
+bool finalize_assistant_reply(const std::string& raw_reply,
+                              bool enable_thinking,
+                              const std::vector<std::string>& stop_sequences,
+                              bool has_tools,
+                              bool suppress_tool_tags,
+                              const ToolParamTypes* param_types,
+                              std::string& out_reasoning,
+                              std::string& out_content,
+                              std::vector<ToolCallItem>& out_calls,
+                              bool& out_stopped);
 
 } // namespace protocol
 } // namespace huateng

@@ -1076,8 +1076,6 @@ Hy41Tp4Runner::~Hy41Tp4Runner() {
     if (h_cpu_salience_gate_) { cudaFreeHost(h_cpu_salience_gate_); h_cpu_salience_gate_ = nullptr; d_cpu_salience_gate_ = nullptr; }
     if (h_hot_sel_toks_)      { cudaFreeHost(h_hot_sel_toks_);      h_hot_sel_toks_ = nullptr;      d_hot_sel_toks_ = nullptr; }
     if (h_patch_idx_)         { cudaFreeHost(h_patch_idx_);         h_patch_idx_ = nullptr;         d_patch_idx_ = nullptr; }
-    if (h_tc_max_val_)      { cudaFreeHost(h_tc_max_val_);      h_tc_max_val_   = nullptr; }
-    if (h_tc_max_idx_)      { cudaFreeHost(h_tc_max_idx_);      h_tc_max_idx_   = nullptr; }
     if (h_dfly_conf_)       { cudaFreeHost(h_dfly_conf_);       h_dfly_conf_    = nullptr; }
     if (l1_uva_swa_pinned_) { cudaFreeHost(l1_uva_swa_pinned_); l1_uva_swa_pinned_ = nullptr; }
 }
@@ -1477,8 +1475,6 @@ Status Hy41Tp4Runner::load_model(const std::string& model_dir,
     cudaSetDevice(0);
     cudaHostAlloc(&h_spec_max_val_, kRanks * cuda_ops::HT_SPEC_MAX_M * sizeof(float), cudaHostAllocPortable);
     cudaHostAlloc(&h_spec_max_idx_, kRanks * cuda_ops::HT_SPEC_MAX_M * sizeof(int32_t), cudaHostAllocPortable);
-    cudaHostAlloc(&h_tc_max_val_, kRanks * kTcVerifyMaxM * sizeof(float), cudaHostAllocPortable);
-    cudaHostAlloc(&h_tc_max_idx_, kRanks * kTcVerifyMaxM * sizeof(int32_t), cudaHostAllocPortable);
     cudaHostAlloc(&h_dfly_conf_, cuda_ops::HT_SPEC_MAX_M * sizeof(float), cudaHostAllocPortable);
     for (int r = 0; r < kRanks; ++r) {
         st = spec_[r].allocate(r, local_vocab_);
@@ -1725,9 +1721,26 @@ Status Hy41Tp4Runner::load_uncensor_pack(const std::string& safetensors_path, bo
     }
 
     std::memcpy(h_unc_scales_, mt_sc->host_ptr, expected_sc);
+    // Calibrated mid-layer oblique subspace window (L14..L30 @ 0.55): preserves L0..L13 syntax/perception
+    // and L31..L41 factual/code readout (zero math/Collatz/Pelican/fact regression) while eliminating over-refusal.
+    const float env_unc_scale = []() {
+        const char* e = std::getenv("HUATENG_UNCENSOR_SCALE");
+        return (e && e[0]) ? std::clamp(std::strtof(e, nullptr), 0.0f, 2.0f) : 0.55f;
+    }();
+    const int32_t env_unc_min_l = []() {
+        const char* e = std::getenv("HUATENG_UNCENSOR_MIN_LAYER");
+        return (e && e[0]) ? std::atoi(e) : 14;
+    }();
+    const int32_t env_unc_max_l = []() {
+        const char* e = std::getenv("HUATENG_UNCENSOR_MAX_LAYER");
+        return (e && e[0]) ? std::atoi(e) : 30;
+    }();
     int32_t active_writers = 0;
     for (int l = 0; l < 42; ++l) {
+        const bool l_ok = (l >= env_unc_min_l && l <= env_unc_max_l);
         for (int c = 0; c < 3; ++c) {
+            if (!l_ok) h_unc_scales_[l][c] = 0.0f;
+            else       h_unc_scales_[l][c] *= env_unc_scale;
             if (h_unc_scales_[l][c] != 0.0f) ++active_writers;
         }
     }
