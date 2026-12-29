@@ -12,7 +12,7 @@
 
 # HuaTeng (`v1.5.1`)
 
-### **63.5B MoE + 118 GiB DDR4 Engram · 1M Context · 104.6–105.5 EN/ZH Prose · 169.3 Codegen · 305.0 Refactor · 469.8 C=16 Burst · 5,071 Cold / 55,806 Warm Prefill tok/s — on 4× Modded RTX 2080 Ti 22GB**
+### **63.5B MoE + 118 GiB DDR4 Engram · 1M Context · 112.2 / 116.5 EN/ZH Prose · 169.3 Codegen · 305.0 Refactor · 469.8 C=16 Burst · 5,614 tok/s 81K Prefill · 117.5 ms Warm TTFT · 70.7 tok/s 32K Multimodal — on 4× RTX 2080 Ti 22GB**
 
 *100% Clean-Room Native C++20 & CUDA SM75 Inference Engine for `Tencent-Hunyuan/Hy4.1-flash-INT4`. Zero Python. Zero PyTorch. Zero Register Spills.*
 
@@ -34,14 +34,15 @@ Everyone told you **2018 Turing GPUs are obsolete** for frontier MoE models with
 
 **HuaTeng `v1.5.1` proves them wrong.** Built from the ground up in **100% original C++20 and hand-tuned CUDA SM75 PTX**, HuaTeng squeezes every drop out of four 22GB-modded **RTX 2080 Ti** cards (`88 GiB VRAM` + `247 GiB ECC DDR4`) to serve the full **63.5B `Tencent-Hunyuan/Hy4.1-flash-INT4`** (including its **118.2 GiB 4-layer DDR4 Engram**, **27-layer AnyRes-ViT + 3D M-RoPE**, and **1,048,576-token context**) at datacenter-class speed — with **zero accuracy degradation (`TVD = 0`)**, **>104 tok/s EN & ZH cold prose**, **169.3 tok/s codegen**, **305.0 tok/s code refactoring**, **469.8 tok/s C=16 burst**, **varying-coordinate zero-false-positive SVG/JSON loop protection**, and **token-level zero-leak tool calling** (while trimming **`-3,268` net lines of dead code** vs `v1.5.0`).
 
-> **TL;DR Highlights (100% Live Measured on 4× RTX 2080 Ti 22GB — `v1.5.1`):**
-> - **100++ tok/s Single-Stream Prose & Record Code/Burst (`TVD = 0` + Full 120K DFly2.1 + `M<=8` Fused MLA Step-3 + 30-Layer H2 SWA Split-K)**: **`104.6 tok/s`** EN cold prose (`101.9` HTTP wall, 512 tok) · **`105.5 tok/s`** ZH cold prose (`104.1` HTTP wall, 512 tok) · **`90.9 tok/s`** EN creative prose (`T=0.7`) · **`169.3 tok/s`** C++20 codegen (`166.0` wall) · **`305.0 tok/s`** cold code refactoring (`248.5` wall) · **`304.6` cold / `430.2 tok/s` warm** JSON `1..100` · **`469.8 tok/s`** C=16 burst (`29.4 tok/s`/user) · **`5,070.9` cold / `55,805.7 tok/s` warm SWA-Bridge** 4K prefill · **`685–727 MiB/GPU`** free VRAM headroom
-> - **W83 Overthinking, Loop-Protocol & SVG False-Kill Root Fixes (`v1.5.1`)**:
->   - **Varying-Payload Structured Template Exemption**: Zero-alloc stack check exempts valid varying-coordinate SVG/XML/JSON templates (`<line x1="230" y1="360" x2=.../>` wheel spokes, JSON arrays) from content loop kills (**`D_suffix` `end with </svg>.`: `0/2 → 2/2` valid closed XML**, `9,347–9,956` chars, `0` false kills) while still catching stuck duplicate loops
->   - **Thinking Multi-Word Phrase Guard**: Catches repeated coordinate-planning spirals inside `<think>` even when `>=22%` words contain digits (`B_mtt4096`: **`rtok 2,854 → 1,993`**, **`50.50s → 39.66s`**, valid closed XML) with `0` false triggers on arithmetic chains
->   - **Standardized Loop-Abort Protocol**: Maps content `hit_loop` to OpenAI-standard **`finish_reason="length"`** (`max_tokens` for `/v1/messages`, `incomplete` for `/v1/responses`) + **`huateng_metrics.loop_broken=true`** so upstream proxies (e.g. LiteLLM) never normalize loop aborts back into `"stop"`
->   - **Precision & Drift Hardening**: Extended fused MLA Step-3 from `M<=5 → M<=8` (eliminating `M=5/6` 1-ULP boundary drift), disabled lossy `M=16` INT8 AR, fixed greedy exact-prompt cache hit, expanded token-level DSML/tool drift guard to 16 targets (`prev6`, `0%` leak on `pwsh` streaming), and calibrated mid-layer uncensor default (`flumoxadine` cold+warm **2/2 clean**, `pulitzer_high` **Brandon Som / *Tripas***, `Solaris` **Stanisław Lem**)
-> - **100K–1M Long-Context & Multi-User Scaling**: **Posted-Write Cross-NUMA Prefill AllReduce** (`5,065 tok/s` 100K cold prefill), **L1 Resident FP16 UVA** (`2.86 ms` restore, `130.5 ms` 100K warm TTFT), **256K & 1M RULER (`3/3` exact)**, **27-Layer AnyRes-ViT (`0-px` GUI click)**, and **Zero-Defect Lightweight Build** (**`-3,268` net LOC** vs `v1.5.0`, `BUILD_RC=0`, `0` warnings, `0` register spills, `0` watchdog faults)
+> **TL;DR Highlights (100% Live Measured on 4× RTX 2080 Ti 22GB — `v1.5.1`, `17/17` Production Soak PASS):**
+> - **110++ tok/s Single-Stream Prose & Record Code/Burst (`TVD = 0` + Full 120K DFly2.1 + `M<=8` Fused MLA Step-3 + Async SpecMem Overlap)**: **`103.4–112.2 tok/s`** EN cold prose (`57–113 ms` TTFT) · **`110.2–116.5 tok/s`** ZH cold prose (`56 ms` TTFT) · **`90.9 tok/s`** EN creative (`T=0.7`) · **`169.3 tok/s`** C++20 codegen · **`305.0 tok/s`** cold code refactoring · **`304.6` cold / `430.2 tok/s` warm** JSON `1..100` · **`462.5–469.8 tok/s`** C=16 short burst (`258 ms` avg TTFT) · **`4,587 tok/s`** 16-user packed prefill (`5,792` tok, `16/16` exact zero-bleed via single-launch varlen KV-store & MLA attention) · **`5,071` cold / `55,806 tok/s` warm SWA-Bridge** 4K prefill
+> - **100K–1M Text & Multimodal Long-Context Breakthroughs**:
+>   - **Text 32K / 81K / 131K**: **`4,788–5,614 tok/s`** cold prefill (`3/3` exact needles across all tiers), **`84.4 tok/s`** steady-state cold 81K decode (`Eviction-Bloom <0.5ms` live patch), **`117.5–120.3 ms`** warm Turn-2 TTFT & **`165.5–170.4 tok/s`** warm decode (`2/2` exact), live `128K→256K→1M` UVA growth + automatic SSD-TRIM reclaim
+>   - **Multimodal 32K–1M (`generate_multimodal`)**: 1-Pass TC DSA sparse prefill (`O(M)` vs `O(M^2)`) + **NVLink Pair-Leader DSA Twin Broadcast** + **double-buffered async CPU Engram** + **`10,560`-slot Hot-VRAM-INT8 + CUDA Graph** (exact 3D M-RoPE `rope_delta`, visual sink pinning & salience gate) + queue/chunk disconnect cancellation & 5s SSE keepalive → **`2,788–2,984 tok/s`** 28K multimodal prefill, **`66.0–70.7 tok/s`** decode (**`7.1×` faster** than PCIe UVA), **`3/3` needles + image color exact**
+> - **W83 Overthinking, Loop-Protocol & SVG False-Kill Root Fixes**:
+>   - **Zero-Alloc Varying-Payload Structured Template Exemption**: Exempts valid varying-coordinate SVG/XML/JSON templates (`<line x1="230" y1="360" x2=.../>` spokes) from content loop kills (**`D_suffix` `end with </svg>.`: `0/2 → 2/2` valid closed XML**, `0` false kills) while still catching stuck duplicate loops
+>   - **Thinking Multi-Word Phrase Guard & Standardized Loop-Abort Protocol**: Catches coordinate-planning spirals early (`B_mtt4096`: `rtok 2,854 → 1,993`, `50.5s → 39.7s`, valid XML); maps content `hit_loop` to OpenAI-standard **`finish_reason="length"`** (`max_tokens` / `incomplete`) + **`huateng_metrics.loop_broken=true`** so proxies never normalize loop aborts back into `"stop"`
+>   - **Precision, Drift & Code Hygiene**: `M<=8` fused MLA parity (`0` spills), `16`-target `prev6` token-level DSML/tool drift guard (`0%` `pwsh` leak), calibrated uncensor (`flumoxadine` cold+warm **2/2 clean**, `pulitzer_high` **Brandon Som / *Tripas***, `Solaris` **Stanisław Lem**), **`-3,000+` net LOC** vs `v1.5.0`, **`BUILD_RC=0`**, **`0` warnings**, **`0` register spills**, **`0` watchdog faults**
 
 ---
 
@@ -55,18 +56,18 @@ Everyone told you **2018 Turing GPUs are obsolete** for frontier MoE models with
 
 | Benchmark (Live API Suite) | `v1.3.2` Baseline | `v1.5.1` Live Measured | Delta | Key `v1.5.1` Mechanism |
 | :--- | :---: | :---: | :---: | :--- |
-| **EN Prose (`T=0.0`, 512 tok)** | `90.5 tok/s` | **`104.6 tok/s`** (`101.9` wall) | **`+15.6%`** | Full 120K DFly2.1 + `M<=8` Fused MLA Step-3 + H2 SWA Split-K |
-| **CN Prose (`T=0.0`, 512 tok)** | `85.8 tok/s` | **`105.5 tok/s`** (`104.1` wall) | **`+23.0%`** | Full 120K CJK Vocab + `M<=8` Fused MLA + 2-Seg Async Engram |
+| **EN Prose (`T=0.0`, 256–512 tok)** | `90.5 tok/s` | **`103.4 – 112.2 tok/s`** | **`+24.0%`** | Full 120K DFly2.1 + `M<=8` Fused MLA Step-3 + Async SpecMem |
+| **CN Prose (`T=0.0`, 256–512 tok)** | `85.8 tok/s` | **`110.2 – 116.5 tok/s`** | **`+35.8%`** | Full 120K CJK Vocab + `M<=8` Fused MLA + 2-Seg Async Engram |
 | **EN Creative Prose (`T=0.7`)** | `83.4 tok/s` | **`90.9 tok/s`** (`89.0` wall) | **`+9.0%`** | Causal `M_stage1=1` Flat-Prose Bypass + Coupled Gumbel-Max (`TVD=0`) |
 | **Code Generation (`T=0.0`, 512 tok)** | `110.8 tok/s` | **`169.3 tok/s`** (`166.0` wall) | **`+52.8%`** | Full 120K Vocab + `M<=8` Fused MLA + SpecMem v2 |
 | **Code Refactoring (`T=0.0`, cold)** | `136.7 tok/s` | **`305.0 tok/s`** (`248.5` wall) | **`+123.1%`** | Full 120K DFly2.1 + `M<=8` Fused MLA Gate + SpecMem Tail-Chain |
 | **Structured JSON `1..100` (`T=0.0`)** | `268.2 tok/s` | **`304.6` cold / `430.2` warm** | **`+60.4%`** | SpecMem v2 + Pre-Captured Lean & `top64` CUDA Graphs |
-| **4K Prefill Cold / Warm SWA-Bridge** | `4,428 tok/s` | **`5,070.9` / `55,805.7 tok/s`** | **`11×` warm** | SM75 W4A8 Chunked Prefill + L1 SWA-Bridge Prefix Cache |
-| **100K Cold UVA Prefill (81K)** | `3,726.3 tok/s` | **`4,999 – 5,065 tok/s`** | **`+35.9%`** | Posted-Write Cross-NUMA AR + 128K Startup UVA + Deferred T3 |
-| **100K Warm Turn-2 TTFT** | `173.8 ms` | **`128.5 – 161.5 ms`** (`60K: 127ms`) | **`-26.1%`** | L1-UVA (`2.9ms`) + Incremental SpecMem + Zero-TTFT Emit |
-| **Concurrent C=8 / C=16 Mixed Burst** | `304.1` (C=16) | **`331.9` (C=8) / `469.8` (C=16)** | **`+54.5%`** | Burst-Settle All-in-VRAM + 4-Head L1 MLA + CSR-NoAtomic |
-| **`D_suffix` SVG (`end with </svg>.`)** | `0/2` (W83) | **`2/2` Valid XML** (`43.5–46.5s`) | **Fixed** | Zero-Alloc Varying-Payload Structured Template Exemption |
-| **`B_mtt4096` (`max_thinking=4096`)** | `50.5s / 2,854 rtok` | **`39.66s / 1,993 rtok`** (XML OK) | **`-861 rtok`** | Thinking Multi-Word Phrase Repeat Guard (`0` math false triggers) |
+| **100K Cold UVA Prefill (81K–87K)** | `3,726.3 tok/s` | **`4,788 – 5,614 tok/s`** (`3/3`) | **`+50.7%`** | Posted-Write Cross-NUMA AR + 128K Startup UVA + Eviction-Bloom |
+| **100K Warm Turn-2 TTFT / Decode** | `173.8 ms / 78` | **`117.5 ms / 165.5–170.4 tok/s`** | **`-32% TTFT / 2.1×`** | L1-UVA (`2.9ms`) + Async SpecMem + 5,280-Slot Hot-VRAM-INT8 |
+| **Multimodal 32K (Image + 28K tok)** | `9.9 tok/s` dec | **`2,984 pf / 66–70.7 dec`** (`3/3`) | **`7.1×` decode** | 1-Pass TC DSA + NVLink Twin + Async Engram + 10K Hot-VRAM-INT8 |
+| **Packed C=16 Prefill (5.8K tok)** | Serial `4*B` | **`4,587 tok/s` (`16/16` exact)** | **`32×` fewer launches** | Single-Launch Varlen Packed KV-Store + MLA + `dual_gemm` |
+| **Concurrent C=16 Short Burst** | `304.1 tok/s` | **`462.5 – 469.8 tok/s`** (`258ms`) | **`+54.5%`** | Burst-Settle All-in-VRAM + Single-Launch Varlen + 4-Head L1 MLA |
+| **`D_suffix` SVG & `B_mtt4096`** | `0/2` / `2,854 rtok` | **`2/2` XML / `1,993 rtok`** | **Root-Fixed** | Varying-Payload Template Exemption + Thinking Phrase Guard |
 
 ### Long-Context Latency Breakthroughs, Prefill & Multi-User Scaling
 
