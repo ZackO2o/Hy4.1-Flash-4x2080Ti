@@ -1041,7 +1041,7 @@ void Hy41Tp4Runner::verify_block_tp4(const std::vector<int32_t>& block_tokens, i
         std::vector<int32_t> local_hist;
         if (history_opt) {
             size_t h_sz = history_opt->size();
-            const size_t keep_n = (sp_opt->repetition_penalty > 1.0001f || sp_opt->suppress_tool_tags) ? 128 : 4;
+            const size_t keep_n = (sp_opt->repetition_penalty > 1.0001f || sp_opt->suppress_tool_tags) ? 128 : 8;
             size_t h_beg = (h_sz > keep_n) ? (h_sz - keep_n) : 0;
             local_hist.assign(history_opt->begin() + h_beg, history_opt->end());
         }
@@ -1751,7 +1751,7 @@ void Hy41Tp4Runner::verify_tree_tp4(const SpecTree& tree, int32_t start_pos,
         std::vector<int32_t> base_hist;
         if (history_opt) {
             size_t h_sz = history_opt->size();
-            const size_t keep_n = (sp_opt->repetition_penalty > 1.0001f || sp_opt->suppress_tool_tags) ? 128 : 4;
+            const size_t keep_n = (sp_opt->repetition_penalty > 1.0001f || sp_opt->suppress_tool_tags) ? 128 : 8;
             size_t h_beg = (h_sz > keep_n) ? (h_sz - keep_n) : 0;
             base_hist.assign(history_opt->begin() + h_beg, history_opt->end());
         }
@@ -2421,22 +2421,20 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                         static_cast<size_t>(cpu_salience_groups_) * sizeof(float));
             __atomic_thread_fence(__ATOMIC_RELEASE);
         }
-        // Pin the entire System Prompt + Tool Protocol prefix (up to 3,072 tokens = 768 groups) in Hot-VRAM-INT8
-        // so 90K-1M multi-turn coding agents NEVER evict tool schemas or `<tool_calls:opensource>` instructions!
+        // Pin the System Prompt + `# Tools` protocol prefix (up to 4,096 tokens = 1,024 groups) in Hot-VRAM-INT8!
+        // Scan up to 16,384 tokens for the first `<｜hy_end:opensource｜>` (eos_token_id=120025) so 4K-12K
+        // coding-agent system prompts NEVER miss end_id and collapse back to `pin_sys=64`!
         {
-            static const std::vector<int32_t> kHyEndIds = tokenizer_.encode("<\xef\xbd\x9chy_end:opensource\xef\xbd\x9c>", false);
+            const int32_t end_id = cfg_.eos_token_id;
             int32_t sys_end_tok = 64;
-            if (!kHyEndIds.empty()) {
-                const int32_t end_id = kHyEndIds[0];
-                const size_t scan_lim = std::min<size_t>(ids.size(), 3072);
-                for (size_t k = 16; k < scan_lim; ++k) {
-                    if (ids[k] == end_id) {
-                        sys_end_tok = static_cast<int32_t>(k + 1);
-                        break;
-                    }
+            const size_t scan_lim = std::min<size_t>(ids.size(), 16384);
+            for (size_t k = 16; k < scan_lim; ++k) {
+                if (ids[k] == end_id) {
+                    sys_end_tok = static_cast<int32_t>(k + 1);
+                    break;
                 }
             }
-            hot_vram_sink_g_ = std::clamp((sys_end_tok + 3) >> 2, 16, 768);
+            hot_vram_sink_g_ = std::clamp((sys_end_tok + 3) >> 2, 16, 1024);
         }
         std::printf("[HuaTeng Tier-2 UVA] Activated %dK Pinned Host UVA + 12/12 DSA (prompt=%zu tok | pin_sys=%d tok | noise_g=%d anchor_g=%d bp_g=%d%s)\n",
                     target_uva / 1024, ids.size(), hot_vram_sink_g_ * 4, last_salience_prof_.noise_groups,

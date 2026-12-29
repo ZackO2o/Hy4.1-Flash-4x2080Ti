@@ -506,11 +506,11 @@ int32_t Hy41Tp4Runner::prefill_tokens_batched(const std::vector<int32_t>& tokens
                                 if (want_head_now && !is_multi_slot_mode && kv.kv_latent_vram != nullptr &&
                                     kv_end_tok > 10560) {
                                     const int32_t swa_cap = cfg_.sliding_window + 16; // 528
-                                    // Cold long prefill: 10,560 slots (20 * 528) for maximum long-doc recall.
-                                    // Warm multi-turn follow-up (M <= 256 on >= 16K UVA): 5,280 slots (10 * 528 =
-                                    // 2.58x official index_topk=2048!) -> cuts Turn-2 PCIe gather in HALF AND lifts
-                                    // Turn-2 Hot-VRAM decode TPS by +30% with 100% needle recall!
-                                    const bool warm_short_uva = (chunk_pos >= 16384 && M <= 256);
+                                    // Cold long prefill & agent sessions with System+#Tools (hot_vram_sink_g_ > 64):
+                                    // keep full 10,560 slots (20 * 528) so BOTH the full `# Tools` protocol (up to
+                                    // 4,096 tok) AND 4K-6K contiguous recent tool turns stay resident in Hot-VRAM!
+                                    // Compact 5,280-slot warm path applies only to small-system (<=256 tok) QA turns.
+                                    const bool warm_short_uva = (chunk_pos >= 16384 && M <= 256 && hot_vram_sink_g_ <= 64);
                                     const int32_t max_hot = warm_short_uva ? 5280 : 10560;
                                     const int32_t min_hot = warm_short_uva ? 4224 : 8192;
                                     const int32_t rem_mod = kv_end_tok % swa_cap;
@@ -525,9 +525,10 @@ int32_t Hy41Tp4Runner::prefill_tokens_batched(const std::vector<int32_t>& tokens
                                             const int32_t h_grps   = std::min<int32_t>(kv.uva_max_tokens / 4, chunk_pos >> 2);
                                             const int32_t r_tail   = chunk_pos - (h_grps << 2);
                                             const int32_t h_gtot   = (hot_len - M - r_tail) >> 2;
-                                            const int32_t max_sg   = std::max<int32_t>(16, std::min<int32_t>(768, std::min<int32_t>(h_grps - 512, h_gtot - 1024)));
+                                            const int32_t min_loc  = (M >= 2048) ? 256 : 512;
+                                            const int32_t max_sg   = std::max<int32_t>(16, std::min<int32_t>(1024, std::min<int32_t>(h_grps - 512, h_gtot - (512 + min_loc))));
                                             const int32_t eff_sg   = std::max<int32_t>(16, std::min<int32_t>(hot_vram_sink_g_, max_sg));
-                                            const int32_t h_loc_g  = std::min<int32_t>(h_grps - eff_sg, std::max<int32_t>(512, std::min<int32_t>(1024, h_gtot - eff_sg - 512)));
+                                            const int32_t h_loc_g  = std::min<int32_t>(h_grps - eff_sg, std::max<int32_t>(min_loc, std::min<int32_t>(1536, h_gtot - eff_sg - 512)));
                                             const int32_t h_mid_g  = std::max<int32_t>(0, std::min<int32_t>(h_grps - eff_sg - h_loc_g, h_gtot - eff_sg - h_loc_g));
                                             hot_vram_len_        = hot_len;
                                             hot_vram_prompt_len_ = kv_end_tok;

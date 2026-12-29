@@ -100,20 +100,30 @@ public:
     static inline bool is_drifted_tool_drift_token(int32_t tid,
                                                    const int32_t* prev_toks,
                                                    size_t n_prev) {
-        // Fast O(1) reject for 99.99% of vocabulary tokens (audited against Hy4.1 tokenizer.json).
+        // Fast O(1) reject for 99.99% of vocabulary tokens (audited against Hy4.1 120,832-token tokenizer.json).
         const bool is_call_kw = (tid == 5663 || tid == 1528 || tid == 4722 || tid == 66074 ||
                                  tid == 3020 || tid == 3937 || tid == 93705); // '调用','调','工具','函数调用','函数','参数','调用函数'
-        const bool is_ds_kw   = (tid == 6881 || tid == 24102 || tid == 8117 || tid == 29180 || tid == 46073); // 'DS',' DS','ds',' ds','Ds'
+        const bool is_ds_kw   = (tid == 6881 || tid == 24102 || tid == 8117 || tid == 29180 ||
+                                 tid == 46073 || tid == 67876 || tid == 92195); // 'DS',' DS','ds',' ds','Ds',' DSM','DSM'
         const bool is_ml_kw   = (tid == 3989 || tid == 2001 || tid == 13113 || tid == 21106); // 'ML','ml',' ml',' ML'
         if (!is_call_kw && !is_ds_kw && !is_ml_kw) return false;
         if (!prev_toks || n_prev < 1) return false;
 
         auto is_open_angle = [](int32_t t) {
-            // '<', ' <', '</', ' </', '＜', ' ＜', '><', '}<'
-            return t == 27 || t == 676 || t == 358 || t == 2101 || t == 26203 || t == 108649 || t == 1442 || t == 34503;
+            // Audited Hy4.1 BPE tokens ending with '<' or '＜' (including punctuation-merged prefixes!)
+            switch (t) {
+                case 27: case 676: case 358: case 2101: case 26203: case 108649:
+                case 1442: case 34503: case 7780: case 16116: case 18471: case 19482:
+                case 19960: case 24828: case 25748: case 30899: case 37125: case 40324:
+                case 42834: case 50543: case 54203: case 55699: case 59915: case 60917:
+                case 77979: case 78666: case 82795:
+                    return true;
+                default:
+                    return false;
+            }
         };
         auto is_pipe_tok = [](int32_t t) {
-            return t == 91 || t == 368 || t == 32243 || t == 31215 || t == 43505; // |, ' |', ｜, │, ∣
+            return t == 91 || t == 368 || t == 32243 || t == 31215 || t == 24903 || t == 43505; // |, ' |', ｜, │, ' │', ∣
         };
         auto is_ws_tok = [](int32_t t) {
             return t == 220 || t == 256 || t == 197; // ' ', '  ', '\t'

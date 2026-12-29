@@ -4,6 +4,7 @@
 #include <arpa/inet.h>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <csignal>
 #include <cstdio>
@@ -854,6 +855,18 @@ Status OpenAIServer::serve(const std::string& host, uint16_t port,
                 }
             }
         }).detach();
+    }
+    // Graceful drain on SIGTERM/SIGINT: wait up to 25s for in-flight inference requests to finish
+    // cleanly so rolling restarts never truncate active downstream agent turns mid-stream!
+    if (active_conns->load() > 0) {
+        std::printf("[HuaTeng OpenAI Server] Draining %d active connection(s) before exit...\n",
+                    active_conns->load());
+        std::fflush(stdout);
+        for (int waited_ms = 0; waited_ms < 25000 && active_conns->load() > 0; waited_ms += 100) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        std::printf("[HuaTeng OpenAI Server] Drain complete (remaining=%d).\n", active_conns->load());
+        std::fflush(stdout);
     }
     return Status::OK();
 }

@@ -572,10 +572,13 @@ Status Hy41Tp4Runner::generate_multimodal(const std::string& prompt,
     int32_t mm_hot_vram_len = 0;
     bool mm_hot_kv_i8 = false;
     int32_t last_vis_pos = 64;
-    for (int32_t j = 0; j < std::min<int32_t>(M, 3072); ++j) {
-        if (mm_ids[j] == kImgEnd) last_vis_pos = j + 1;
+    for (int32_t j = 16; j < std::min<int32_t>(M, 16384); ++j) {
+        if (mm_ids[j] == cfg_.eos_token_id) { last_vis_pos = std::max(last_vis_pos, j + 1); break; }
     }
-    const int32_t mm_hot_sink_g = std::clamp((last_vis_pos + 15) >> 2, 16, 768);
+    for (int32_t j = 0; j < std::min<int32_t>(M, 4096); ++j) {
+        if (mm_ids[j] == kImgEnd) last_vis_pos = std::max(last_vis_pos, j + 1);
+    }
+    const int32_t mm_hot_sink_g = std::clamp((last_vis_pos + 15) >> 2, 16, 1024);
     // Double-buffered async CPU Engram lookup overlapped with GPU prefill (hides 100% CPU Engram latency!)
     struct MmEngBuf { std::array<std::vector<half>, 4> emb; std::vector<uint8_t> mask; };
     MmEngBuf mm_eng_bufs[2];

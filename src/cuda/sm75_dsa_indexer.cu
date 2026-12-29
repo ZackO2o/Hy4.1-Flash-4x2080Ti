@@ -1148,14 +1148,15 @@ int32_t launch_dsa_prefill_gather_kv(
         kv_latent_uva, d_sel_toks_scratch, d_stage_vram, S_hist, chunk_pos, M);
 
     // Expanded 10,560-Slot Hybrid-INT8 Hot-VRAM Materialization directly from UVA!
-    //   Pins full System Prompt + Tool Protocol prefix (64..3,072 tokens via hot_sink_g_opt) +
-    //   Top-DSA middle anchors + ~4,096 local/recent rows into idle Tier-1 VRAM (0 extra VRAM!).
+    //   Pins full System Prompt + `# Tools` protocol prefix (64..4,096 tokens via hot_sink_g_opt) +
+    //   Top-DSA middle anchors (>=2,048 tok) + up to 6,144 contiguous recent tokens into idle Tier-1 VRAM!
     if (d_hot_vram_i8_dst_opt && hot_target_len > M + 64) {
         const int32_t hot_hist_need = hot_target_len - M;
         const int32_t hot_g_tot = (hot_hist_need - rem_tail) >> 2;
-        const int32_t max_safe_sink_g = max(16, min(768, min(hist_groups - 512, hot_g_tot - 1024)));
+        const int32_t min_loc_g = (M >= 2048) ? 256 : 512;
+        const int32_t max_safe_sink_g = max(16, min(1024, min(hist_groups - 512, hot_g_tot - (512 + min_loc_g))));
         const int32_t hot_sink_g = max(16, min(hot_sink_g_opt, max_safe_sink_g));
-        const int32_t hot_local_g = min(hist_groups - hot_sink_g, max(512, min(1024, hot_g_tot - hot_sink_g - 512)));
+        const int32_t hot_local_g = min(hist_groups - hot_sink_g, max(min_loc_g, min(1536, hot_g_tot - hot_sink_g - 512)));
         const int32_t hot_mid_g = max(0, min(hist_groups - hot_sink_g - hot_local_g, hot_g_tot - hot_sink_g - hot_local_g));
         const int32_t hot_s_hist = (hot_sink_g + hot_mid_g + hot_local_g) * 4 + rem_tail;
         if (hot_s_hist + M == hot_target_len && hot_mid_g > 0) {
