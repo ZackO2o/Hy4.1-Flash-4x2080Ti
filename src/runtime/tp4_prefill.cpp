@@ -506,11 +506,11 @@ int32_t Hy41Tp4Runner::prefill_tokens_batched(const std::vector<int32_t>& tokens
                                 if (want_head_now && !is_multi_slot_mode && kv.kv_latent_vram != nullptr &&
                                     kv_end_tok > 10560) {
                                     const int32_t swa_cap = cfg_.sliding_window + 16; // 528
-                                    // Cold long prefill & agent sessions with System+#Tools (hot_vram_sink_g_ > 64):
-                                    // keep full 10,560 slots (20 * 528) so BOTH the full `# Tools` protocol (up to
-                                    // 4,096 tok) AND 4K-6K contiguous recent tool turns stay resident in Hot-VRAM!
-                                    // Compact 5,280-slot warm path applies only to small-system (<=256 tok) QA turns.
-                                    const bool warm_short_uva = (chunk_pos >= 16384 && M <= 256 && hot_vram_sink_g_ <= 64);
+                                    // Compact 5,280-slot warm path applies ONLY to genuine short-delta (total_m <= 256),
+                                    // <128K small-system (<=256 tok) QA turns! Using `total_m` (not final chunk remainder `M`)
+                                    // ensures multi-turn coding agents NEVER randomly halve Hot-VRAM on `total_m % 4096 <= 256`!
+                                    const bool warm_short_uva = (start_pos >= 16384 && kv_end_tok < 131072 &&
+                                                                 total_m <= 256 && hot_vram_sink_g_ <= 64);
                                     const int32_t max_hot = warm_short_uva ? 5280 : 10560;
                                     const int32_t min_hot = warm_short_uva ? 4224 : 8192;
                                     const int32_t rem_mod = kv_end_tok % swa_cap;

@@ -459,68 +459,6 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
         if (messages[idx].role == "user") last_user_idx = static_cast<int>(idx);
     }
 
-    // Cross-turn repeating tool-call cycle detector (zero-false-positive, zero KV prefix disruption):
-    // Detects 1-cycle (A,A,A) or 2-cycle (A,B,A,B with identical outputs, or A,B,A,B,A) repeating tool calls
-    // since the last user turn — breaks resumed-session infinite tool loops cleanly by appending a short
-    // system state note only to the final tool_response!
-    bool append_tool_cycle_break = false;
-    if (!tool_defs_json.empty() && eff_N >= 6 && messages[eff_N - 1].role == "tool") {
-        auto make_call_sig = [](const std::vector<ToolCallItem>& calls) -> std::string {
-            std::string sig;
-            for (const auto& tc : calls) {
-                sig += tc.name;
-                sig.push_back('\x1f');
-                std::vector<std::pair<std::string, std::string>> kvs;
-                parse_json_obj_kv(tc.arguments_json, kvs);
-                if (!kvs.empty()) {
-                    std::sort(kvs.begin(), kvs.end());
-                    for (const auto& kv : kvs) {
-                        sig += kv.first;
-                        sig.push_back('=');
-                        sig += kv.second;
-                        sig.push_back('\x1e');
-                    }
-                } else {
-                    sig += tc.arguments_json;
-                }
-                sig.push_back('\x1d');
-            }
-            return sig;
-        };
-        std::vector<std::string> call_sigs;
-        std::vector<uint64_t> resp_hashes;
-        const size_t scan_beg = (last_user_idx >= 0) ? static_cast<size_t>(last_user_idx + 1) : 0;
-        for (size_t idx = scan_beg; idx < eff_N; ++idx) {
-            if (messages[idx].role == "assistant" && !messages[idx].tool_calls.empty()) {
-                call_sigs.push_back(make_call_sig(messages[idx].tool_calls));
-                uint64_t rh = 14695981039346656037ULL;
-                size_t j = idx + 1;
-                while (j < eff_N && messages[j].role == "tool") {
-                    for (unsigned char ch : messages[j].content) {
-                        rh ^= static_cast<uint64_t>(ch);
-                        rh *= 1099511628211ULL;
-                    }
-                    rh ^= 0xFFULL;
-                    rh *= 1099511628211ULL;
-                    ++j;
-                }
-                resp_hashes.push_back(rh);
-            }
-        }
-        const size_t cs = call_sigs.size();
-        if (cs >= 3 && call_sigs[cs - 1] == call_sigs[cs - 2] && call_sigs[cs - 2] == call_sigs[cs - 3]) {
-            append_tool_cycle_break = true;
-        } else if (cs >= 4 &&
-                   call_sigs[cs - 1] == call_sigs[cs - 3] &&
-                   call_sigs[cs - 2] == call_sigs[cs - 4] &&
-                   call_sigs[cs - 1] != call_sigs[cs - 2]) {
-            if ((cs >= 5 && call_sigs[cs - 3] == call_sigs[cs - 5]) ||
-                (resp_hashes[cs - 1] == resp_hashes[cs - 3] && resp_hashes[cs - 2] == resp_hashes[cs - 4])) {
-                append_tool_cycle_break = true;
-            }
-        }
-    }
-
     // Sanitize any raw drifted `<|调用|>` / `< | 调用 | >` / `<|DSML|` markup left in historical assistant
     // content (e.g. from an interrupted turn or older server version) so in-context copying cannot lock onto it.
     auto scrub_drifted_assistant_hist = [&](const std::string& txt) -> std::string {
@@ -542,6 +480,138 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
         return clean;
     };
 
+    // Deterministic per-message historical reasoning scrubber (100% KV-prefix-cache invariant!):
+    // If a past turn's reasoning_content contains a severe verbatim repetition spiral (same >=40-byte
+    // substring repeated >=4 times consecutively), truncate the repeated tail so old looping thoughts
+    // cannot poison subsequent turns via in-context copying, while leaving normal reasoning untouched.
+    auto scrub_looping_reasoning = [](const std::string& r) -> std::string {
+        if (r.size() < 240) return r;
+        const size_t n = r.size();
+        for (size_t p = 40; p <= 256 && p * 4 <= n; ++p) {
+            const size_t tail0 = n - p;
+            if (r.compare(tail0 - p, p, r, tail0, p) == 0 &&
+                r.compare(tail0 - 2 * p, p, r, tail0, p) == 0 &&
+                r.compare(tail0 - 3 * p, p, r, tail0, p) == 0) {
+                size_t keep = tail0 - 3 * p;
+                while (keep >= p && r.compare(keep - p, p, r, tail0, p) == 0) keep -= p;
+                return r.substr(0, keep + p);
+            }
+        }
+        return r;
+    };
+
+    // Universal cross-turn loop detector (tool-call 1/2-cycles AND identical assistant text/reasoning loops!):
+    //   - Resists harnesses that append a trailing `role:"user"` `<system-reminder>` / status block after
+    //     every tool turn (which previously bypassed `messages.back().role == "tool"` & `last_user_idx`!).
+    //   - Zero false positives on normal chat: stops scanning backward whenever a distinct non-reminder
+    //     user turn without tools separates two assistant turns.
+    //   - Zero KV prefix disruption: appends a concise note ONLY to the very last message (`tool` or `user`).
+    bool append_cycle_break = false;
+    if (eff_N >= 6 && messages[eff_N - 1].role != "assistant") {
+        auto fnv1a_str = [](const std::string& s) -> uint64_t {
+            uint64_t h = 14695981039346656037ULL;
+            for (unsigned char ch : s) {
+                h ^= static_cast<uint64_t>(ch);
+                h *= 1099511628211ULL;
+            }
+            return h;
+        };
+        auto is_reminder_user = [](const std::string& s) -> bool {
+            return s.find("system-reminder") != std::string::npos ||
+                   s.find("system_reminder") != std::string::npos ||
+                   s.find("[SYSTEM") != std::string::npos;
+        };
+        auto make_asst_sig = [&](const ChatMessage& m) -> std::string {
+            if (!m.tool_calls.empty()) {
+                std::string sig = "TC:";
+                for (const auto& tc : m.tool_calls) {
+                    sig += tc.name;
+                    sig.push_back('\x1f');
+                    std::vector<std::pair<std::string, std::string>> kvs;
+                    parse_json_obj_kv(tc.arguments_json, kvs);
+                    if (!kvs.empty()) {
+                        std::sort(kvs.begin(), kvs.end());
+                        for (const auto& kv : kvs) {
+                            sig += kv.first;
+                            sig.push_back('=');
+                            sig += kv.second;
+                            sig.push_back('\x1e');
+                        }
+                    } else {
+                        sig += tc.arguments_json;
+                    }
+                    sig.push_back('\x1d');
+                }
+                return sig;
+            }
+            std::string ct = scrub_drifted_assistant_hist(m.content);
+            size_t a = 0, b = ct.size();
+            while (a < b && (ct[a] == ' ' || ct[a] == '\t' || ct[a] == '\n' || ct[a] == '\r')) ++a;
+            while (b > a && (ct[b - 1] == ' ' || ct[b - 1] == '\t' || ct[b - 1] == '\n' || ct[b - 1] == '\r')) --b;
+            if (b > a) return "TXT:" + std::to_string(fnv1a_str(ct.substr(a, b - a)));
+            if (!m.reasoning.empty()) return "RSN:" + std::to_string(fnv1a_str(m.reasoning));
+            return "EMPTY";
+        };
+
+        struct AsstTurnInfo {
+            std::string sig;
+            uint64_t resp_hash = 0;
+            bool has_tool_resp = false;
+            bool has_non_reminder_user = false;
+            uint64_t user_hash = 0;
+        };
+        std::vector<AsstTurnInfo> rev_turns;
+        rev_turns.reserve(8);
+        size_t cur_end = eff_N;
+        for (size_t i = eff_N; i > 0 && rev_turns.size() < 6; --i) {
+            const size_t idx = i - 1;
+            if (messages[idx].role != "assistant") continue;
+            AsstTurnInfo ti;
+            ti.sig = make_asst_sig(messages[idx]);
+            uint64_t rh = 14695981039346656037ULL;
+            uint64_t uh = 14695981039346656037ULL;
+            for (size_t j = idx + 1; j < cur_end; ++j) {
+                if (messages[j].role == "tool") ti.has_tool_resp = true;
+                if (messages[j].role == "user") {
+                    if (!is_reminder_user(messages[j].content)) ti.has_non_reminder_user = true;
+                    uh ^= fnv1a_str(messages[j].content);
+                    uh *= 1099511628211ULL;
+                }
+                rh ^= fnv1a_str(messages[j].role + ":" + messages[j].content);
+                rh *= 1099511628211ULL;
+            }
+            ti.resp_hash = rh;
+            ti.user_hash = uh;
+            // Stop walking past a genuine distinct human user turn (non-tool, non-reminder, different text)!
+            if (!rev_turns.empty() && !ti.has_tool_resp && ti.has_non_reminder_user &&
+                ti.user_hash != rev_turns.back().user_hash) {
+                break;
+            }
+            rev_turns.push_back(std::move(ti));
+            cur_end = idx;
+        }
+        std::reverse(rev_turns.begin(), rev_turns.end());
+        const size_t cs = rev_turns.size();
+        if (cs >= 3 &&
+            rev_turns[cs - 1].sig == rev_turns[cs - 2].sig &&
+            rev_turns[cs - 2].sig == rev_turns[cs - 3].sig) {
+            append_cycle_break = true;
+        } else if (cs >= 4 &&
+                   rev_turns[cs - 1].sig == rev_turns[cs - 3].sig &&
+                   rev_turns[cs - 2].sig == rev_turns[cs - 4].sig &&
+                   rev_turns[cs - 1].sig != rev_turns[cs - 2].sig) {
+            if ((cs >= 5 && rev_turns[cs - 3].sig == rev_turns[cs - 5].sig) ||
+                (rev_turns[cs - 1].resp_hash == rev_turns[cs - 3].resp_hash &&
+                 rev_turns[cs - 2].resp_hash == rev_turns[cs - 4].resp_hash)) {
+                append_cycle_break = true;
+            }
+        }
+    }
+
+    static const std::string kLoopBreakNote =
+        "\n[SYSTEM NOTE: The exact same response or tool call sequence has already repeated consecutively with unchanged results. "
+        "Do NOT repeat the same call or output again. Immediately take a different action or provide your concise final answer to the user based on the information already gathered.]";
+
     // Render conversation turns, clustering consecutive tool responses & reordering by preceding tool_call_id!
     bool last_is_assistant = false;
     std::vector<std::string> prev_tool_call_ids;
@@ -549,7 +619,10 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
         const auto& m = messages[idx];
         if (m.role == "system" || m.role == "developer") continue;
         if (m.role == "user") {
-            out += kStart + "user" + kMiddle + m.content + kEnd;
+            const bool is_final_msg = (idx + 1 == eff_N);
+            out += kStart + "user" + kMiddle + m.content;
+            if (append_cycle_break && is_final_msg) out += kLoopBreakNote;
+            out += kEnd;
             last_is_assistant = false;
             prev_tool_call_ids.clear();
         } else if (m.role == "assistant") {
@@ -557,7 +630,7 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
                                         (preserved_thinking || static_cast<int>(idx) > last_user_idx);
             const std::string clean_body_txt = scrub_drifted_assistant_hist(m.content);
             std::string body = emit_reasoning
-                ? (kThinkB + m.reasoning + kThinkE + clean_body_txt)
+                ? (kThinkB + scrub_looping_reasoning(m.reasoning) + kThinkE + clean_body_txt)
                 : (kThinkB + kThinkE + clean_body_txt);
             out += kStart + "assistant" + kMiddle + body;
             prev_tool_call_ids.clear();
@@ -601,14 +674,11 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
                 }
             }
             const bool is_final_tool_cluster = (end_idx + 1 == eff_N);
-            static const std::string kLoopBreakNote =
-                "\n[SYSTEM NOTE: The exact same tool call sequence has already repeated consecutively with unchanged results. "
-                "Do NOT invoke the same tool/arguments again. Proceed directly to a different action or provide your final answer based on the outputs already obtained.]";
             out += kStart + "tool" + kMiddle;
             if (matched) {
                 for (size_t k = 0; k < order.size(); ++k) {
                     out += kTRespB + messages[order[k]].content;
-                    if (append_tool_cycle_break && is_final_tool_cluster && k + 1 == order.size()) {
+                    if (append_cycle_break && is_final_tool_cluster && k + 1 == order.size()) {
                         out += kLoopBreakNote;
                     }
                     out += kTRespE;
@@ -616,7 +686,7 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
             } else {
                 for (size_t j = idx; j <= end_idx; ++j) {
                     out += kTRespB + messages[j].content;
-                    if (append_tool_cycle_break && is_final_tool_cluster && j == end_idx) {
+                    if (append_cycle_break && is_final_tool_cluster && j == end_idx) {
                         out += kLoopBreakNote;
                     }
                     out += kTRespE;

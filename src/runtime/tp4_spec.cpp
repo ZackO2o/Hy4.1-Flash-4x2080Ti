@@ -2002,24 +2002,30 @@ bool Hy41Tp4Runner::detect_repetition_loop(const std::vector<int32_t>& gen, bool
     const int32_t n = static_cast<int32_t>(gen.size() - phase_start);
     if (n < 64) return false;
     // 1. Exact consecutive periodic repeat:
-    //    - In thinking mode: tight thresholds (p=1..8 x4, p=9..64 x3) to catch reasoning spirals early.
+    //    - In thinking mode: require n >= 128 and >= 24 total repeated tokens (short_reps >= 8) so normal
+    //      4-space code indentation, Markdown rules (`----`), or numbered steps NEVER false-kill thinking
+    //      at token 64..87, while still catching genuine stuck-token spirals within 24..64 tokens!
     //    - In content mode: immune to legitimate SVG indentation, nested </g>, Markdown dividers,
     //      tables, and 3..4 repeating SVG spokes/elements (p=1..8 requires >=24 repeated tokens & >=12 reps;
     //      p=9..64 requires 5 consecutive identical blocks!).
-    for (int32_t p = 1; p <= 8; ++p) {
-        const int32_t short_reps = in_thinking ? 4 : std::max<int32_t>(12, (24 + p - 1) / p);
-        if (short_reps * p > n) continue;
-        const int32_t* a = &base[n - p];
-        bool all_eq = true;
-        for (int32_t k = 2; k <= short_reps; ++k) {
-            if (std::memcmp(a, &base[n - k * p], static_cast<size_t>(p) * sizeof(int32_t)) != 0) {
-                all_eq = false;
-                break;
+    if (!in_thinking || n >= 128) {
+        for (int32_t p = 1; p <= 8; ++p) {
+            const int32_t short_reps = in_thinking
+                ? std::max<int32_t>(8, (24 + p - 1) / p)
+                : std::max<int32_t>(12, (24 + p - 1) / p);
+            if (short_reps * p > n) continue;
+            const int32_t* a = &base[n - p];
+            bool all_eq = true;
+            for (int32_t k = 2; k <= short_reps; ++k) {
+                if (std::memcmp(a, &base[n - k * p], static_cast<size_t>(p) * sizeof(int32_t)) != 0) {
+                    all_eq = false;
+                    break;
+                }
             }
+            if (all_eq) return true;
         }
-        if (all_eq) return true;
     }
-    const int32_t med_reps = in_thinking ? 3 : 5;
+    const int32_t med_reps = in_thinking ? 4 : 5;
     for (int32_t p = 9; p <= 64 && med_reps * p <= n; ++p) {
         const int32_t* a = &base[n - p];
         bool all_eq = true;
@@ -2422,12 +2428,12 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
             __atomic_thread_fence(__ATOMIC_RELEASE);
         }
         // Pin the System Prompt + `# Tools` protocol prefix (up to 4,096 tokens = 1,024 groups) in Hot-VRAM-INT8!
-        // Scan up to 16,384 tokens for the first `<｜hy_end:opensource｜>` (eos_token_id=120025) so 4K-12K
-        // coding-agent system prompts NEVER miss end_id and collapse back to `pin_sys=64`!
+        // Scan up to 65,536 tokens for the first `<｜hy_end:opensource｜>` (eos_token_id=120025) so 4K-32K
+        // coding-agent system+tools prompts NEVER miss end_id and collapse back to `pin_sys=64`!
+        int32_t sys_end_tok = 64;
         {
             const int32_t end_id = cfg_.eos_token_id;
-            int32_t sys_end_tok = 64;
-            const size_t scan_lim = std::min<size_t>(ids.size(), 16384);
+            const size_t scan_lim = std::min<size_t>(ids.size(), 65536);
             for (size_t k = 16; k < scan_lim; ++k) {
                 if (ids[k] == end_id) {
                     sys_end_tok = static_cast<int32_t>(k + 1);
@@ -2436,8 +2442,8 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
             }
             hot_vram_sink_g_ = std::clamp((sys_end_tok + 3) >> 2, 16, 1024);
         }
-        std::printf("[HuaTeng Tier-2 UVA] Activated %dK Pinned Host UVA + 12/12 DSA (prompt=%zu tok | pin_sys=%d tok | noise_g=%d anchor_g=%d bp_g=%d%s)\n",
-                    target_uva / 1024, ids.size(), hot_vram_sink_g_ * 4, last_salience_prof_.noise_groups,
+        std::printf("[HuaTeng Tier-2 UVA] Activated %dK Pinned Host UVA + 12/12 DSA (prompt=%zu tok | sys_end=%d pin_sys=%d tok | noise_g=%d anchor_g=%d bp_g=%d%s)\n",
+                    target_uva / 1024, ids.size(), sys_end_tok, hot_vram_sink_g_ * 4, last_salience_prof_.noise_groups,
                     last_salience_prof_.anchor_groups, last_salience_prof_.boilerplate_groups,
                     can_inc_sal ? " | inc_sal=ON" : "");
     }
@@ -3240,7 +3246,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                 *out_tok_per_sec = static_cast<double>(generated.size()) / sec;
             }
             double avg_emit = spec_steps > 0 ? (static_cast<double>(spec_total_accepted + spec_steps) / spec_steps) : 1.0;
-            std::printf("[HuaTeng Coupled Spec | T=%.2f lc=%d K=%d b0=%.2f p0=%.2f%s] Prefill %zu tok in %.1f ms (%.1f tok/s | cached=%d) | Decode %zu tok in %.1f ms (%.1f tok/s) | spec_emit=%.2f/step (draft=%.2fms verify=%.2fms v2=%.1f v3=%.1f v4=%.1f v7=%.1f mem_hits=%d m1=%d)\n",
+            std::printf("[HuaTeng Coupled Spec | T=%.2f lc=%d K=%d b0=%.2f p0=%.2f%s] Prefill %zu tok in %.1f ms (%.1f tok/s | cached=%d) | Decode %zu tok in %.1f ms (%.1f tok/s) | spec_emit=%.2f/step (draft=%.2fms verify=%.2fms v2=%.1f v3=%.1f v4=%.1f v7=%.1f mem_hits=%d m1=%d) | rtok=%d fc=%d lb=%d\n",
                         spec_temp, dfly_fuse_mode_, spec_num_draft_, dfly_gate_.depth_bias[0], dfly_gate_.p0_ema,
                         was_hot_uva ? " HOT-VRAM" : "",
                         ids.size(), pf_sec * 1000.0, ids.size() / std::max(pf_sec, 1e-6), reported_cached_toks,
@@ -3252,7 +3258,8 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                         dfly_gate_.verify_seen[3] ? dfly_gate_.verify_ms_ema[3] : 0.0,
                         dfly_gate_.verify_seen[4] ? dfly_gate_.verify_ms_ema[4] : 0.0,
                         dfly_gate_.verify_seen[7] ? dfly_gate_.verify_ms_ema[7] : 0.0,
-                        spec_mem_hits, single_steps);
+                        spec_mem_hits, single_steps,
+                        think_toks, forced_close_think_flag ? 1 : 0, hit_loop_flag ? 1 : 0);
             out_text = tokenizer_.decode(generated);
             if (out_outcome) {
                 out_outcome->prompt_tokens = static_cast<int32_t>(ids.size());
