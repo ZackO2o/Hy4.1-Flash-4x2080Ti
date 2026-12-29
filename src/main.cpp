@@ -154,14 +154,32 @@ int main(int argc, char** argv) {
     // Default to blazing-fast Global TP=4 / EP=4 + CUDA Graph runner when 4 GPUs are available!
     if (!use_pp4 && ngpus == 4) {
         huateng::Hy41Tp4Runner tp4;
+        // Prefer Exact BF16 Writer Overlay (v3 Epistemic-Orthogonalized: 0 extra VRAM, 0 runtime overhead)
+        std::string overlay_path;
+        if (uncensor_default_on) {
+            if (!uncensor_pack.empty() && uncensor_pack.find("writers") != std::string::npos) {
+                overlay_path = uncensor_pack;
+                uncensor_pack.clear();
+            } else if (uncensor_pack.empty() && serve_mode) {
+                std::ifstream fcheck_v3("/data/adapters/hy41_uncensor_v3_writers.safetensors");
+                if (fcheck_v3.good()) overlay_path = "/data/adapters/hy41_uncensor_v3_writers.safetensors";
+            }
+        }
+        if (!overlay_path.empty()) {
+            auto ost = tp4.set_uncensor_overlay(overlay_path);
+            if (!ost) {
+                std::fprintf(stderr, "[HuaTeng] Warning: failed to open uncensor overlay '%s': %s\n",
+                             overlay_path.c_str(), ost.message.c_str());
+            }
+        }
         auto st = tp4.load_model(opts.model_dir, mem, gpu_numa, opts.max_seq_len);
         if (!st) {
             std::fprintf(stderr, "[HuaTeng TP4] Model load failed: %s\n", st.message.c_str());
             return 1;
         }
         tp4.set_spec_config(num_draft, dfly_mode);
-        // Auto-load best available Rank-2 Uncensoring Switch in --serve mode
-        if (uncensor_pack.empty() && serve_mode) {
+        // Fallback to legacy Rank-2 Post-Norm Uncensoring Switch only if no Exact Writer Overlay was applied
+        if (!tp4.uncensor_loaded() && uncensor_pack.empty() && serve_mode) {
             std::ifstream fcheck_m("/data/adapters/hy41_uncensor_r2_magnus.safetensors");
             if (fcheck_m.good()) {
                 uncensor_pack = "/data/adapters/hy41_uncensor_r2_magnus.safetensors";
@@ -170,7 +188,7 @@ int main(int argc, char** argv) {
                 if (fcheck.good()) uncensor_pack = "/data/adapters/hy41_uncensor_r2.safetensors";
             }
         }
-        if (!uncensor_pack.empty()) {
+        if (!tp4.uncensor_loaded() && !uncensor_pack.empty()) {
             auto ust = tp4.load_uncensor_pack(uncensor_pack, uncensor_default_on);
             if (!ust) {
                 std::fprintf(stderr, "[HuaTeng] Warning: failed to load uncensor pack '%s': %s\n",

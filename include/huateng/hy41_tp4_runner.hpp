@@ -585,7 +585,8 @@ public:
                                int32_t uncensor_override = -1,
                                GenerateOutcome* out_outcome = nullptr);
 
-    // Static-Graph-Compatible Zero-Overhead Rank-2 Post-Norm Uncensoring Switch!
+    // Static-Graph-Compatible Zero-Overhead Uncensoring (Exact BF16 Writer Overlay OR Rank-2 Post-Norm Switch)
+    Status set_uncensor_overlay(const std::string& safetensors_path);
     Status load_uncensor_pack(const std::string& safetensors_path, bool enable_by_default = true);
     void set_uncensor_default(bool enabled);
     bool uncensor_default() const { return uncensor_loaded_ && uncensor_default_.load(); }
@@ -1129,6 +1130,14 @@ private:
     std::condition_variable req_cv_;
     std::vector<std::shared_ptr<PendingHttpReq>> pending_reqs_;
     bool engine_busy_ = false;
+
+    // Exact BF16 Writer Overlay (zero extra VRAM, zero runtime overhead; unmapped right after upload)
+    // Covers full calibrated L10..L41 two-stage epistemic-orthogonalized writer window (96 writers)!
+    std::unique_ptr<WeightLoader> unc_overlay_;
+    bool has_unc_overlay_ = false;
+    int32_t unc_overlay_min_l_ = 10;
+    int32_t unc_overlay_max_l_ = 41;
+    std::atomic<int32_t> unc_overlay_applied_{0};
 
     // Static-Graph-Compatible Rank-2 Uncensoring Pack (~4.1 MiB/GPU, 1 us GPU flag switch!)
     bool uncensor_loaded_ = false;

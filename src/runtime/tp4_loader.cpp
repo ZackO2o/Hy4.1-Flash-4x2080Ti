@@ -1161,8 +1161,15 @@ Status Hy41Tp4Runner::upload_layer_shard(int32_t l, int32_t rank, TieredMemoryMa
                              &w.linear_gate_i8, &w.linear_gate_scales);
     }
 
-    const auto* op_s = loader_.find(p + "self_attn.o_proj.weight_scale");
-    if (op_s) {
+    const bool use_ov_l = has_unc_overlay_ && unc_overlay_ && (l >= unc_overlay_min_l_ && l <= unc_overlay_max_l_);
+    const auto* ov_o = use_ov_l ? unc_overlay_->find(p + "self_attn.o_proj.weight") : nullptr;
+    if (ov_o) {
+        if (rank == 0) unc_overlay_applied_.fetch_add(1, std::memory_order_relaxed);
+        build_cert_int8_cols(ov_o,
+                             h_off * 256, static_cast<size_t>(H_loc) * 256,
+                             cfg_.hidden_size, static_cast<size_t>(H) * 256, rank, mem,
+                             &w.o_proj_i8, &w.o_proj_scales);
+    } else if (const auto* op_s = loader_.find(p + "self_attn.o_proj.weight_scale")) {
         build_cert_int8_from_fp8_cols(loader_.find(p + "self_attn.o_proj.weight"), op_s,
                                       h_off * 256, static_cast<size_t>(H_loc) * 256,
                                       cfg_.hidden_size, static_cast<size_t>(H) * 256, rank, mem,
@@ -1190,13 +1197,19 @@ Status Hy41Tp4Runner::upload_layer_shard(int32_t l, int32_t rank, TieredMemoryMa
             pair_half * (cfg_.n_routed_experts / 2), cfg_.n_routed_experts / 2, cfg_.hidden_size, rank, mem);
         w.router_bias         = upload_fp32_full(loader_.find(p + "mlp.gate.e_score_correction_bias"), rank, mem);
         build_cert_int8_rows(loader_.find(p + "mlp.routed_expert_down_proj.weight"), pair_half * (cfg_.routed_expert_hidden_size / 2), cfg_.routed_expert_hidden_size / 2, rank, mem, &w.routed_down_i8, &w.routed_down_scales);
-        build_cert_int8_rows(loader_.find(p + "mlp.routed_expert_up_proj.weight"),   pair_half * (cfg_.hidden_size / 2), cfg_.hidden_size / 2, rank, mem, &w.routed_up_i8, &w.routed_up_scales);
+        const auto* ov_rup = use_ov_l ? unc_overlay_->find(p + "mlp.routed_expert_up_proj.weight") : nullptr;
+        if (ov_rup && rank == 0) unc_overlay_applied_.fetch_add(1, std::memory_order_relaxed);
+        build_cert_int8_rows(ov_rup ? ov_rup : loader_.find(p + "mlp.routed_expert_up_proj.weight"),
+                             pair_half * (cfg_.hidden_size / 2), cfg_.hidden_size / 2, rank, mem, &w.routed_up_i8, &w.routed_up_scales);
 
         const size_t sh_loc = 1536 / kRanks; // 384
         const size_t sh_off = static_cast<size_t>(rank) * sh_loc;
         build_cert_int8_rows(loader_.find(p + "mlp.shared_experts.gate_proj.weight"), sh_off, sh_loc, rank, mem, &w.shared_gate_i8, &w.shared_gate_scales);
         build_cert_int8_rows(loader_.find(p + "mlp.shared_experts.up_proj.weight"),   sh_off, sh_loc, rank, mem, &w.shared_up_i8,   &w.shared_up_scales);
-        build_cert_int8_cols(loader_.find(p + "mlp.shared_experts.down_proj.weight"), sh_off, sh_loc, cfg_.hidden_size, 1536, rank, mem, &w.shared_down_i8, &w.shared_down_scales);
+        const auto* ov_sdn = use_ov_l ? unc_overlay_->find(p + "mlp.shared_experts.down_proj.weight") : nullptr;
+        if (ov_sdn && rank == 0) unc_overlay_applied_.fetch_add(1, std::memory_order_relaxed);
+        build_cert_int8_cols(ov_sdn ? ov_sdn : loader_.find(p + "mlp.shared_experts.down_proj.weight"),
+                             sh_off, sh_loc, cfg_.hidden_size, 1536, rank, mem, &w.shared_down_i8, &w.shared_down_scales);
         w.combine_output_norm = upload_fp32_full(loader_.find(p + "mlp.combine_output_norm.weight"), rank, mem);
     }
     return Status::OK();
@@ -1442,6 +1455,17 @@ Status Hy41Tp4Runner::load_model(const std::string& model_dir,
     }
     for (auto& th : sh_ths) th.join();
     for (int r = 0; r < kRanks; ++r) if (!sh_st[r]) return sh_st[r];
+    if (has_unc_overlay_) {
+        const int32_t n_ov = unc_overlay_applied_.load(std::memory_order_relaxed);
+        unc_overlay_.reset(); // Immediately unmap overlay file after Cert-INT8 GPU upload!
+        has_unc_overlay_ = false;
+        if (n_ov > 0) {
+            uncensor_loaded_ = true;
+            uncensor_default_.store(true);
+            std::printf("[HuaTeng Uncensor] Exact BF16 Writer Overlay applied (%s | L%d..L%d | %d writers | 0 extra VRAM | 0 runtime overhead | default=ON)\n",
+                        uncensor_pack_path_.c_str(), unc_overlay_min_l_, unc_overlay_max_l_, n_ov);
+        }
+    }
 
     // 4. Allocate exact 20,992-shard Intra-Expert TP=4 VRAM slab on each GPU (17.84 GiB/GPU -> ZERO router skew!)
     const size_t shard_bytes = 3ULL * (static_cast<size_t>(384) * 192 * 4 + static_cast<size_t>(384) * 12 * 2); // 912,384 B
@@ -1698,6 +1722,26 @@ Status Hy41Tp4Runner::load_dfly_tp4(TieredMemoryManager& mem) {
 }
 
 
+Status Hy41Tp4Runner::set_uncensor_overlay(const std::string& safetensors_path) {
+    auto wl = std::make_unique<WeightLoader>();
+    auto st = wl->open_safetensors_file(safetensors_path);
+    if (!st) return st;
+    if (wl->num_tensors() == 0) {
+        return Status::Error("Uncensor overlay contains 0 tensors: " + safetensors_path);
+    }
+    if (const char* e = std::getenv("HUATENG_UNC_OVERLAY_MIN_LAYER"); e && e[0]) {
+        unc_overlay_min_l_ = std::clamp(std::atoi(e), 0, 41);
+    }
+    if (const char* e = std::getenv("HUATENG_UNC_OVERLAY_MAX_LAYER"); e && e[0]) {
+        unc_overlay_max_l_ = std::clamp(std::atoi(e), 0, 41);
+    }
+    unc_overlay_ = std::move(wl);
+    has_unc_overlay_ = true;
+    unc_overlay_applied_.store(0, std::memory_order_relaxed);
+    uncensor_pack_path_ = safetensors_path;
+    return Status::OK();
+}
+
 Status Hy41Tp4Runner::load_uncensor_pack(const std::string& safetensors_path, bool enable_by_default) {
     if (!loaded_) return Status::Error("Hy41Tp4Runner must be loaded before load_uncensor_pack");
     WeightLoader wl;
@@ -1898,6 +1942,7 @@ void Hy41Tp4Runner::set_uncensor_runtime_flag(bool enabled) {
     if (!uncensor_loaded_) return;
     const int32_t v = enabled ? 1 : 0;
     for (int r = 0; r < kRanks; ++r) {
+        if (!d_uncensor_enabled_[r]) continue;
         cudaSetDevice(r);
         cudaMemcpyAsync(d_uncensor_enabled_[r], &v, sizeof(int32_t), cudaMemcpyHostToDevice, streams_[r]);
     }
