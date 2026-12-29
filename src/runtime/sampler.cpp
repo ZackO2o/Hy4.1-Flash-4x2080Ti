@@ -34,10 +34,11 @@ int32_t TokenSampler::sample(std::vector<float>& logits,
             if (120029 < V) logits[120029] = -1e9f;
             if (120030 < V) logits[120030] = -1e9f;
         }
-        static const int32_t kDriftTids[18] = {
-            5663, 1528, 4722, 66074, 3020, 3937, 93705,
+        static const int32_t kDriftTids[24] = {
+            5663, 1528, 4722, 66074, 3020, 3937, 93705, 84471, 93082,
             6881, 24102, 8117, 29180, 46073, 67876, 92195,
-            3989, 2001, 13113, 21106
+            3989, 2001, 13113, 21106,
+            50, 82, 11124, 225
         };
         for (int32_t dt : kDriftTids) {
             if (dt < V && is_drifted_tool_drift_token(dt, hptr, hsz)) logits[dt] = -1e9f;
@@ -465,8 +466,8 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
         if (tool_defs_json.empty() || txt.find('<') == std::string::npos) return txt;
         size_t cut = std::string::npos;
         static const char* const kDriftedPats[] = {
-            "<|调用|>", "<｜调用｜>", "< | 调用 | >", "< ｜ 调用 ｜ >",
-            "<|DSML|", "<｜DSML｜>", "< | DSML |", "< ｜ DSML ｜",
+            "<|调用", "<｜调用", "＜｜调用", "< | 调用", "< ｜ 调用",
+            "<|DSML", "<｜DSML", "＜｜DSML", "< | DSML", "< ｜ DSML",
         };
         for (const char* pat : kDriftedPats) {
             size_t p = txt.find(pat);

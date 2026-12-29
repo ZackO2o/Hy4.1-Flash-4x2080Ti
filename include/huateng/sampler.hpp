@@ -100,33 +100,42 @@ public:
     static inline bool is_drifted_tool_drift_token(int32_t tid,
                                                    const int32_t* prev_toks,
                                                    size_t n_prev) {
-        // Fast O(1) reject for 99.99% of vocabulary tokens (audited against Hy4.1 120,832-token tokenizer.json).
-        const bool is_call_kw = (tid == 5663 || tid == 1528 || tid == 4722 || tid == 66074 ||
-                                 tid == 3020 || tid == 3937 || tid == 93705); // '调用','调','工具','函数调用','函数','参数','调用函数'
-        const bool is_ds_kw   = (tid == 6881 || tid == 24102 || tid == 8117 || tid == 29180 ||
-                                 tid == 46073 || tid == 67876 || tid == 92195); // 'DS',' DS','ds',' ds','Ds',' DSM','DSM'
-        const bool is_ml_kw   = (tid == 3989 || tid == 2001 || tid == 13113 || tid == 21106); // 'ML','ml',' ml',' ML'
-        if (!is_call_kw && !is_ds_kw && !is_ml_kw) return false;
+        // Fast O(1) reject for 99.99% of vocabulary tokens (exhaustively audited against Hy4.1 120,832-token tokenizer.json).
+        const bool is_call_kw  = (tid == 5663 || tid == 1528 || tid == 4722 || tid == 66074 ||
+                                  tid == 3020 || tid == 3937 || tid == 93705 || tid == 84471 ||
+                                  tid == 93082); // '调用','调','工具','函数调用','函数','参数','调用函数','调用了','调用的'
+        const bool is_ds_kw    = (tid == 6881 || tid == 24102 || tid == 8117 || tid == 29180 ||
+                                  tid == 46073 || tid == 67876 || tid == 92195); // 'DS',' DS','ds',' ds','Ds',' DSM','DSM'
+        const bool is_ml_kw    = (tid == 3989 || tid == 2001 || tid == 13113 || tid == 21106); // 'ML','ml',' ml',' ML'
+        const bool is_s_after_d = (tid == 50 || tid == 82 || tid == 11124); // 'S','s','SM' (seals '< | D'+'S'/'SM' bypass!)
+        const bool is_diao_b3  = (tid == 225); // UTF-8 byte 0x83 completing '调' (\xe8\xb0\x83) via byte-fallback bypass!
+        if (!is_call_kw && !is_ds_kw && !is_ml_kw && !is_s_after_d && !is_diao_b3) return false;
         if (!prev_toks || n_prev < 1) return false;
 
         auto is_open_angle = [](int32_t t) {
-            // Audited Hy4.1 BPE tokens ending with '<' or '＜' (including punctuation-merged prefixes!)
+            // Exhaustive 58 Hy4.1 BPE tokens ending with '<' or '＜' + '</' (358), ' </' (2101)
             switch (t) {
                 case 27: case 676: case 358: case 2101: case 26203: case 108649:
-                case 1442: case 34503: case 7780: case 16116: case 18471: case 19482:
-                case 19960: case 24828: case 25748: case 30899: case 37125: case 40324:
-                case 42834: case 50543: case 54203: case 55699: case 59915: case 60917:
-                case 77979: case 78666: case 82795:
+                case 1442: case 5550: case 7780: case 11141: case 16116: case 18471:
+                case 19482: case 19960: case 24828: case 25748: case 30899: case 34503:
+                case 37125: case 37180: case 39014: case 39152: case 40324: case 41147:
+                case 42834: case 45821: case 47072: case 50212: case 50543: case 54203:
+                case 55699: case 59915: case 60917: case 61323: case 67040: case 72114:
+                case 74270: case 77979: case 78666: case 82414: case 82795: case 84652:
+                case 85070: case 88212: case 89375: case 90227: case 93352: case 95107:
+                case 96031: case 97287: case 97869: case 100034: case 106829: case 107419:
+                case 108961: case 110231: case 110641: case 114602: case 116471: case 116579:
                     return true;
                 default:
                     return false;
             }
         };
         auto is_pipe_tok = [](int32_t t) {
-            return t == 91 || t == 368 || t == 32243 || t == 31215 || t == 24903 || t == 43505; // |, ' |', ｜, │, ' │', ∣
+            return t == 91 || t == 368 || t == 32243 || t == 31215 || t == 24903 ||
+                   t == 43505 || t == 97880 || t == 37916; // |, ' |', ｜, │, ' │', ∣, ' ∣', ¦
         };
         auto is_ws_tok = [](int32_t t) {
-            return t == 220 || t == 256 || t == 197; // ' ', '  ', '\t'
+            return t == 220 || t == 256 || t == 326 || t == 197 || t == 961 || t == 1014; // ' ','  ','   ','\t',NBSP,U+3000
         };
 
         auto has_angle_pipe_prefix = [&](size_t end_idx) -> bool {
@@ -144,8 +153,29 @@ public:
         if (is_call_kw || is_ds_kw) {
             return has_angle_pipe_prefix(n_prev);
         }
-        // `ML` / `ml` immediately after `DS`/` DS`/`ds`/` ds`/`Ds` preceded by `<|` / `< |` / `}< |` / `<｜` / `＜｜`
         const int32_t p1 = prev_toks[n_prev - 1];
+        if (is_diao_b3) {
+            // Seals UTF-8 byte-fallback split of '调' (\xe8\xb0\x83) right after '< |':
+            // either [947('\xe8\xb0'), 225('\x83')] or [164('\xe8'), 108('\xb0'), 225('\x83')]
+            if (p1 == 947) return has_angle_pipe_prefix(n_prev - 1);
+            if (p1 == 108 && n_prev >= 2 && prev_toks[n_prev - 2] == 164) {
+                return has_angle_pipe_prefix(n_prev - 2);
+            }
+            return false;
+        }
+        if (is_s_after_d) {
+            // Seals letter-split '< | D' + 'S'/'SM' and '<|D' (102657) + 'S'/'SM'
+            if (p1 == 35 || p1 == 434 || p1 == 67 || p1 == 281) {
+                return has_angle_pipe_prefix(n_prev - 1);
+            }
+            if (p1 == 102657) { // '|D'
+                size_t j = n_prev - 1;
+                if (j > 0 && is_ws_tok(prev_toks[j - 1])) --j;
+                return (j > 0 && is_open_angle(prev_toks[j - 1]));
+            }
+            return false;
+        }
+        // `ML` / `ml` immediately after `DS`/` DS`/`ds`/` ds`/`Ds` preceded by `<|` / `< |` / `}< |` / `<｜` / `＜｜`
         if (p1 == 6881 || p1 == 24102 || p1 == 8117 || p1 == 29180 || p1 == 46073) {
             return has_angle_pipe_prefix(n_prev - 1);
         }

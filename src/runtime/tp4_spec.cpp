@@ -1063,21 +1063,21 @@ void Hy41Tp4Runner::verify_block_tp4(const std::vector<int32_t>& block_tokens, i
     }
 
     for (int m = 0; m < M; ++m) {
-        int32_t prev6[6] = {-1, -1, -1, -1, -1, -1};
+        int32_t prev8[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
         size_t np = 0;
-        const size_t need_hist = (m < 5) ? static_cast<size_t>(5 - m) : 0;
+        const size_t need_hist = (m < 7) ? static_cast<size_t>(7 - m) : 0;
         if (need_hist > 0 && history_opt && history_opt->size() > 1) {
             // Note: history_opt->back() == block_tokens[0], so take tokens strictly before back()
             const size_t avail = history_opt->size() - 1;
             const size_t take = std::min(need_hist, avail);
             const size_t beg = avail - take;
-            for (size_t k = 0; k < take; ++k) prev6[np++] = (*history_opt)[beg + k];
+            for (size_t k = 0; k < take; ++k) prev8[np++] = (*history_opt)[beg + k];
         }
-        const int32_t b_beg = std::max(0, m - 5);
-        for (int32_t k = b_beg; k <= m && np < 6; ++k) prev6[np++] = block_tokens[k];
+        const int32_t b_beg = std::max(0, m - 7);
+        for (int32_t k = b_beg; k <= m && np < 8; ++k) prev8[np++] = block_tokens[k];
         out_target_tokens[m] = pick_greedy_spec_token(
             h_spec_max_val_, h_spec_max_idx_, h_spec_state_, m, kRanks,
-            cfg_.eos_token_id, sp_opt, history_opt, prev6, np);
+            cfg_.eos_token_id, sp_opt, history_opt, prev8, np);
     }
 }
 
@@ -1779,24 +1779,24 @@ void Hy41Tp4Runner::verify_tree_tp4(const SpecTree& tree, int32_t start_pos,
     }
 
     for (int m = 0; m < M; ++m) {
-        int32_t chain[6] = {-1, -1, -1, -1, -1, -1};
+        int32_t chain[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
         int32_t clen = 0;
-        for (int32_t p = m; p >= 0 && clen < 6; p = tree.parent[p]) {
+        for (int32_t p = m; p >= 0 && clen < 8; p = tree.parent[p]) {
             chain[clen++] = tree.toks[p];
         }
-        int32_t prev6[6] = {-1, -1, -1, -1, -1, -1};
+        int32_t prev8[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
         size_t np = 0;
-        const size_t need_hist = (clen < 6) ? static_cast<size_t>(6 - clen) : 0;
+        const size_t need_hist = (clen < 8) ? static_cast<size_t>(8 - clen) : 0;
         if (need_hist > 0 && history_opt && history_opt->size() > 1) {
             const size_t avail = history_opt->size() - 1;
             const size_t take = std::min(need_hist, avail);
             const size_t beg = avail - take;
-            for (size_t k = 0; k < take; ++k) prev6[np++] = (*history_opt)[beg + k];
+            for (size_t k = 0; k < take; ++k) prev8[np++] = (*history_opt)[beg + k];
         }
-        for (int32_t k = clen - 1; k >= 0 && np < 6; --k) prev6[np++] = chain[k];
+        for (int32_t k = clen - 1; k >= 0 && np < 8; --k) prev8[np++] = chain[k];
         out_target_tokens[m] = pick_greedy_spec_token(
             h_spec_max_val_, h_spec_max_idx_, h_spec_state_, m, kRanks,
-            cfg_.eos_token_id, sp_opt, history_opt, prev6, np);
+            cfg_.eos_token_id, sp_opt, history_opt, prev8, np);
     }
 }
 
