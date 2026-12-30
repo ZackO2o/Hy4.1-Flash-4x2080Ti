@@ -82,6 +82,13 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--ep4") == 0 || std::strcmp(argv[i], "--tp4") == 0) {
             opts.parallel_mode = huateng::ParallelMode::GLOBAL_EP4;
             use_pp4 = false;
+        } else if (std::strcmp(argv[i], "--tp") == 0 && i + 1 < argc) {
+            const char* tv = argv[++i];
+            if (std::strcmp(tv, "auto") != 0) {
+                int req_tp = std::atoi(tv);
+                if (req_tp >= 2 && req_tp <= 4) opts.num_gpus = req_tp;
+            }
+            use_pp4 = false;
         } else if (std::strcmp(argv[i], "--pp4") == 0) {
             use_pp4 = true;
         } else if (std::strcmp(argv[i], "--no-graph") == 0) {
@@ -151,18 +158,25 @@ int main(int argc, char** argv) {
     huateng::TieredMemoryManager mem;
     huateng::AdapterManager adapters;
 
-    // Default to blazing-fast Global TP=4 / EP=4 + CUDA Graph runner when 4 GPUs are available!
-    if (!use_pp4 && ngpus == 4) {
+    // Default to blazing-fast Global TP=N (N = 2, 3, or 4) + CUDA/HIP Graph runner!
+    if (!use_pp4 && ngpus >= 2 && ngpus <= 4) {
         huateng::Hy41Tp4Runner tp4;
-        // Prefer Exact BF16 Writer Overlay (v3 Epistemic-Orthogonalized: 0 extra VRAM, 0 runtime overhead)
+        // Prefer Exact BF16 Writer Overlay (v5/v3: 0 extra VRAM, 0 runtime overhead)
         std::string overlay_path;
         if (uncensor_default_on) {
             if (!uncensor_pack.empty() && uncensor_pack.find("writers") != std::string::npos) {
                 overlay_path = uncensor_pack;
                 uncensor_pack.clear();
             } else if (uncensor_pack.empty() && serve_mode) {
-                std::ifstream fcheck_v3("/data/adapters/hy41_uncensor_v3_writers.safetensors");
-                if (fcheck_v3.good()) overlay_path = "/data/adapters/hy41_uncensor_v3_writers.safetensors";
+                const char* candidates[] = {
+                    "/models/adapters/hy41_uncensor_v5_writers.safetensors",
+                    "/data/adapters/hy41_uncensor_v5_writers.safetensors",
+                    "/data/adapters/hy41_uncensor_v3_writers.safetensors"
+                };
+                for (const char* cand : candidates) {
+                    std::ifstream fc(cand);
+                    if (fc.good()) { overlay_path = cand; break; }
+                }
             }
         }
         if (!overlay_path.empty()) {

@@ -160,8 +160,11 @@ struct Tp4LayerShard {
     const int8_t* shared_down_i8 = nullptr;   // [3072, 384] Cert-INT8
     const float*  shared_down_scales = nullptr;
 
-    // Intra-Expert TP=4 slab base slot offset for this layer: (layer_id - 1) * 512
-    int32_t      layer_slot_offset = 0;
+    // Intra-Expert TP=N slab pointer & base slot offset for this layer:
+    //   - VRAM-resident layers [1..vram_moe_layers_]: points to GPU VRAM hot slab
+    //   - Overflow layers [vram_moe_layers_+1..41]: points to mapped Pinned-Host DDR4 slab (0 extra kernels!)
+    const uint8_t* expert_slab_ptr = nullptr;
+    int32_t        layer_slot_offset = 0;
 
     // Official 12-Layer DSA Compressed Indexer weights + 4-token partial group ring
     cuda_ops::DsaIndexerWeights dsa_idx;
@@ -208,10 +211,11 @@ struct Tp4RankScratch {
     float*   mlp_gate = nullptr;            // [3456] (L0 dense 3456 or shared 384)
     float*   mlp_up = nullptr;              // [3456]
     half*    mlp_mid = nullptr;             // [3456]
-    float*   local_logits = nullptr;        // [30208]
+    float*   local_logits = nullptr;        // [local_vocab]
     float*   lora_rank_scratch = nullptr;   // [128]
 
-    Status allocate(int32_t gpu_id, int32_t local_vocab);
+    Status allocate(int32_t gpu_id, int32_t local_vocab,
+                    int32_t max_h_loc = 16, int32_t dense_inter_loc = 3456);
     void free_all(int32_t gpu_id);
 };
 
@@ -252,7 +256,8 @@ struct Tp4PrefillScratch {
     cudaEvent_t  ev_dsa_rdy  = nullptr;
     cudaEvent_t  ev_dsa_done = nullptr;
 
-    Status allocate(int32_t gpu_id, int32_t m_max);
+    Status allocate(int32_t gpu_id, int32_t m_max,
+                    int32_t max_h_loc = 16, int32_t dense_inter_loc = 3456, int32_t moe_inter_loc = 384);
     void free_all(int32_t gpu_id);
 };
 
@@ -389,7 +394,8 @@ struct Tp4SpecScratch {
     float*   unc_alpha_M2 = nullptr;       // [32 * 2] fused FFN Rank-2 uncensor alpha
     cuda_ops::SpecMoeWorkspace moe_ws;
 
-    Status allocate(int32_t gpu_id, int32_t local_vocab);
+    Status allocate(int32_t gpu_id, int32_t local_vocab,
+                    int32_t max_h_loc = 16, int32_t dense_inter_loc = 3456, int32_t moe_inter_loc = 384);
     void free_all(int32_t gpu_id);
 };
 
@@ -963,7 +969,30 @@ private:
     static bool detect_repetition_loop(const std::vector<int32_t>& gen, bool in_thinking = false,
                                        size_t phase_start = 0, const BpeTokenizer* tok_opt = nullptr);
 
-    static constexpr int32_t kRanks = 4;
+    static constexpr int32_t kMaxRanks = 4;
+    int32_t num_ranks_ = 4;     // Runtime active GPU count: 2, 3, or 4 (universal multi-GPU recipes!)
+    bool    pcie_only_ = false; // True when NVLink P2P pairs unavailable (AMD 2/3/4x or PCIe-only NVIDIA)
+    int32_t vram_moe_layers_ = 41; // Layers [1..vram_moe_layers_] in VRAM; [vram_moe_layers_+1..41] in Pinned DDR4
+    size_t  expert_bytes_per_shard_ = 0;
+    void*   h_host_expert_slab_[kMaxRanks] = {};
+    uint8_t* d_host_expert_slab_[kMaxRanks] = {};
+    int32_t vocab_off_[kMaxRanks] = {};
+    int32_t vocab_cnt_[kMaxRanks] = {};
+    int32_t max_h_loc_ = 16;
+    int32_t dense_inter_loc_ = 3456;
+    int32_t moe_inter_loc_ = 384;
+
+    int32_t rank_heads_cnt(int32_t total_heads, int32_t r) const {
+        const int32_t base = total_heads / num_ranks_;
+        const int32_t rem  = total_heads % num_ranks_;
+        return base + (r < rem ? 1 : 0);
+    }
+    int32_t rank_heads_off(int32_t total_heads, int32_t r) const {
+        const int32_t base = total_heads / num_ranks_;
+        const int32_t rem  = total_heads % num_ranks_;
+        return r * base + std::min(r, rem);
+    }
+    int32_t eng_key_d_loc() const { return cfg_.hidden_size / num_ranks_; }
 
     Hy41Config cfg_;
     WeightLoader loader_;
@@ -973,30 +1002,30 @@ private:
 
     // Zero-copy pinned embed_tokens [120832, 3072] FP16 (0 MiB VRAM!) & step state
     half*         h_embed_pinned_ = nullptr;
-    half*         d_embed_ptr_[kRanks] = {};
+    half*         d_embed_ptr_[kMaxRanks] = {};
     Tp4StepState* h_step_ = nullptr;
-    Tp4StepState* d_step_ptr_[kRanks] = {};
+    Tp4StepState* d_step_ptr_[kMaxRanks] = {};
     Tp4SpecState* h_spec_state_ = nullptr;
-    Tp4SpecState* d_spec_state_[kRanks] = {};
+    Tp4SpecState* d_spec_state_[kMaxRanks] = {};
     Tp4BatchState* h_batch_state_ = nullptr;
-    Tp4BatchState* d_batch_state_[kRanks] = {};
-    float*         d_dsa_idx_scratch_[kRanks] = {}; // DSA Compressed Indexer scratchpad
+    Tp4BatchState* d_batch_state_[kMaxRanks] = {};
+    float*         d_dsa_idx_scratch_[kMaxRanks] = {}; // DSA Compressed Indexer scratchpad
     // Device arrays of 42 layer KV pointers/caps/swa flags for 1-launch <6us tree KV compaction
-    half**         d_kv_layer_ptrs_[kRanks] = {};
-    int32_t*       d_kv_layer_caps_[kRanks] = {};
-    uint8_t*       d_kv_layer_is_swa_[kRanks] = {};
+    half**         d_kv_layer_ptrs_[kMaxRanks] = {};
+    int32_t*       d_kv_layer_caps_[kMaxRanks] = {};
+    uint8_t*       d_kv_layer_is_swa_[kMaxRanks] = {};
 
-    // Per-rank replicated head/norm + Two-Stage 0-ULP HeadScreen LM Head (30,208 rows/GPU!)
-    float*    d_hc_head_fn_[kRanks] = {};
-    float*    d_hc_head_base_[kRanks] = {};
-    float*    d_hc_head_scale_[kRanks] = {};
-    float*    d_final_norm_[kRanks] = {};
-    half*     d_lm_head_fp16_[kRanks] = {};     // [30208, 3072] exact FP16 (177 MiB/GPU -> 0-ULP Top-64 exact!)
-    uint32_t* d_lm_head_i4_[kRanks] = {};       // [30208, 384]  INT4-G128 lane-strided screen (44.25 MiB/GPU)
-    half*     d_lm_head_i4_s_[kRanks] = {};     // [30208, 24]   FP16 scales (1.38 MiB/GPU)
+    // Per-rank replicated head/norm + Two-Stage 0-ULP HeadScreen LM Head
+    float*    d_hc_head_fn_[kMaxRanks] = {};
+    float*    d_hc_head_base_[kMaxRanks] = {};
+    float*    d_hc_head_scale_[kMaxRanks] = {};
+    float*    d_final_norm_[kMaxRanks] = {};
+    half*     d_lm_head_fp16_[kMaxRanks] = {};     // [vocab_cnt_[r], 3072] exact FP16
+    uint32_t* d_lm_head_i4_[kMaxRanks] = {};       // [vocab_cnt_[r], 384]  INT4-G128 lane-strided screen
+    half*     d_lm_head_i4_s_[kMaxRanks] = {};     // [vocab_cnt_[r], 24]   FP16 scales
     int32_t   local_vocab_ = 0;
 
-    // TP=4 FP16 27-Layer AnyRes-ViT + Perceive Projector (205 MiB/GPU + 67 MiB perceive on rank 0)
+    // TP=N FP16 27-Layer AnyRes-ViT + Perceive Projector (205 MiB/GPU + 67 MiB perceive on rank 0)
     struct VitTp4Shard {
         bool loaded = false;
         int32_t num_layers = 27;
@@ -1012,7 +1041,7 @@ private:
         const float* perceive_p2_b = nullptr;   // [3072]
         const half*  image_newline = nullptr;   // [3072]
     };
-    VitTp4Shard vit_[kRanks];
+    VitTp4Shard vit_[kMaxRanks];
 
     // Native Zero-VRAM-Table 63.5B Engram Memory (4 layers x 31.68 GB mmap DDR4 + 192 KB zero-copy small-M)
     struct EngramHostLayer {
@@ -1034,16 +1063,16 @@ private:
     bool engram_fp8_rt_ = false;
     EngramHostLayer engram_host_[4];
     EngramSmallState* h_engram_small_ = nullptr;
-    EngramSmallState* d_engram_small_[kRanks] = {};
+    EngramSmallState* d_engram_small_[kMaxRanks] = {};
     std::vector<int32_t> solo_kv_toks_;        // Exact solo KV token history indexed by pos for Engram n-grams!
     std::thread engram_prewarm_thread_;        // Async background DDR4 page-cache prewarm (0 NVMe faults!)
     std::atomic<bool> engram_prewarm_done_{false};
 
-    std::vector<Tp4LayerShard> shards_[kRanks]; // [4][42]
-    Tp4RankScratch scratch_[kRanks];
-    Tp4PrefillScratch pf_[kRanks];
-    DflyTp4Shard dfly_[kRanks];
-    Tp4SpecScratch spec_[kRanks];
+    std::vector<Tp4LayerShard> shards_[kMaxRanks]; // [num_ranks_][42]
+    Tp4RankScratch scratch_[kMaxRanks];
+    Tp4PrefillScratch pf_[kMaxRanks];
+    DflyTp4Shard dfly_[kMaxRanks];
+    Tp4SpecScratch spec_[kMaxRanks];
     SpecMemDrafter spec_mem_;
     float*   h_spec_max_val_ = nullptr; // pinned [4 * 32]
     int32_t* h_spec_max_idx_ = nullptr; // pinned [4 * 32]
@@ -1051,46 +1080,46 @@ private:
     int32_t  spec_num_draft_ = 7;       // Up to 7 draft tokens (adaptive controller selects optimal K!)
     int32_t  dfly_fuse_mode_ = 2;       // 2 = LC[hidden_norm(h), embed_norm(e)] pre-norm (highest acceptance!)
     bool pf_allocated_ = false;
-    std::unique_ptr<HybridKvCache> kv_caches_[kRanks];
-    cudaStream_t streams_[kRanks] = {};
+    std::unique_ptr<HybridKvCache> kv_caches_[kMaxRanks];
+    cudaStream_t streams_[kMaxRanks] = {};
     // Auxiliary per-GPU stream + events for concurrent DSA Indexer overlap behind q_b_proj
-    cudaStream_t aux_streams_[kRanks] = {};
-    cudaEvent_t  aux_start_ev_[kRanks] = {};
-    cudaEvent_t  aux_done_ev_[kRanks] = {};
+    cudaStream_t aux_streams_[kMaxRanks] = {};
+    cudaEvent_t  aux_start_ev_[kMaxRanks] = {};
+    cudaEvent_t  aux_done_ev_[kMaxRanks] = {};
     // Async root Engram precompute tag (overlapped behind DFly Stage-1 GPU draft)
     int32_t engram_root_ready_pos_ = -1;
     int32_t engram_root_ready_tok_ = -1;
-    int32_t gpu_slots_used_[kRanks] = {};
+    int32_t gpu_slots_used_[kMaxRanks] = {};
     std::vector<int32_t> gpu_numa_;
 
     // Captured static CUDA Graphs (1 per GPU) for ultra-low-overhead steady-state greedy & T>0 Top-64 decode
-    cudaGraph_t     graphs_[kRanks] = {};
-    cudaGraphExec_t graph_execs_[kRanks] = {};
+    cudaGraph_t     graphs_[kMaxRanks] = {};
+    cudaGraphExec_t graph_execs_[kMaxRanks] = {};
     bool            graphs_captured_ = false;
-    cudaGraph_t     top64_graphs_[kRanks] = {};
-    cudaGraphExec_t top64_graph_execs_[kRanks] = {};
+    cudaGraph_t     top64_graphs_[kMaxRanks] = {};
+    cudaGraphExec_t top64_graph_execs_[kMaxRanks] = {};
     bool            top64_graphs_captured_ = false;
 
     // 2-Segment Resident Static CUDA Graphs per M in 1..16 (SegA=L0..10, SegB=L11..41+Head -> hides 75% CPU Engram!)
-    cudaGraph_t     verify_graphs_[17][kRanks] = {};
-    cudaGraphExec_t verify_graph_execs_[17][kRanks] = {};
-    cudaGraph_t     verify_graphs_b_[17][kRanks] = {};
-    cudaGraphExec_t verify_graph_execs_b_[17][kRanks] = {};
+    cudaGraph_t     verify_graphs_[17][kMaxRanks] = {};
+    cudaGraphExec_t verify_graph_execs_[17][kMaxRanks] = {};
+    cudaGraph_t     verify_graphs_b_[17][kMaxRanks] = {};
+    cudaGraphExec_t verify_graph_execs_b_[17][kMaxRanks] = {};
     bool            verify_graphs_captured_[17] = {};
     std::vector<int32_t> verify_graph_lru_;
     void evict_verify_graphs(int32_t keep_max = 0);
 
     // Captured static CUDA Graphs per M in 1..7 for DFly2.1 Stage 1 drafting!
-    cudaGraph_t     dfly_graphs_[8][kRanks] = {};
-    cudaGraphExec_t dfly_graph_execs_[8][kRanks] = {};
+    cudaGraph_t     dfly_graphs_[8][kMaxRanks] = {};
+    cudaGraphExec_t dfly_graph_execs_[8][kMaxRanks] = {};
     bool            dfly_graphs_captured_[8] = {};
     bool            dfly_graphs_use_lc_[8] = {};
 
     // Captured static CUDA Graphs for DFly2.1 LC (M=1 single & M=2 sibling pair, 0 ungraphed launches!)
-    cudaGraph_t     dfly_lc_m1_graphs_[kRanks] = {};
-    cudaGraphExec_t dfly_lc_m1_graph_execs_[kRanks] = {};
-    cudaGraph_t     dfly_lc_m2_graphs_[kRanks] = {};
-    cudaGraphExec_t dfly_lc_m2_graph_execs_[kRanks] = {};
+    cudaGraph_t     dfly_lc_m1_graphs_[kMaxRanks] = {};
+    cudaGraphExec_t dfly_lc_m1_graph_execs_[kMaxRanks] = {};
+    cudaGraph_t     dfly_lc_m2_graphs_[kMaxRanks] = {};
+    cudaGraphExec_t dfly_lc_m2_graph_execs_[kMaxRanks] = {};
     bool            dfly_lc_graphs_captured_ = false;
     bool            dfly_lc_graphs_swap_ = false;
     bool            dfly_lc_graphs_normed_ = false;
@@ -1098,15 +1127,15 @@ private:
     Status          capture_dfly_lc_graphs(bool swap_lc, bool normed_h_lc, bool use_conf);
 
     // Captured static CUDA Graphs per B in 1..16 for Multi-Seq Batched DFly2.1 K=1 drafting!
-    cudaGraph_t     dfly_batch_graphs_[17][kRanks] = {};
-    cudaGraphExec_t dfly_batch_graph_execs_[17][kRanks] = {};
+    cudaGraph_t     dfly_batch_graphs_[17][kMaxRanks] = {};
+    cudaGraphExec_t dfly_batch_graph_execs_[17][kMaxRanks] = {};
     bool            dfly_batch_graphs_captured_[17] = {};
 
     // 2-Segment Bounded LRU Static CUDA Graphs (SegA=L0..10, SegB=L11..41+Head -> hides 75% CPU Engram on C=8/16!)
-    cudaGraph_t     batch_graphs_[33][kRanks] = {};
-    cudaGraphExec_t batch_graph_execs_[33][kRanks] = {};
-    cudaGraph_t     batch_graphs_b_[33][kRanks] = {};
-    cudaGraphExec_t batch_graph_execs_b_[33][kRanks] = {};
+    cudaGraph_t     batch_graphs_[33][kMaxRanks] = {};
+    cudaGraphExec_t batch_graph_execs_[33][kMaxRanks] = {};
+    cudaGraph_t     batch_graphs_b_[33][kMaxRanks] = {};
+    cudaGraphExec_t batch_graph_execs_b_[33][kMaxRanks] = {};
     bool            batch_graphs_captured_[33] = {};
     int32_t         batch_seen_cnt_[33] = {};
     std::vector<int32_t> batch_graph_lru_;
@@ -1146,12 +1175,12 @@ private:
     std::atomic<bool> uncensor_default_{false};
     std::string uncensor_pack_path_;
     float h_unc_scales_[42][3] = {};
-    float* d_unc_u_attn_[kRanks] = {};
-    float* d_unc_v_attn_[kRanks] = {};
-    float* d_unc_u_ffn_[kRanks]  = {};
-    float* d_unc_v_ffn_[kRanks]  = {};
-    float* d_unc_q_ffn_[kRanks]  = {}; // [42 * 2 * 384] FP32 (126 KB/GPU) precomputed W_sdn^T @ v_ffn!
-    int32_t* d_uncensor_enabled_[kRanks] = {};
+    float* d_unc_u_attn_[kMaxRanks] = {};
+    float* d_unc_v_attn_[kMaxRanks] = {};
+    float* d_unc_u_ffn_[kMaxRanks]  = {};
+    float* d_unc_v_ffn_[kMaxRanks]  = {};
+    float* d_unc_q_ffn_[kMaxRanks]  = {}; // [42 * 2 * moe_inter_loc_] FP32 precomputed W_sdn^T @ v_ffn!
+    int32_t* d_uncensor_enabled_[kMaxRanks] = {};
 
     // Optional per-component CUDA event profiling on rank 0
     struct ProfileTimers {

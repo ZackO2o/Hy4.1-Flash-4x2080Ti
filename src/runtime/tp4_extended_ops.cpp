@@ -122,7 +122,7 @@ Status Hy41Tp4Runner::pin_prefix_text(const std::string& label,
     use_uva_kv_ = false;
     invalidate_mm_prefix_cache();
     invalidate_l1_uva_cache();
-    for (int r = 0; r < kRanks; ++r) kv_caches_[r]->reset_sequence();
+    for (int r = 0; r < num_ranks_; ++r) kv_caches_[r]->reset_sequence();
     int32_t next_tok = prefill_tokens_batched(ids, 0, true, nullptr);
     save_tier3_prefix(ids, adp_key, next_tok);
 
@@ -229,7 +229,7 @@ Status Hy41Tp4Runner::eval_prompt_logprobs(const std::string& prompt,
     invalidate_mm_prefix_cache();
     invalidate_l1_uva_cache();
     if (h_step_) { h_step_->rope_delta = 0; h_step_->hot_kv_i8 = 0; }
-    for (int r = 0; r < kRanks; ++r) kv_caches_[r]->reset_sequence();
+    for (int r = 0; r < num_ranks_; ++r) kv_caches_[r]->reset_sequence();
 
     const int32_t N = static_cast<int32_t>(out_ids.size());
     const int32_t start_eval = std::clamp<int32_t>(eval_start_idx, 1, N - 1);

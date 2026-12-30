@@ -669,23 +669,35 @@ __device__ __forceinline__ void dsa_mma_f16_f32_m16n8k8(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t b0,
     float c0, float c1, float c2, float c3) {
+#if defined(__HIP_PLATFORM_AMD__)
+    hip_mma_f16_f32_m16n8k8(d0, d1, d2, d3, a0, a1, b0, c0, c1, c2, c3);
+#else
     asm volatile(
         "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
         "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
         : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
         : "r"(a0), "r"(a1), "r"(b0), "f"(c0), "f"(c1), "f"(c2), "f"(c3));
+#endif
 }
 
 __device__ __forceinline__ void dsa_ldm_x2(uint32_t& r0, uint32_t& r1, const void* ptr) {
+#if defined(__HIP_PLATFORM_AMD__)
+    hip_ldmatrix_x2(r0, r1, ptr);
+#else
     uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
                  : "=r"(r0), "=r"(r1) : "r"(addr));
+#endif
 }
 
 __device__ __forceinline__ void dsa_ldm_x1(uint32_t& r0, const void* ptr) {
+#if defined(__HIP_PLATFORM_AMD__)
+    hip_ldmatrix_x1(r0, ptr);
+#else
     uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
     asm volatile("ldmatrix.sync.aligned.m8n8.x1.shared.b16 {%0}, [%1];\n"
                  : "=r"(r0) : "r"(addr));
+#endif
 }
 
 // Convert FP32 probe Q[16, 128] -> FP16 + scale-normalize hw[16] by sum_h(|hw[h]| * ||q[h]||_2)

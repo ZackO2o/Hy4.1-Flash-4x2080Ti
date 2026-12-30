@@ -63,11 +63,15 @@ __global__ void __launch_bounds__(128) quant_fp16_to_i8_smallM_kernel(
 //   - Eliminates warp shuffles & 8x X_sc loads -> boosts M=4..8 Spec Verify & C=4..8 Continuous Batching!
 __device__ __forceinline__ void spec_mma_s8_m8n8k16(
     int32_t& d0, int32_t& d1, uint32_t a0, uint32_t b0, int32_t c0, int32_t c1) {
+#if defined(__HIP_PLATFORM_AMD__)
+    hip_mma_s8_m8n8k16(d0, d1, a0, b0, c0, c1);
+#else
     asm volatile(
         "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 "
         "{%0, %1}, {%2}, {%3}, {%4, %5};\n"
         : "=r"(d0), "=r"(d1)
         : "r"(a0), "r"(b0), "r"(c0), "r"(c1));
+#endif
 }
 
 template <int Mode>
@@ -2655,7 +2659,8 @@ __global__ void __launch_bounds__(256, 4) spec_moe_gu_w4a8_csr_kernel(
     }
 }
 
-// 2-Pass Zero-Atomic Deduplicated CSR MoE Down (256t = 16 rows/CTA -> 4x fewer CTAs!)
+// 2-Pass Zero-Atomic Deduplicated CSR MoE Down (templatized on NG = inter_local / 128: 3 for TP=4, 4 for TP=3, 6 for TP=2!)
+template <int NG>
 __global__ void __launch_bounds__(256, 4) spec_moe_dn_w4a8_csr_noatomic_kernel(
     const uint8_t* __restrict__ vram_slab_base,
     size_t bytes_per_shard,
@@ -2666,9 +2671,9 @@ __global__ void __launch_bounds__(256, 4) spec_moe_dn_w4a8_csr_noatomic_kernel(
     const int32_t* __restrict__ unique_cnt,
     const int32_t* __restrict__ route_tok,
     const float*   __restrict__ route_wt,
-    const int32_t* __restrict__ mid_packed, // [M*16, 3, 16, 2]
-    const float*   __restrict__ mid_sc,     // [M*16, 3]
-    const int32_t* __restrict__ mid_sum8,   // [M*16, 3]
+    const int32_t* __restrict__ mid_packed, // [M*16, NG, 16, 2]
+    const float*   __restrict__ mid_sc,     // [M*16, NG]
+    const int32_t* __restrict__ mid_sum8,   // [M*16, NG]
     float*         __restrict__ dn_compact, // [M*16, dim] exact FP32 (0-ULP parity with M=1!)
     int32_t dim, int32_t inter_local) {
     const int32_t u = blockIdx.y;
@@ -2677,7 +2682,7 @@ __global__ void __launch_bounds__(256, 4) spec_moe_dn_w4a8_csr_noatomic_kernel(
     const int32_t roff = unique_off[u];
     const int32_t rcnt = unique_cnt[u];
 
-    const int32_t row = (blockIdx.x * blockDim.x + threadIdx.x) >> 4; // 4 rows/CTA, 16 lanes/row
+    const int32_t row = (blockIdx.x * blockDim.x + threadIdx.x) >> 4;
     const int32_t j   = threadIdx.x & 15;
     if (row >= dim) return;
 
@@ -2689,40 +2694,34 @@ __global__ void __launch_bounds__(256, 4) spec_moe_dn_w4a8_csr_noatomic_kernel(
     const uint32_t* W_down = reinterpret_cast<const uint32_t*>(base + down_w_off)
                            + static_cast<size_t>(row) * (inter_local >> 3);
     const half*     S_down = reinterpret_cast<const half*>(base + down_s_off)
-                           + static_cast<size_t>(row) * 3;
+                           + static_cast<size_t>(row) * NG;
 
-    // Load all 3 group words + scales ONCE into registers across all rcnt tokens sharing this expert!
-    uint32_t w0 = __ldcs(&W_down[0 * 16 + j]);
-    uint32_t w1 = __ldcs(&W_down[1 * 16 + j]);
-    uint32_t w2 = __ldcs(&W_down[2 * 16 + j]);
-    float s0 = __half2float(__ldg(&S_down[0]));
-    float s1 = __half2float(__ldg(&S_down[1]));
-    float s2 = __half2float(__ldg(&S_down[2]));
-    int32_t q0a, q0b, q1a, q1b, q2a, q2b;
-    unpack_u4_to_i8x4_noborrow(w0, q0a, q0b);
-    unpack_u4_to_i8x4_noborrow(w1, q1a, q1b);
-    unpack_u4_to_i8x4_noborrow(w2, q2a, q2b);
+    float sc_arr[NG];
+    int32_t qa[NG], qb[NG];
+    #pragma unroll
+    for (int g = 0; g < NG; ++g) {
+        uint32_t w = __ldcs(&W_down[g * 16 + j]);
+        sc_arr[g] = __half2float(__ldg(&S_down[g]));
+        unpack_u4_to_i8x4_noborrow(w, qa[g], qb[g]);
+    }
 
     for (int c = 0; c < rcnt; ++c) {
         const int32_t mk   = route_tok[roff + c];
         const int32_t m    = mk >> 8;
         const int32_t slot = m * 16 + (mk & 0xFF);
         const float   rw   = route_wt[roff + c];
-        const int32_t* mp_base = mid_packed + static_cast<size_t>(slot) * (3 * 32);
-        const float*   ms_base = mid_sc     + static_cast<size_t>(slot) * 3;
-        const int32_t* m8_base = mid_sum8   + static_cast<size_t>(slot) * 3;
+        const int32_t* mp_base = mid_packed + static_cast<size_t>(slot) * (NG * 32);
+        const float*   ms_base = mid_sc     + static_cast<size_t>(slot) * NG;
+        const int32_t* m8_base = mid_sum8   + static_cast<size_t>(slot) * NG;
 
-        int32_t d0 = __dp4a(q0b, __ldg(&mp_base[(0 * 16 + j) * 2 + 1]), __dp4a(q0a, __ldg(&mp_base[(0 * 16 + j) * 2]), 0));
-        int32_t d1 = __dp4a(q1b, __ldg(&mp_base[(1 * 16 + j) * 2 + 1]), __dp4a(q1a, __ldg(&mp_base[(1 * 16 + j) * 2]), 0));
-        int32_t d2 = __dp4a(q2b, __ldg(&mp_base[(2 * 16 + j) * 2 + 1]), __dp4a(q2a, __ldg(&mp_base[(2 * 16 + j) * 2]), 0));
-        if (j == 0) {
-            d0 -= __ldg(&m8_base[0]);
-            d1 -= __ldg(&m8_base[1]);
-            d2 -= __ldg(&m8_base[2]);
+        float acc = 0.0f;
+        #pragma unroll
+        for (int g = 0; g < NG; ++g) {
+            int32_t d = __dp4a(qb[g], __ldg(&mp_base[(g * 16 + j) * 2 + 1]),
+                               __dp4a(qa[g], __ldg(&mp_base[(g * 16 + j) * 2]), 0));
+            if (j == 0) d -= __ldg(&m8_base[g]);
+            acc = fmaf(sc_arr[g] * __ldg(&ms_base[g]), static_cast<float>(d), acc);
         }
-        float acc = fmaf(s0 * __ldg(&ms_base[0]), static_cast<float>(d0), 0.0f);
-        acc = fmaf(s1 * __ldg(&ms_base[1]), static_cast<float>(d1), acc);
-        acc = fmaf(s2 * __ldg(&ms_base[2]), static_cast<float>(d2), acc);
         #pragma unroll
         for (int off = 8; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
         if (j == 0) {
@@ -2813,45 +2812,43 @@ __global__ void __launch_bounds__(128) sm75_tp4_moe_gu_w4a8_m1_kernel(
     }
 }
 
-// 384*M-CTA 6KB-SMEM Zero-Atomic Zero-Memset W4A8 __dp4a Down (M=1..8, 575 GB/s!)
-//   64 threads/CTA (4 rows/CTA, 16 lanes/row, blockIdx.y = token m): caches ALL 16 experts'
-//   mid_packed (6 KB SMEM) ONCE per CTA -> zero global mid traffic, zero cudaMemsetAsync, zero atomicAdd!
+// 384*M-CTA Zero-Atomic Zero-Memset W4A8 __dp4a Down (templatized on NG = inter_local / 128: 3/4/6!)
+template <int NG>
 __global__ void __launch_bounds__(64, 8) sm75_tp4_moe_dn_w4a8_m1_kernel(
     const uint8_t* __restrict__ vram_slab_base,
     size_t bytes_per_shard,
     int32_t layer_slot_offset,
     const int32_t* __restrict__ d_topk_ids_16,
     const float*   __restrict__ d_topk_wts_16,
-    const int32_t* __restrict__ mid_packed, // [M, 16, 3, 16, 2]
-    const float*   __restrict__ mid_sc,     // [M, 16, 3]
-    const int32_t* __restrict__ mid_sum8,   // [M, 16, 3]
+    const int32_t* __restrict__ mid_packed, // [M, 16, NG, 16, 2]
+    const float*   __restrict__ mid_sc,     // [M, 16, NG]
+    const int32_t* __restrict__ mid_sum8,   // [M, 16, NG]
     float*         __restrict__ y_latent_partial_1536,
     int32_t dim, int32_t inter_local) {
     const int m = blockIdx.y;
     d_topk_ids_16         += static_cast<size_t>(m) * 16;
     d_topk_wts_16         += static_cast<size_t>(m) * 16;
-    mid_packed            += static_cast<size_t>(m) * (16 * 3 * 32);
-    mid_sc                += static_cast<size_t>(m) * 48;
-    mid_sum8              += static_cast<size_t>(m) * 48;
+    mid_packed            += static_cast<size_t>(m) * (16 * NG * 32);
+    mid_sc                += static_cast<size_t>(m) * (16 * NG);
+    mid_sum8              += static_cast<size_t>(m) * (16 * NG);
     y_latent_partial_1536 += static_cast<size_t>(m) * dim;
 
-    __shared__ alignas(16) int32_t s_mp[16 * 3 * 32]; // 6,144 B
-    __shared__ float   s_msc[48];
-    __shared__ int32_t s_ms8[48];
+    __shared__ alignas(16) int32_t s_mp[16 * NG * 32];
+    __shared__ float   s_msc[16 * NG];
+    __shared__ int32_t s_ms8[16 * NG];
     __shared__ int32_t s_eid[16];
     __shared__ float   s_rw[16];
 
     const int tid = threadIdx.x; // 0..63
-    // Cooperative uint4 load of entire 6 KB mid_packed (384 uint4 -> 6 uint4/thread!)
     const uint4* mp4 = reinterpret_cast<const uint4*>(mid_packed);
     uint4* sm4 = reinterpret_cast<uint4*>(s_mp);
-    #pragma unroll
-    for (int i = 0; i < 6; ++i) {
-        sm4[i * 64 + tid] = mp4[i * 64 + tid];
+    constexpr int kU4Cnt = (16 * NG * 32) / 4; // 128 * NG
+    for (int i = tid; i < kU4Cnt; i += 64) {
+        sm4[i] = mp4[i];
     }
-    if (tid < 48) {
-        s_msc[tid] = mid_sc[tid];
-        s_ms8[tid] = mid_sum8[tid];
+    for (int i = tid; i < 16 * NG; i += 64) {
+        s_msc[i] = mid_sc[i];
+        s_ms8[i] = mid_sum8[i];
     }
     if (tid < 16) {
         s_eid[tid] = d_topk_ids_16[tid];
@@ -2859,7 +2856,7 @@ __global__ void __launch_bounds__(64, 8) sm75_tp4_moe_dn_w4a8_m1_kernel(
     }
     __syncthreads();
 
-    const int32_t row = (blockIdx.x * blockDim.x + tid) >> 4; // 4 rows/CTA, 16 lanes/row
+    const int32_t row = (blockIdx.x * blockDim.x + tid) >> 4;
     const int32_t j   = tid & 15;
     if (row >= dim) return;
 
@@ -2868,7 +2865,7 @@ __global__ void __launch_bounds__(64, 8) sm75_tp4_moe_dn_w4a8_m1_kernel(
     const size_t down_w_off = 2 * (gu_w_bytes + gu_s_bytes);
     const size_t down_s_off = down_w_off + static_cast<size_t>(dim) * (inter_local >> 3) * 4;
     const size_t row_w_off  = static_cast<size_t>(row) * (inter_local >> 3);
-    const size_t row_s_off  = static_cast<size_t>(row) * 3;
+    const size_t row_s_off  = static_cast<size_t>(row) * NG;
 
     float tot = 0.0f;
     for (int k = 0; k < 16; ++k) {
@@ -2876,31 +2873,17 @@ __global__ void __launch_bounds__(64, 8) sm75_tp4_moe_dn_w4a8_m1_kernel(
         const uint32_t* W_down = reinterpret_cast<const uint32_t*>(base + down_w_off) + row_w_off;
         const half*     S_down = reinterpret_cast<const half*>(base + down_s_off) + row_s_off;
 
-        // Issue all 3 group loads together for ILP while keeping <= 64 regs (full 8 CTAs/SM occupancy!)
-        uint32_t w0 = __ldcs(&W_down[0 * 16 + j]);
-        uint32_t w1 = __ldcs(&W_down[1 * 16 + j]);
-        uint32_t w2 = __ldcs(&W_down[2 * 16 + j]);
+        uint32_t wv[NG];
+        #pragma unroll
+        for (int g = 0; g < NG; ++g) wv[g] = __ldcs(&W_down[g * 16 + j]);
         float acc = 0.0f;
-        {
-            int32_t q0, q1; unpack_u4_to_i8x4_noborrow(w0, q0, q1);
-            const int32_t* mp = s_mp + ((k * 3 + 0) * 16 + j) * 2;
+        #pragma unroll
+        for (int g = 0; g < NG; ++g) {
+            int32_t q0, q1; unpack_u4_to_i8x4_noborrow(wv[g], q0, q1);
+            const int32_t* mp = s_mp + ((k * NG + g) * 16 + j) * 2;
             int32_t dd = __dp4a(q1, mp[1], __dp4a(q0, mp[0], 0));
-            if (j == 0) dd -= s_ms8[k * 3 + 0];
-            acc = fmaf(__half2float(__ldg(&S_down[0])) * s_msc[k * 3 + 0], static_cast<float>(dd), acc);
-        }
-        {
-            int32_t q0, q1; unpack_u4_to_i8x4_noborrow(w1, q0, q1);
-            const int32_t* mp = s_mp + ((k * 3 + 1) * 16 + j) * 2;
-            int32_t dd = __dp4a(q1, mp[1], __dp4a(q0, mp[0], 0));
-            if (j == 0) dd -= s_ms8[k * 3 + 1];
-            acc = fmaf(__half2float(__ldg(&S_down[1])) * s_msc[k * 3 + 1], static_cast<float>(dd), acc);
-        }
-        {
-            int32_t q0, q1; unpack_u4_to_i8x4_noborrow(w2, q0, q1);
-            const int32_t* mp = s_mp + ((k * 3 + 2) * 16 + j) * 2;
-            int32_t dd = __dp4a(q1, mp[1], __dp4a(q0, mp[0], 0));
-            if (j == 0) dd -= s_ms8[k * 3 + 2];
-            acc = fmaf(__half2float(__ldg(&S_down[2])) * s_msc[k * 3 + 2], static_cast<float>(dd), acc);
+            if (j == 0) dd -= s_ms8[k * NG + g];
+            acc = fmaf(__half2float(__ldg(&S_down[g])) * s_msc[k * NG + g], static_cast<float>(dd), acc);
         }
         // Reduce 16 lanes per expert FIRST so M=1/2 matches CSR M=3..10 bit-for-bit in FP32!
         #pragma unroll
@@ -3716,6 +3699,11 @@ __global__ void __launch_bounds__(128, 8) sm75_tc_m8n8k16_moe_pre_fused_smallM_t
             #pragma unroll
             for (int kk = 0; kk < 64; kk += 8) {
                 uint32_t a0, a1, b0;
+#if defined(__HIP_PLATFORM_AMD__)
+                hip_ldmatrix_x2(a0, a1, sX_h + a_r * 64 + (kk ^ sw_a));
+                hip_ldmatrix_x1(b0, sW_h + b_r * 64 + (kk ^ sw_b));
+                hip_mma_f16_f32_m16n8k8(d0, d1, d2, d3, a0, a1, b0, d0, d1, d2, d3);
+#else
                 uint32_t addr_a = static_cast<uint32_t>(__cvta_generic_to_shared(sX_h + a_r * 64 + (kk ^ sw_a)));
                 uint32_t addr_b = static_cast<uint32_t>(__cvta_generic_to_shared(sW_h + b_r * 64 + (kk ^ sw_b)));
                 asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
@@ -3727,6 +3715,7 @@ __global__ void __launch_bounds__(128, 8) sm75_tc_m8n8k16_moe_pre_fused_smallM_t
                     "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
                     : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
                     : "r"(a0), "r"(a1), "r"(b0), "f"(d0), "f"(d1), "f"(d2), "f"(d3));
+#endif
             }
             __syncthreads();
         }
@@ -5719,18 +5708,40 @@ void launch_sm75_tp4_moe_verify_smallM(
     }();
     if (M >= s_csr_dn_min && ws.dn_compact != nullptr) {
         dim3 g_dn((dim + 15) / 16, max_u, 1);
-        spec_moe_dn_w4a8_csr_noatomic_kernel<<<g_dn, 256, 0, stream>>>(
-            vram_slab_base, bytes_per_shard, layer_slot_offset,
-            ws.d_num_unique, ws.unique_eids, ws.unique_off, ws.unique_cnt, ws.route_tok, ws.route_wt,
-            ws.mid_g128_packed, ws.mid_g128_sc, ws.mid_g128_sum8, ws.dn_compact, dim, inter_local);
+        if (mid_groups == 4) {
+            spec_moe_dn_w4a8_csr_noatomic_kernel<4><<<g_dn, 256, 0, stream>>>(
+                vram_slab_base, bytes_per_shard, layer_slot_offset,
+                ws.d_num_unique, ws.unique_eids, ws.unique_off, ws.unique_cnt, ws.route_tok, ws.route_wt,
+                ws.mid_g128_packed, ws.mid_g128_sc, ws.mid_g128_sum8, ws.dn_compact, dim, inter_local);
+        } else if (mid_groups == 6) {
+            spec_moe_dn_w4a8_csr_noatomic_kernel<6><<<g_dn, 256, 0, stream>>>(
+                vram_slab_base, bytes_per_shard, layer_slot_offset,
+                ws.d_num_unique, ws.unique_eids, ws.unique_off, ws.unique_cnt, ws.route_tok, ws.route_wt,
+                ws.mid_g128_packed, ws.mid_g128_sc, ws.mid_g128_sum8, ws.dn_compact, dim, inter_local);
+        } else {
+            spec_moe_dn_w4a8_csr_noatomic_kernel<3><<<g_dn, 256, 0, stream>>>(
+                vram_slab_base, bytes_per_shard, layer_slot_offset,
+                ws.d_num_unique, ws.unique_eids, ws.unique_off, ws.unique_cnt, ws.route_tok, ws.route_wt,
+                ws.mid_g128_packed, ws.mid_g128_sc, ws.mid_g128_sum8, ws.dn_compact, dim, inter_local);
+        }
         dim3 g_red(((dim >> 1) + 255) / 256, M, 1);
         spec_moe_dn_reduce16_kernel<<<g_red, 256, 0, stream>>>(
             ws.dn_compact, y_latent_partial_M1536, dim);
     } else {
         dim3 g_dn((dim + 3) / 4, M, 1);
-        sm75_tp4_moe_dn_w4a8_m1_kernel<<<g_dn, 64, 0, stream>>>(
-            vram_slab_base, bytes_per_shard, layer_slot_offset, d_topk_ids_M16, d_topk_weights_M16,
-            ws.mid_g128_packed, ws.mid_g128_sc, ws.mid_g128_sum8, y_latent_partial_M1536, dim, inter_local);
+        if (mid_groups == 4) {
+            sm75_tp4_moe_dn_w4a8_m1_kernel<4><<<g_dn, 64, 0, stream>>>(
+                vram_slab_base, bytes_per_shard, layer_slot_offset, d_topk_ids_M16, d_topk_weights_M16,
+                ws.mid_g128_packed, ws.mid_g128_sc, ws.mid_g128_sum8, y_latent_partial_M1536, dim, inter_local);
+        } else if (mid_groups == 6) {
+            sm75_tp4_moe_dn_w4a8_m1_kernel<6><<<g_dn, 64, 0, stream>>>(
+                vram_slab_base, bytes_per_shard, layer_slot_offset, d_topk_ids_M16, d_topk_weights_M16,
+                ws.mid_g128_packed, ws.mid_g128_sc, ws.mid_g128_sum8, y_latent_partial_M1536, dim, inter_local);
+        } else {
+            sm75_tp4_moe_dn_w4a8_m1_kernel<3><<<g_dn, 64, 0, stream>>>(
+                vram_slab_base, bytes_per_shard, layer_slot_offset, d_topk_ids_M16, d_topk_weights_M16,
+                ws.mid_g128_packed, ws.mid_g128_sc, ws.mid_g128_sum8, y_latent_partial_M1536, dim, inter_local);
+        }
     }
 }
 
@@ -5751,15 +5762,26 @@ void launch_sm75_tp4_moe_m1_w4a8(
         vram_slab_base, bytes_per_shard, layer_slot_offset, d_topk_ids_16,
         ws.x_g128_packed, ws.x_g128_sc, ws.x_g128_sum8, ws.mid_compact, dim, inter_local, swiglu_limit);
 
-    // 3. Quantize mid[16, 384] per group-128 (3 groups/expert)
-    quant_fp16_g128_lane_packed_kernel<<<dim3(inter_local >> 7, topk, 1), 128, 0, stream>>>(
-        ws.mid_compact, ws.mid_g128_packed, ws.mid_g128_sc, ws.mid_g128_sum8, topk, inter_local >> 7);
+    // 3. Quantize mid[16, inter_local] per group-128 (NG = 3/4/6 groups/expert)
+    const int32_t mid_groups = inter_local >> 7;
+    quant_fp16_g128_lane_packed_kernel<<<dim3(mid_groups, topk, 1), 128, 0, stream>>>(
+        ws.mid_compact, ws.mid_g128_packed, ws.mid_g128_sc, ws.mid_g128_sum8, topk, mid_groups);
 
-    // 4. 384-CTA 6KB-SMEM Zero-Atomic Zero-Memset W4A8 __dp4a Down!
+    // 4. 384-CTA Zero-Atomic Zero-Memset W4A8 __dp4a Down!
     dim3 g_dn((dim + 3) / 4, 1, 1);
-    sm75_tp4_moe_dn_w4a8_m1_kernel<<<g_dn, 64, 0, stream>>>(
-        vram_slab_base, bytes_per_shard, layer_slot_offset, d_topk_ids_16, d_topk_weights_16,
-        ws.mid_g128_packed, ws.mid_g128_sc, ws.mid_g128_sum8, y_latent_partial_1536, dim, inter_local);
+    if (mid_groups == 4) {
+        sm75_tp4_moe_dn_w4a8_m1_kernel<4><<<g_dn, 64, 0, stream>>>(
+            vram_slab_base, bytes_per_shard, layer_slot_offset, d_topk_ids_16, d_topk_weights_16,
+            ws.mid_g128_packed, ws.mid_g128_sc, ws.mid_g128_sum8, y_latent_partial_1536, dim, inter_local);
+    } else if (mid_groups == 6) {
+        sm75_tp4_moe_dn_w4a8_m1_kernel<6><<<g_dn, 64, 0, stream>>>(
+            vram_slab_base, bytes_per_shard, layer_slot_offset, d_topk_ids_16, d_topk_weights_16,
+            ws.mid_g128_packed, ws.mid_g128_sc, ws.mid_g128_sum8, y_latent_partial_1536, dim, inter_local);
+    } else {
+        sm75_tp4_moe_dn_w4a8_m1_kernel<3><<<g_dn, 64, 0, stream>>>(
+            vram_slab_base, bytes_per_shard, layer_slot_offset, d_topk_ids_16, d_topk_weights_16,
+            ws.mid_g128_packed, ws.mid_g128_sc, ws.mid_g128_sum8, y_latent_partial_1536, dim, inter_local);
+    }
 }
 
 void launch_batched_hc_head_and_final_norm(

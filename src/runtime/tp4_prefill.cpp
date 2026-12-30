@@ -17,7 +17,7 @@ namespace huateng {
 Status Hy41Tp4Runner::ensure_prefill_allocated(int32_t max_chunk) {
     if (pf_allocated_ && pf_[0].max_m >= max_chunk) return Status::OK();
     if (pf_allocated_) {
-        for (int r = 0; r < kRanks; ++r) pf_[r].free_all(r);
+        for (int r = 0; r < num_ranks_; ++r) pf_[r].free_all(r);
         pf_allocated_ = false;
     }
     // Reclaim idle batch & verify graphs only when VRAM headroom requires it (keeps hot verify_graphs_[7] resident!)
@@ -31,8 +31,8 @@ Status Hy41Tp4Runner::ensure_prefill_allocated(int32_t max_chunk) {
     }
     Status st = comm_.init_prefill_buffers(max_chunk * cfg_.hidden_size);
     if (!st) return st;
-    for (int r = 0; r < kRanks; ++r) {
-        st = pf_[r].allocate(r, max_chunk);
+    for (int r = 0; r < num_ranks_; ++r) {
+        st = pf_[r].allocate(r, max_chunk, max_h_loc_, dense_inter_loc_, moe_inter_loc_);
         if (!st) {
             // Roll back partial allocations cleanly so zero VRAM ever leaks!
             for (int j = 0; j <= r; ++j) pf_[j].free_all(j);
@@ -53,10 +53,13 @@ void Hy41Tp4Runner::run_prefill_attn_out_and_mlp_on_rank(int32_t r, int32_t l, i
     const int32_t H256 = w.local_heads * 256;
     const int32_t D = cfg_.hidden_size;
     const int32_t R_DIM = cfg_.routed_expert_hidden_size;
-    const int32_t inter_local = cfg_.moe_intermediate_size / kRanks;
-    const uint8_t* slab_base = static_cast<const uint8_t*>(mem_->get_slab_base(r));
-    const size_t bytes_per_shard = mem_->get_bytes_per_expert(r);
-    const int32_t pair_half = r & 1;
+    const int32_t inter_local = moe_inter_loc_;
+    const uint8_t* slab_base = w.expert_slab_ptr;
+    const size_t bytes_per_shard = expert_bytes_per_shard_;
+    const int32_t pair_half = pcie_only_ ? 0 : (r & 1);
+    const int32_t rtr_rows = pcie_only_ ? cfg_.n_routed_experts : (cfg_.n_routed_experts / 2);
+    const int32_t rdn_rows = pcie_only_ ? R_DIM : (R_DIM / 2);
+    const int32_t rup_rows = pcie_only_ ? D : (D / 2);
     const float* mlp_post_norm = w.is_moe ? w.combine_output_norm : w.post_fc2_norm;
 
     if (w.linear_gate_i8) {
@@ -65,8 +68,9 @@ void Hy41Tp4Runner::run_prefill_attn_out_and_mlp_on_rank(int32_t r, int32_t l, i
             pf.attn_out, M, H256, D, true, stream);
     }
     // Sub-chunk unsplit O_proj + Layer 0 Dense MLP at <= 2048 using dead pf.q_lat as temp INT8 scratch!
+    const size_t tmp_stride = std::max<size_t>({4096ULL, static_cast<size_t>(max_h_loc_) * 256ULL, static_cast<size_t>(dense_inter_loc_)});
     int8_t* tmp_i8 = reinterpret_cast<int8_t*>(pf.q_lat);
-    float*  tmp_sc = reinterpret_cast<float*>(tmp_i8 + static_cast<size_t>(2048) * 4096);
+    float*  tmp_sc = reinterpret_cast<float*>(tmp_i8 + static_cast<size_t>(2048) * tmp_stride);
     for (int32_t s0 = 0; s0 < M; s0 += 2048) {
         const int32_t sm = std::min(2048, M - s0);
         cuda_ops::launch_quant_fp16_to_int8_per_token(
@@ -90,7 +94,7 @@ void Hy41Tp4Runner::run_prefill_attn_out_and_mlp_on_rank(int32_t r, int32_t l, i
     }
 
     if (!w.is_moe) {
-        const int32_t dense_loc = cfg_.dense_intermediate_size / kRanks;
+        const int32_t dense_loc = dense_inter_loc_;
         for (int32_t s0 = 0; s0 < M; s0 += 2048) {
             const int32_t sm = std::min(2048, M - s0);
             cuda_ops::launch_sm75_w8a8_imma_gemm(
@@ -124,11 +128,11 @@ void Hy41Tp4Runner::run_prefill_attn_out_and_mlp_on_rank(int32_t r, int32_t l, i
         // Native FP16-Master MoE Router (271-TFLOPS FP32-accum TC GEMM -> 99.99% Top-16 exact!)
         cuda_ops::launch_sm75_fp16_tc_gemm(
             pf.normed_MD, w.router_weight_fp16,
-            pf.router_logits, M, cfg_.n_routed_experts / 2, D, false, stream,
+            pf.router_logits, M, rtr_rows, D, false, stream,
             cfg_.n_routed_experts, pair_half * (cfg_.n_routed_experts / 2));
         cuda_ops::launch_sm75_w8a8_imma_gemm(
             pf.x_i8_MD, pf.x_scales_M, w.routed_down_i8, w.routed_down_scales,
-            pf.latent_in_fp32, M, R_DIM / 2, D, false, stream,
+            pf.latent_in_fp32, M, rdn_rows, D, false, stream,
             R_DIM, pair_half * (R_DIM / 2));
         comm_.nvlink_batched_allgather_pair_fp16(
             r, pf.router_logits, cfg_.n_routed_experts / 2,
@@ -169,15 +173,15 @@ void Hy41Tp4Runner::run_prefill_attn_out_and_mlp_on_rank(int32_t r, int32_t l, i
                 float* rup_tmp = reinterpret_cast<float*>(pf.q_lat);
                 cuda_ops::launch_sm75_w8a8_imma_gemm(
                     rup_i8, rup_sc, w.routed_up_i8, w.routed_up_scales,
-                    rup_tmp, sm, D / 2, R_DIM, false, stream, D, pair_half * (D / 2));
+                    rup_tmp, sm, rup_rows, R_DIM, false, stream, D, pair_half * (D / 2));
                 cuda_ops::launch_sm75_rank2_subspace_dual_merge_fp32(
                     pf.branch_out_MD, rup_tmp, d_unc_u_ffn_[r] + uoff, d_unc_v_ffn_[r] + uoff,
                     h_unc_scales_[l][1], h_unc_scales_[l][2],
-                    pair_half * (D / 2), D / 2, sm, D, d_uncensor_enabled_[r], stream);
+                    pair_half * (D / 2), rup_rows, sm, D, d_uncensor_enabled_[r], stream);
             } else {
                 cuda_ops::launch_sm75_w8a8_imma_gemm(
                     rup_i8, rup_sc, w.routed_up_i8, w.routed_up_scales,
-                    pf.branch_out_MD, sm, D / 2, R_DIM, true, stream, D, pair_half * (D / 2));
+                    pf.branch_out_MD, sm, rup_rows, R_DIM, true, stream, D, pair_half * (D / 2));
             }
             comm_.allreduce_batched_fp16(r, pf.branch_out_MD, sm * D, stream);
             if (fuse_next_ihc && l + 1 < cfg_.num_hidden_layers) {
@@ -225,7 +229,7 @@ int32_t Hy41Tp4Runner::prefill_tokens_batched(const std::vector<int32_t>& tokens
 
     const int32_t max_chunk = pf_[0].max_m;
     const float attn_scale = 1.0f / std::sqrt(256.0f);
-    const int32_t inter_local = cfg_.moe_intermediate_size / kRanks; // 384
+    const int32_t inter_local = moe_inter_loc_;
     const bool is_multi_slot_mode = (kv_slot > 0 || slot_use_uva || slot_stride_override > 0);
     const int32_t pre_tok1 = (!is_multi_slot_mode && kv_slot == 0) ? get_solo_token(start_pos - 1) : 120002;
     const int32_t pre_tok2 = (!is_multi_slot_mode && kv_slot == 0) ? get_solo_token(start_pos - 2) : 120002;
@@ -290,15 +294,14 @@ int32_t Hy41Tp4Runner::prefill_tokens_batched(const std::vector<int32_t>& tokens
         int32_t dsa_pair_hot_len[2] = {0, 0};
 
         std::vector<std::thread> ths;
-        ths.reserve(kRanks);
-        for (int r = 0; r < kRanks; ++r) {
+        ths.reserve(num_ranks_);
+        for (int r = 0; r < num_ranks_; ++r) {
             ths.emplace_back([&, r]() {
                 cudaSetDevice(r);
                 auto& pf = pf_[r];
                 auto& dec = scratch_[r];
                 auto stream = streams_[r];
-                const uint8_t* slab_base = static_cast<const uint8_t*>(mem_->get_slab_base(r));
-                const size_t bytes_per_shard = mem_->get_bytes_per_expert(r);
+                const size_t bytes_per_shard = expert_bytes_per_shard_;
 
                 cudaMemcpyAsync(pf.d_tok_ids, tokens.data() + off,
                                 static_cast<size_t>(M) * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
@@ -344,8 +347,8 @@ int32_t Hy41Tp4Runner::prefill_tokens_batched(const std::vector<int32_t>& tokens
                     }
                 }
                 // Dual-stream AR1/AR2 overlap + Causal SharedMLP(M0)+SharedDown(M0) shadow overlap!
-                // Enabled down to M >= 128 so 100K Warm Turn-2 suffixes (~140-250 tok) get full SP2 overlap!
-                const bool use_async_ar = (M >= 128 && pf.comm_stream != nullptr);
+                // Enabled on 4-GPU NVLink systems; PCIe-only N-rank mode uses unified unsplit path.
+                const bool use_async_ar = (!pcie_only_ && M >= 128 && pf.comm_stream != nullptr);
                 const int32_t M0 = use_async_ar ? ((M / 2) & ~15) : M;
                 const int32_t M1 = M - M0;
                 const int32_t D  = cfg_.hidden_size;
@@ -364,7 +367,10 @@ int32_t Hy41Tp4Runner::prefill_tokens_batched(const std::vector<int32_t>& tokens
                     const bool is_swa = (kv.type == LayerAttnType::SLIDING_SWA);
                     const int32_t cur_dsa_ord = is_swa ? -1 : dsa_layer_ord++;
                     const bool need_dsa_idx = (!is_multi_slot_mode && !is_swa && w.dsa_idx.loaded && kv.indexer_k_vram && d_dsa_idx_scratch_[r]);
-                    const int32_t pair_half = r & 1;
+                    const int32_t pair_half = pcie_only_ ? 0 : (r & 1);
+                    const int32_t qa_rows   = pcie_only_ ? 1024 : 512;
+                    const int32_t kva_rows  = pcie_only_ ? 576  : 288;
+                    const uint8_t* slab_base = w.expert_slab_ptr;
 
                     const bool uva_dsa = (!is_swa && kv.kv_latent_uva_dev != nullptr &&
                                           (slot_use_uva || (use_uva_kv_ && !is_multi_slot_mode)));
@@ -404,8 +410,8 @@ int32_t Hy41Tp4Runner::prefill_tokens_batched(const std::vector<int32_t>& tokens
                     if (!qa_kva_ready) {
                         cuda_ops::launch_sm75_w8a8_imma_dual_gemm(
                             pf.x_i8_MD, pf.x_scales_M,
-                            w.q_a_proj_i8, w.q_a_scales, pf.q_a_fp32, 512, 1024, pair_half * 512,
-                            w.kv_a_proj_i8, w.kv_a_scales, pf.kv_a_fp32, 288, 576, pair_half * 288,
+                            w.q_a_proj_i8, w.q_a_scales, pf.q_a_fp32, qa_rows, 1024, pair_half * 512,
+                            w.kv_a_proj_i8, w.kv_a_scales, pf.kv_a_fp32, kva_rows, 576, pair_half * 288,
                             M, D, stream);
                     }
                     if (qb_m0_ready) {
@@ -548,7 +554,7 @@ int32_t Hy41Tp4Runner::prefill_tokens_batched(const std::vector<int32_t>& tokens
                                 const int32_t leader  = pair_id * 2;
                                 const int32_t peer    = leader + 1;
                                 const uint32_t dsa_ep = static_cast<uint32_t>(cur_dsa_ord + 1);
-                                const bool use_nvlink_dsa_twin = (pf.ev_dsa_rdy != nullptr && pf.ev_dsa_done != nullptr &&
+                                const bool use_nvlink_dsa_twin = (!pcie_only_ && pf.ev_dsa_rdy != nullptr && pf.ev_dsa_done != nullptr &&
                                                                   pf_[leader].mlp_gate != nullptr && pf_[peer].mlp_gate != nullptr);
                                 int32_t s_hist = 0;
                                 if (use_nvlink_dsa_twin && pair_half == 1) {
@@ -641,7 +647,7 @@ int32_t Hy41Tp4Runner::prefill_tokens_batched(const std::vector<int32_t>& tokens
                         const int32_t s_win_full  = (attn_start_pos + M) - k_base_full;
                         const bool single_shot_mla =
                             (M >= 128) &&
-                            (static_cast<int64_t>(H_loc) * s_win_full * 256 <= static_cast<int64_t>(mla_cap) * 16 * 512);
+                            (static_cast<int64_t>(H_loc) * s_win_full * 256 <= static_cast<int64_t>(mla_cap) * max_h_loc_ * 512);
                         const int32_t mla_step = single_shot_mla ? M : mla_cap;
                         for (int32_t s0 = 0; s0 < M; s0 += mla_step) {
                             const int32_t sm = std::min(mla_step, M - s0);
@@ -1114,16 +1120,16 @@ int32_t Hy41Tp4Runner::prefill_tokens_batched(const std::vector<int32_t>& tokens
                         cuda_ops::launch_sm75_headscreen_0ulp_smallM(
                             d_lm_head_i4_[r], d_lm_head_i4_s_[r], d_lm_head_fp16_[r],
                             dec.normed_fp16, dec.local_logits, spec_[r].moe_ws,
-                            1, local_vocab_, r * local_vocab_, cfg_.hidden_size,
+                            1, vocab_cnt_[r], vocab_off_[r], cfg_.hidden_size,
                             nullptr, nullptr, nullptr, spec_[r].d_max_val, spec_[r].d_max_idx, stream);
                         comm_.distributed_argmax_scalar(r, spec_[r].d_max_val, spec_[r].d_max_idx,
                                                         &d_step_ptr_[r]->next_token_out, stream);
                     } else if (out_last_logits) {
                         cuda_ops::launch_sm75_fp16_gemv(
                             d_lm_head_fp16_[r], dec.normed_fp16, dec.local_logits,
-                            local_vocab_, cfg_.hidden_size, 1.0f, false, stream);
-                        cudaMemcpyAsync(out_last_logits->data() + static_cast<size_t>(r) * local_vocab_,
-                                        dec.local_logits, static_cast<size_t>(local_vocab_) * sizeof(float),
+                            vocab_cnt_[r], cfg_.hidden_size, 1.0f, false, stream);
+                        cudaMemcpyAsync(out_last_logits->data() + static_cast<size_t>(vocab_off_[r]),
+                                        dec.local_logits, static_cast<size_t>(vocab_cnt_[r]) * sizeof(float),
                                         cudaMemcpyDeviceToHost, stream);
                     }
                 }
@@ -1167,7 +1173,7 @@ Status Hy41Tp4Runner::benchmark_prefill(int32_t num_tokens, bool test_warm_prefi
 
     // Cold Prefill measurement
     invalidate_l1_uva_cache();
-    for (int r = 0; r < kRanks; ++r) kv_caches_[r]->reset_sequence();
+    for (int r = 0; r < num_ranks_; ++r) kv_caches_[r]->reset_sequence();
     auto t0 = std::chrono::steady_clock::now();
     out_next_tok = prefill_tokens_batched(prompt_ids, 0, true, nullptr);
     auto t1 = std::chrono::steady_clock::now();
@@ -1237,14 +1243,16 @@ bool Hy41Tp4Runner::prefill_packed_slots(const std::vector<std::vector<int32_t>>
     }
 
     std::vector<std::thread> ths;
-    ths.reserve(kRanks);
-    for (int r = 0; r < kRanks; ++r) {
+    ths.reserve(num_ranks_);
+    for (int r = 0; r < num_ranks_; ++r) {
         ths.emplace_back([&, r]() {
             cudaSetDevice(r);
             auto& pf = pf_[r];
             auto& sp = spec_[r];
             auto stream = streams_[r];
-            const int32_t pair_half = r & 1;
+            const int32_t pair_half = pcie_only_ ? 0 : (r & 1);
+            const int32_t qa_rows   = pcie_only_ ? 1024 : 512;
+            const int32_t kva_rows  = pcie_only_ ? 576  : 288;
 
             cudaMemcpyAsync(pf.d_tok_ids, flat_toks.data(),
                             static_cast<size_t>(M_tot) * sizeof(int32_t), cudaMemcpyHostToDevice, stream);
@@ -1284,8 +1292,8 @@ bool Hy41Tp4Runner::prefill_packed_slots(const std::vector<std::vector<int32_t>>
 
                 cuda_ops::launch_sm75_w8a8_imma_dual_gemm(
                     pf.x_i8_MD, pf.x_scales_M,
-                    w.q_a_proj_i8, w.q_a_scales, pf.q_a_fp32, 512, 1024, pair_half * 512,
-                    w.kv_a_proj_i8, w.kv_a_scales, pf.kv_a_fp32, 288, 576, pair_half * 288,
+                    w.q_a_proj_i8, w.q_a_scales, pf.q_a_fp32, qa_rows, 1024, pair_half * 512,
+                    w.kv_a_proj_i8, w.kv_a_scales, pf.kv_a_fp32, kva_rows, 576, pair_half * 288,
                     M_tot, D, stream);
                 comm_.nvlink_batched_allgather_pair_fp16(r, pf.q_a_fp32, 512, pf.kv_a_fp32, 288, M_tot, stream);
                 cuda_ops::launch_batched_rmsnorm_fp32_to_int8(
@@ -1423,7 +1431,7 @@ bool Hy41Tp4Runner::prefill_packed_slots(const std::vector<std::vector<int32_t>>
             cuda_ops::launch_sm75_headscreen_0ulp_smallM(
                 d_lm_head_i4_[r], d_lm_head_i4_s_[r], d_lm_head_fp16_[r],
                 sp.normed_MD, sp.local_logits, sp.moe_ws,
-                B, local_vocab_, r * local_vocab_, D,
+                B, vocab_cnt_[r], vocab_off_[r], D,
                 nullptr, nullptr, nullptr, sp.d_max_val, sp.d_max_idx, stream,
                 (any_non_greedy && d_batch_state_[r]) ? &d_batch_state_[r]->top64_val[r][0][0] : nullptr,
                 (any_non_greedy && d_batch_state_[r]) ? &d_batch_state_[r]->top64_idx[r][0][0] : nullptr);
@@ -1445,7 +1453,7 @@ bool Hy41Tp4Runner::prefill_packed_slots(const std::vector<std::vector<int32_t>>
         if (bsp && !bsp->greedy && bsp->temperature > 0.01f && h_batch_state_ != nullptr) {
             std::pair<float, int32_t> cands[256];
             int n_c = 0;
-            for (int r = 0; r < kRanks; ++r) {
+            for (int r = 0; r < num_ranks_; ++r) {
                 for (int j = 0; j < 64; ++j) {
                     cands[n_c++] = {h_batch_state_->top64_val[r][b][j], h_batch_state_->top64_idx[r][b][j]};
                 }
@@ -1457,7 +1465,7 @@ bool Hy41Tp4Runner::prefill_packed_slots(const std::vector<std::vector<int32_t>>
         } else {
             float best_v = -1e30f;
             int32_t best_i = 0;
-            for (int r = 0; r < kRanks; ++r) {
+            for (int r = 0; r < num_ranks_; ++r) {
                 float v = h_spec_max_val_[r * cuda_ops::HT_SPEC_MAX_M + b];
                 if (v > best_v) { best_v = v; best_i = h_spec_max_idx_[r * cuda_ops::HT_SPEC_MAX_M + b]; }
             }

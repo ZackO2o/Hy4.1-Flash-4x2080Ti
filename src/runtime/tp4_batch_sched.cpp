@@ -23,9 +23,8 @@ void Hy41Tp4Runner::record_batch_step_on_rank(int32_t r, int32_t B,
     auto stream = streams_[r];
     const float attn_scale = 1.0f / std::sqrt(256.0f);
     const int32_t D = cfg_.hidden_size;
-    const int32_t inter_local = cfg_.moe_intermediate_size / kRanks; // 384
-    const uint8_t* slab_base = static_cast<const uint8_t*>(mem_->get_slab_base(r));
-    const size_t bytes_per_shard = mem_->get_bytes_per_expert(r);
+    const int32_t inter_local = moe_inter_loc_;
+    const size_t bytes_per_shard = expert_bytes_per_shard_;
     const int32_t* d_tok_ids = d_batch_state_[r]->tok_ids;
     const int32_t* d_pos_B   = d_batch_state_[r]->pos;
     const int32_t* d_slot_B  = d_batch_state_[r]->slot;
@@ -58,7 +57,10 @@ void Hy41Tp4Runner::record_batch_step_on_rank(int32_t r, int32_t B,
             ? cfg_.rope_theta_dsa : cfg_.rope_theta_swa;
         auto& kv = kv_caches_[r]->layer(l);
         const bool is_swa = (kv.type == LayerAttnType::SLIDING_SWA);
-        const int32_t pair_half = r & 1;
+        const int32_t pair_half = pcie_only_ ? 0 : (r & 1);
+        const int32_t qa_rows   = pcie_only_ ? 1024 : 512;
+        const int32_t kva_rows  = pcie_only_ ? 576  : 288;
+        const uint8_t* slab_base = w.expert_slab_ptr;
 
         bmark(0);
         if (w.engram.loaded) {
@@ -73,7 +75,7 @@ void Hy41Tp4Runner::record_batch_step_on_rank(int32_t r, int32_t B,
         bmark(1);
         cuda_ops::launch_sm75_dp4a_qkv_a_smallM(
             w.q_a_proj_i8, w.q_a_scales, w.kv_a_proj_i8, w.kv_a_scales,
-            sp.x_i8_MK, sp.x_sc_M, sp.q_a_fp32, sp.kv_a_fp32, B, 512, 288, D, stream,
+            sp.x_i8_MK, sp.x_sc_M, sp.q_a_fp32, sp.kv_a_fp32, B, qa_rows, kva_rows, D, stream,
             pair_half * 512, 1024, pair_half * 288, 576);
         int8_t* qa_i8 = reinterpret_cast<int8_t*>(sp.concat_M6144);
         float*  qa_sc = sp.lc_down_fp32;
@@ -148,7 +150,7 @@ void Hy41Tp4Runner::record_batch_step_on_rank(int32_t r, int32_t B,
                 sp.streams_M4D, w.hc_mlp_fn_f16, w.hc_mlp_base, w.hc_mlp_scale,
                 w.post_attention_layernorm, sp.h_post_M4, nullptr, sp.x_i8_MK, sp.x_sc_M, sp.ihc_partials,
                 B, D, cfg_.hc_eps, cfg_.rms_norm_eps, stream);
-            const int32_t dense_loc = cfg_.dense_intermediate_size / kRanks;
+            const int32_t dense_loc = dense_inter_loc_;
             cuda_ops::launch_sm75_dp4a_gate_up_swiglu_smallM(
                 w.dense_gate_i8, w.dense_gate_scales, w.dense_up_i8, w.dense_up_scales,
                 sp.x_i8_MK, sp.x_sc_M, sp.mlp_mid, B, dense_loc, D, cfg_.swiglu_limit, stream);
@@ -173,13 +175,16 @@ void Hy41Tp4Runner::record_batch_step_on_rank(int32_t r, int32_t B,
                 sp.streams_M4D, w.hc_mlp_fn_f16, w.hc_mlp_base, w.hc_mlp_scale,
                 w.post_attention_layernorm, sp.h_post_M4, sp.normed_MD, sp.x_i8_MK, sp.x_sc_M, sp.ihc_partials,
                 B, D, cfg_.hc_eps, cfg_.rms_norm_eps, stream);
+            const int32_t rtr_rows = pcie_only_ ? cfg_.n_routed_experts : (cfg_.n_routed_experts / 2);
+            const int32_t rdn_rows = pcie_only_ ? cfg_.routed_expert_hidden_size : (cfg_.routed_expert_hidden_size / 2);
+            const int32_t rup_rows = pcie_only_ ? D : (D / 2);
             cuda_ops::launch_sm75_dp4a_moe_pre_fused_smallM(
                 w.router_weight_fp16, sp.normed_MD,
                 w.routed_down_i8, w.routed_down_scales,
                 w.shared_gate_i8, w.shared_gate_scales,
                 w.shared_up_i8, w.shared_up_scales,
                 sp.x_i8_MK, sp.x_sc_M, sp.router_logits, sp.latent_fp16, sp.mlp_mid,
-                B, cfg_.n_routed_experts / 2, cfg_.routed_expert_hidden_size / 2, inter_local, D, cfg_.swiglu_limit, stream,
+                B, rtr_rows, rdn_rows, inter_local, D, cfg_.swiglu_limit, stream,
                 pair_half * (cfg_.n_routed_experts / 2), cfg_.n_routed_experts,
                 pair_half * (cfg_.routed_expert_hidden_size / 2), cfg_.routed_expert_hidden_size);
             if (B <= 3) {
@@ -207,9 +212,9 @@ void Hy41Tp4Runner::record_batch_step_on_rank(int32_t r, int32_t B,
 
             // Fused NVLink Pair-Reduce + Hidden-Latency Dual Quant + Linear FFN Rank-2 Uncensor (-77 kernels!)
             int8_t* a_i8 = sp.x_i8_MK;
-            int8_t* b_i8 = sp.x_i8_MK + static_cast<size_t>(B) * 512;
+            int8_t* b_i8 = sp.x_i8_MK + static_cast<size_t>(B) * static_cast<size_t>((inter_local + 255) & ~255);
             float*  a_sc = sp.x_sc_M;
-            float*  b_sc = sp.x_sc_M + static_cast<size_t>(B) * 4;
+            float*  b_sc = sp.x_sc_M + static_cast<size_t>(B) * static_cast<size_t>(inter_local >> 7);
             const bool fast_sdn_unc = uncensor_loaded_ && d_unc_q_ffn_[r] &&
                                       (h_unc_scales_[l][1] != 0.0f) && (h_unc_scales_[l][2] == 0.0f);
             const bool slow_dual_unc = uncensor_loaded_ && !fast_sdn_unc &&
@@ -224,7 +229,7 @@ void Hy41Tp4Runner::record_batch_step_on_rank(int32_t r, int32_t B,
             cuda_ops::launch_sm75_dp4a_shared_routed_up_fused_smallM(
                 w.shared_down_i8, w.shared_down_scales, a_i8, a_sc, inter_local,
                 w.routed_up_i8, w.routed_up_scales, b_i8, b_sc, cfg_.routed_expert_hidden_size,
-                sp.branch_MD, B, D, stream, pair_half * (D / 2), D / 2,
+                sp.branch_MD, B, D, stream, pair_half * (D / 2), rup_rows,
                 slow_dual_unc ? sp.rup_scratch_MD : nullptr,
                 fast_sdn_unc ? sp.unc_alpha_M2 : nullptr,
                 fast_sdn_unc ? (d_unc_u_ffn_[r] + uoff) : nullptr,
@@ -236,7 +241,7 @@ void Hy41Tp4Runner::record_batch_step_on_rank(int32_t r, int32_t B,
                     sp.branch_MD, sp.rup_scratch_MD,
                     d_unc_u_ffn_[r] + uoff, d_unc_v_ffn_[r] + uoff,
                     h_unc_scales_[l][1], h_unc_scales_[l][2],
-                    pair_half * (D / 2), D / 2, B, D, d_uncensor_enabled_[r], stream,
+                    pair_half * (D / 2), rup_rows, B, D, d_uncensor_enabled_[r], stream,
                     d_batch_state_[r]->unc_row_mask);
             }
             bmark(8);
@@ -267,7 +272,7 @@ void Hy41Tp4Runner::record_batch_step_on_rank(int32_t r, int32_t B,
     cuda_ops::launch_sm75_headscreen_0ulp_smallM(
         d_lm_head_i4_[r], d_lm_head_i4_s_[r], d_lm_head_fp16_[r],
         sp.normed_MD, sp.local_logits, sp.moe_ws,
-        B, local_vocab_, r * local_vocab_, D,
+        B, vocab_cnt_[r], vocab_off_[r], D,
         d_pos_B, d_temp, d_seed, sp.d_max_val, sp.d_max_idx, stream,
         &d_batch_state_[r]->top64_val[r][0][0], &d_batch_state_[r]->top64_idx[r][0][0]);
     bmark(10);
@@ -296,7 +301,7 @@ void Hy41Tp4Runner::evict_batch_graphs(int32_t keep_max) {
         int32_t old_b = batch_graph_lru_.front();
         batch_graph_lru_.erase(batch_graph_lru_.begin());
         if (old_b >= 1 && old_b <= 32 && batch_graphs_captured_[old_b]) {
-            for (int r = 0; r < kRanks; ++r) {
+            for (int r = 0; r < num_ranks_; ++r) {
                 cudaSetDevice(r);
                 if (batch_graph_execs_[old_b][r])   { cudaGraphExecDestroy(batch_graph_execs_[old_b][r]);   batch_graph_execs_[old_b][r] = nullptr; }
                 if (batch_graphs_[old_b][r])        { cudaGraphDestroy(batch_graphs_[old_b][r]);            batch_graphs_[old_b][r] = nullptr; }
@@ -321,12 +326,12 @@ Status Hy41Tp4Runner::capture_batch_graphs(int32_t B) {
             evict_verify_graphs(0);
             cudaMemGetInfo(&free_b, &tot_b);
             if (free_b < (180ULL * 1024 * 1024) && pf_allocated_) {
-                for (int rr = 0; rr < kRanks; ++rr) pf_[rr].free_all(rr);
+                for (int rr = 0; rr < num_ranks_; ++rr) pf_[rr].free_all(rr);
                 pf_allocated_ = false;
             }
         }
     }
-    for (int r = 0; r < kRanks; ++r) {
+    for (int r = 0; r < num_ranks_; ++r) {
         cudaSetDevice(r);
         cudaStreamSynchronize(streams_[r]);
     }
@@ -340,7 +345,7 @@ Status Hy41Tp4Runner::capture_batch_graphs(int32_t B) {
         }
     };
     const int32_t split_l = std::min<int32_t>(kEngramSegSplitLayer, cfg_.num_hidden_layers);
-    for (int r = 0; r < kRanks; ++r) {
+    for (int r = 0; r < num_ranks_; ++r) {
         cudaSetDevice(r);
         // Segment A: Embed + Layers 0..10 (reads ONLY Engram ei=0 at Layer 1!)
         cudaError_t err = cudaStreamBeginCapture(streams_[r], cudaStreamCaptureModeRelaxed);
@@ -371,7 +376,7 @@ void Hy41Tp4Runner::migrate_slot_vram_to_uva(int32_t slot, int32_t cur_len, int3
     if (slot < 0 || slot >= 16 || cur_len <= 0) return;
     const int32_t eff_uva = (uva_stride > 0) ? uva_stride : kBatchUvaStride;
     const size_t copy_bytes = static_cast<size_t>(cur_len) * 576 * sizeof(half);
-    for (int r = 0; r < kRanks; ++r) {
+    for (int r = 0; r < num_ranks_; ++r) {
         cudaSetDevice(r);
         for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
             auto& kv = kv_caches_[r]->layer(l);
@@ -383,7 +388,7 @@ void Hy41Tp4Runner::migrate_slot_vram_to_uva(int32_t slot, int32_t cur_len, int3
             cudaMemcpyAsync(dst, src, copy_bytes, cudaMemcpyDeviceToHost, streams_[r]);
         }
     }
-    for (int r = 0; r < kRanks; ++r) {
+    for (int r = 0; r < num_ranks_; ++r) {
         cudaSetDevice(r);
         check_cuda_watchdog(cudaStreamSynchronize(streams_[r]), "migrate_slot_vram_to_uva", r);
     }
@@ -427,17 +432,17 @@ void Hy41Tp4Runner::step_batch_tp4(int32_t B, const int32_t* tok_ids, const int3
         //   3. Enqueue SegB (Layers 11..41 + Head) onto same stream -> 0 GPU bubble, -3 to -4.5 ms/step!
         prepare_engram_batch(B, tok_ids, pos_B, hists_opt, slot_B, 0, 1);
         __atomic_thread_fence(__ATOMIC_RELEASE);
-        for (int r = 0; r < kRanks; ++r) {
+        for (int r = 0; r < num_ranks_; ++r) {
             cudaSetDevice(r);
             check_cuda_watchdog(cudaGraphLaunch(batch_graph_execs_[B][r], streams_[r]), "batch_graph_a_launch", r);
         }
         prepare_engram_batch(B, tok_ids, pos_B, hists_opt, slot_B, 1, 4);
         __atomic_thread_fence(__ATOMIC_RELEASE);
-        for (int r = 0; r < kRanks; ++r) {
+        for (int r = 0; r < num_ranks_; ++r) {
             cudaSetDevice(r);
             check_cuda_watchdog(cudaGraphLaunch(batch_graph_execs_b_[B][r], streams_[r]), "batch_graph_b_launch", r);
         }
-        for (int r = 0; r < kRanks; ++r) {
+        for (int r = 0; r < num_ranks_; ++r) {
             cudaSetDevice(r);
             check_cuda_watchdog(cudaStreamSynchronize(streams_[r]), "batch_graph_sync", r);
         }
@@ -445,7 +450,7 @@ void Hy41Tp4Runner::step_batch_tp4(int32_t B, const int32_t* tok_ids, const int3
         prepare_engram_batch(B, tok_ids, pos_B, hists_opt, slot_B, 0, 4);
         __atomic_thread_fence(__ATOMIC_RELEASE);
         std::vector<std::thread> ths;
-        for (int r = 0; r < kRanks; ++r) {
+        for (int r = 0; r < num_ranks_; ++r) {
             ths.emplace_back([&, r]() {
                 cudaSetDevice(r);
                 record_batch_step_on_rank(r, B);
@@ -465,7 +470,7 @@ void Hy41Tp4Runner::step_batch_tp4(int32_t B, const int32_t* tok_ids, const int3
             if (bsp.greedy || bsp.temperature <= 0.01f) {
                 float best_v = -1e30f;
                 int32_t best_i = 0;
-                for (int r = 0; r < kRanks; ++r) {
+                for (int r = 0; r < num_ranks_; ++r) {
                     float v = h_spec_max_val_[r * cuda_ops::HT_SPEC_MAX_M + b];
                     if (v > best_v) { best_v = v; best_i = h_spec_max_idx_[r * cuda_ops::HT_SPEC_MAX_M + b]; }
                 }
@@ -474,7 +479,7 @@ void Hy41Tp4Runner::step_batch_tp4(int32_t B, const int32_t* tok_ids, const int3
                     const bool avoid_eos = (bsp.suppress_tool_tags && TokenSampler::is_native_tool_token(best_i));
                     float fb_v = -1e30f;
                     int32_t fb_i = best_i;
-                    for (int r = 0; r < kRanks; ++r) {
+                    for (int r = 0; r < num_ranks_; ++r) {
                         for (int j = 0; j < 64; ++j) {
                             const int32_t tid = h_batch_state_->top64_idx[r][b][j];
                             const float val = h_batch_state_->top64_val[r][b][j];
@@ -491,7 +496,7 @@ void Hy41Tp4Runner::step_batch_tp4(int32_t B, const int32_t* tok_ids, const int3
                 out_next_toks[b] = best_i;
             } else {
                 int n_c = 0;
-                for (int r = 0; r < kRanks; ++r) {
+                for (int r = 0; r < num_ranks_; ++r) {
                     for (int j = 0; j < 64; ++j) {
                         cands[n_c++] = {h_batch_state_->top64_val[r][b][j], h_batch_state_->top64_idx[r][b][j]};
                     }
@@ -505,7 +510,7 @@ void Hy41Tp4Runner::step_batch_tp4(int32_t B, const int32_t* tok_ids, const int3
     for (int b = 0; b < B; ++b) {
         float best_v = -1e30f;
         int32_t best_i = 0;
-        for (int r = 0; r < kRanks; ++r) {
+        for (int r = 0; r < num_ranks_; ++r) {
             float v = h_spec_max_val_[r * cuda_ops::HT_SPEC_MAX_M + b];
             if (v > best_v) { best_v = v; best_i = h_spec_max_idx_[r * cuda_ops::HT_SPEC_MAX_M + b]; }
         }
@@ -517,7 +522,7 @@ void Hy41Tp4Runner::step_batch_tp4(int32_t B, const int32_t* tok_ids, const int3
                 const bool avoid_eos = (st && TokenSampler::is_native_tool_token(best_i));
                 float fb_v = -1e30f;
                 int32_t fb_i = best_i;
-                for (int r = 0; r < kRanks; ++r) {
+                for (int r = 0; r < num_ranks_; ++r) {
                     for (int j = 0; j < 64; ++j) {
                         const int32_t tid = h_batch_state_->top64_idx[r][b][j];
                         const float val = h_batch_state_->top64_val[r][b][j];

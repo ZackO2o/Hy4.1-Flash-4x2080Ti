@@ -27,7 +27,11 @@ struct alignas(64) Tp4CommChannel {
     alignas(64) float sock0_sum[HT_AR_MAX_ELEMS];
     alignas(64) float sock1_sum[HT_AR_MAX_ELEMS];
 
-    // Tiny 4-rank distributed Argmax merge buffer
+    // Universal N-Rank (N=2/3/4) double-buffered coherent PCIe 4.0 exchange slots
+    // (1.5 MiB total -> 100% resident in EPYC L3 cache; holds HT_AR_MAX_ELEMS FP16 or HT_AR_MAX_ELEMS/2 FP32!)
+    alignas(64) uint16_t pcie_slots[4][2][HT_AR_MAX_ELEMS];
+
+    // Tiny N-rank distributed Argmax merge buffer
     alignas(64) float   rank_max_val[4];
     alignas(64) int32_t rank_max_idx[4];
 };
@@ -37,8 +41,11 @@ public:
     Tp4Communicator() = default;
     ~Tp4Communicator();
 
-    // Enables NVLink P2P (0<->1, 2<->3), allocates zero-copy pinned channel + peer buffers + d_epoch
+    // Enables NVLink P2P (0<->1, 2<->3) on 4-GPU NVLink systems, OR coherent PCIe 4.0 N-rank mode (N=2/3/4)
     Status init(int32_t num_gpus);
+
+    int32_t num_gpus() const { return num_gpus_; }
+    bool    pcie_only() const { return pcie_only_; }
 
     // Resets all barrier flags and device epochs (call only when all streams are idle)
     void reset();
@@ -143,7 +150,9 @@ public:
 
 private:
     int32_t num_gpus_ = 0;
-    Tp4CommChannel* ch_    = nullptr; // NUMA Node 0 pinned mapped channel (local to GPU 0/1)
+    bool    pcie_only_ = false;
+    bool    has_p2p_ = false;
+    Tp4CommChannel* ch_    = nullptr; // NUMA Node 0 pinned mapped channel (local to GPU 0/1 or all N on PCIe-only)
     Tp4CommChannel* ch_s1_ = nullptr; // NUMA Node 1 pinned mapped channel (local to GPU 2/3 -> Posted-Write AR!)
     float*    d_peer_scratch_[4] = {nullptr, nullptr, nullptr, nullptr};
     uint32_t* d_epoch_[4]        = {nullptr, nullptr, nullptr, nullptr};
@@ -158,10 +167,11 @@ private:
     size_t   pf_i8_slot_stride_ = 0;      // bytes per double-buffered INT8+scale slot in h_pf_sock{0,1}_half_
     void*    h_pf_sock0_half_ = nullptr;  // double-buffered INT8+scale (or FP16) in pinned mapped host RAM
     void*    h_pf_sock1_half_ = nullptr;  // double-buffered INT8+scale (or FP16) in pinned mapped host RAM
+    void*    h_pf_pcie_slots_[4] = {nullptr, nullptr, nullptr, nullptr}; // N-rank double-buffered FP16 PCIe prefill slots
     void*    d_pf_peer_half_[4] = {nullptr, nullptr, nullptr, nullptr}; // NVLink-accessible [max_elems] half (AR)
     void*    d_pf_ag_half_[4]   = {nullptr, nullptr, nullptr, nullptr}; // Disjoint NVLink [max_elems] half (AG/PairR)
     uint32_t* d_pf_nv_flags_[4] = {nullptr, nullptr, nullptr, nullptr}; // Pure-VRAM NVLink flags (0 PCIe polls!)
-    uint32_t* h_pf_flags_ = nullptr;      // [64] monotonic cross-socket stage flags
+    uint32_t* h_pf_flags_ = nullptr;      // [64] monotonic cross-socket / N-rank PCIe stage flags
     uint32_t  pf_epoch_[4] = {0, 0, 0, 0};
     uint32_t  ag_epoch_[4] = {0, 0, 0, 0};
 };

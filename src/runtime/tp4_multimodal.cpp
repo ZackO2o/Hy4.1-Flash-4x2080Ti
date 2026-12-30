@@ -24,8 +24,8 @@ Status Hy41Tp4Runner::load_vit_tp4(TieredMemoryManager& mem) {
         return Status::Error("No vit.* tensors found in checkpoint");
     }
     std::vector<std::thread> ths;
-    std::array<Status, kRanks> statuses;
-    for (int r = 0; r < kRanks; ++r) {
+    std::array<Status, kMaxRanks> statuses;
+    for (int r = 0; r < num_ranks_; ++r) {
         ths.emplace_back([&, r]() {
             cudaSetDevice(r);
             size_t free_v = 0, total_v = 0;
@@ -41,27 +41,30 @@ Status Hy41Tp4Runner::load_vit_tp4(TieredMemoryManager& mem) {
             vt.patch_b = upload_fp32_full(loader_.find("vit.embeddings.patch_embedding.bias"), r, mem);
             vt.pos_emb = upload_bf16_rows_fp16(loader_.find("vit.embeddings.position_embedding.weight"), 0, 16385, 1152, r, mem);
 
-            // 27 ViT layers sharded TP=4 lossless FP16 (H_loc=4 -> 288 rows, MLP inter_loc=1076 -> 205.5 MiB/GPU!)
-            const size_t q_off = static_cast<size_t>(r) * 288;
-            const size_t m_off = static_cast<size_t>(r) * 1076;
+            // 27 ViT layers sharded TP=N lossless FP16 (16 heads -> H_loc*72 rows, 4304 MLP -> m_loc rows!)
+            const size_t vit_h_loc = static_cast<size_t>(rank_heads_cnt(16, r));
+            const size_t q_loc = vit_h_loc * 72;
+            const size_t q_off = static_cast<size_t>(rank_heads_off(16, r)) * 72;
+            const size_t m_loc = static_cast<size_t>(rank_heads_cnt(4304, r));
+            const size_t m_off = static_cast<size_t>(rank_heads_off(4304, r));
             for (int l = 0; l < 27; ++l) {
                 auto& vl = vt.layers[l];
                 std::string vp = "vit.layers." + std::to_string(l) + ".";
                 vl.ln1_w = upload_fp32_full(loader_.find(vp + "input_layernorm.weight"), r, mem);
                 vl.ln1_b = upload_fp32_full(loader_.find(vp + "input_layernorm.bias"), r, mem);
-                vl.q_w   = upload_bf16_rows_fp16(loader_.find(vp + "self_attn.q_proj.weight"), q_off, 288, 1152, r, mem);
-                vl.q_b   = upload_fp32_slice(loader_.find(vp + "self_attn.q_proj.bias"), q_off, 288, r, mem);
-                vl.k_w   = upload_bf16_rows_fp16(loader_.find(vp + "self_attn.k_proj.weight"), q_off, 288, 1152, r, mem);
-                vl.k_b   = upload_fp32_slice(loader_.find(vp + "self_attn.k_proj.bias"), q_off, 288, r, mem);
-                vl.v_w   = upload_bf16_rows_fp16(loader_.find(vp + "self_attn.v_proj.weight"), q_off, 288, 1152, r, mem);
-                vl.v_b   = upload_fp32_slice(loader_.find(vp + "self_attn.v_proj.bias"), q_off, 288, r, mem);
-                vl.o_w   = upload_bf16_cols_fp16(loader_.find(vp + "self_attn.o_proj.weight"), q_off, 288, 1152, 1152, r, mem);
+                vl.q_w   = upload_bf16_rows_fp16(loader_.find(vp + "self_attn.q_proj.weight"), q_off, q_loc, 1152, r, mem);
+                vl.q_b   = upload_fp32_slice(loader_.find(vp + "self_attn.q_proj.bias"), q_off, q_loc, r, mem);
+                vl.k_w   = upload_bf16_rows_fp16(loader_.find(vp + "self_attn.k_proj.weight"), q_off, q_loc, 1152, r, mem);
+                vl.k_b   = upload_fp32_slice(loader_.find(vp + "self_attn.k_proj.bias"), q_off, q_loc, r, mem);
+                vl.v_w   = upload_bf16_rows_fp16(loader_.find(vp + "self_attn.v_proj.weight"), q_off, q_loc, 1152, r, mem);
+                vl.v_b   = upload_fp32_slice(loader_.find(vp + "self_attn.v_proj.bias"), q_off, q_loc, r, mem);
+                vl.o_w   = upload_bf16_cols_fp16(loader_.find(vp + "self_attn.o_proj.weight"), q_off, q_loc, 1152, 1152, r, mem);
                 vl.o_b   = (r == 0) ? upload_fp32_full(loader_.find(vp + "self_attn.o_proj.bias"), r, mem) : nullptr;
                 vl.ln2_w = upload_fp32_full(loader_.find(vp + "post_attention_layernorm.weight"), r, mem);
                 vl.ln2_b = upload_fp32_full(loader_.find(vp + "post_attention_layernorm.bias"), r, mem);
-                vl.fc1_w = upload_bf16_rows_fp16(loader_.find(vp + "mlp.dense_h_to_4h.weight"), m_off, 1076, 1152, r, mem);
-                vl.fc1_b = upload_fp32_slice(loader_.find(vp + "mlp.dense_h_to_4h.bias"), m_off, 1076, r, mem);
-                vl.fc2_w = upload_bf16_cols_fp16(loader_.find(vp + "mlp.dense_4h_to_h.weight"), m_off, 1076, 1152, 4304, r, mem);
+                vl.fc1_w = upload_bf16_rows_fp16(loader_.find(vp + "mlp.dense_h_to_4h.weight"), m_off, m_loc, 1152, r, mem);
+                vl.fc1_b = upload_fp32_slice(loader_.find(vp + "mlp.dense_h_to_4h.bias"), m_off, m_loc, r, mem);
+                vl.fc2_w = upload_bf16_cols_fp16(loader_.find(vp + "mlp.dense_4h_to_h.weight"), m_off, m_loc, 1152, 4304, r, mem);
                 vl.fc2_b = (r == 0) ? upload_fp32_full(loader_.find(vp + "mlp.dense_4h_to_h.bias"), r, mem) : nullptr;
             }
             // Perceive projector on rank 0 only (67.5 MiB -> broadcasts projected embeddings to all ranks!)
@@ -78,7 +81,7 @@ Status Hy41Tp4Runner::load_vit_tp4(TieredMemoryManager& mem) {
         });
     }
     for (auto& th : ths) th.join();
-    for (int r = 0; r < kRanks; ++r) if (!statuses[r]) return statuses[r];
+    for (int r = 0; r < num_ranks_; ++r) if (!statuses[r]) return statuses[r];
     std::printf("[HuaTeng] Loaded Official 27-Layer TP=4 FP16 AnyRes-ViT + Perceive + 3D M-RoPE [12,10,10]!\n");
     return Status::OK();
 }
@@ -147,16 +150,18 @@ Status Hy41Tp4Runner::encode_image_vit_to_host(const std::vector<float>& img_rgb
     // SSD Block-Arena Principle: compute single contiguous 256B-aligned GPU slab per rank
     // (reduces 40 cudaMalloc/cudaFree calls per image down to 4 -> zero fragmentation & lower latency!).
     auto align256 = [](size_t b) { return (b + 255ULL) & ~255ULL; };
+    const size_t vit_max_q = static_cast<size_t>(rank_heads_cnt(16, 0)) * 72;
+    const size_t vit_max_m = static_cast<size_t>(rank_heads_cnt(4304, 0));
     const size_t b_img = align256(img_rgb_hw3.size() * sizeof(float));
     const size_t b_x   = align256(static_cast<size_t>(N) * 1152 * sizeof(float));
     const size_t b_ln  = align256(static_cast<size_t>(N) * 1152 * sizeof(half));
-    const size_t b_q   = align256(static_cast<size_t>(N) * 288  * sizeof(float));
+    const size_t b_q   = align256(static_cast<size_t>(N) * vit_max_q * sizeof(float));
     const size_t b_k   = b_q;
     const size_t b_v   = b_q;
-    const size_t b_att = align256(static_cast<size_t>(N) * 288  * sizeof(half));
+    const size_t b_att = align256(static_cast<size_t>(N) * vit_max_q * sizeof(half));
     const size_t b_br  = b_x;
-    const size_t b_mlp = align256(static_cast<size_t>(N) * 1076 * sizeof(float));
-    const size_t b_mf  = align256(static_cast<size_t>(N) * 1076 * sizeof(half));
+    const size_t b_mlp = align256(static_cast<size_t>(N) * vit_max_m * sizeof(float));
+    const size_t b_mf  = align256(static_cast<size_t>(N) * vit_max_m * sizeof(half));
     const size_t base_slab = b_img + b_x + b_ln + b_q + b_k + b_v + b_att + b_br + b_mlp + b_mf;
     const size_t b_mrg = align256(static_cast<size_t>(M_merged) * 4608 * sizeof(half));
     const size_t b_hid = align256(static_cast<size_t>(M_merged) * 4608 * sizeof(float));
@@ -174,16 +179,16 @@ Status Hy41Tp4Runner::encode_image_vit_to_host(const std::vector<float>& img_rgb
             evict_verify_graphs(0);
             cudaMemGetInfo(&free_v, &total_v);
             if (free_v < rank0_slab + 24ULL * 1024 * 1024 && pf_allocated_) {
-                for (int r = 0; r < kRanks; ++r) pf_[r].free_all(r);
+                for (int r = 0; r < num_ranks_; ++r) pf_[r].free_all(r);
                 pf_allocated_ = false;
             }
         }
     }
 
     out_h_vis_embeds.resize(static_cast<size_t>(out_num_vis_tokens) * 3072);
-    std::array<Status, kRanks> rank_st;
+    std::array<Status, kMaxRanks> rank_st;
     std::vector<std::thread> ths;
-    for (int r = 0; r < kRanks; ++r) {
+    for (int r = 0; r < num_ranks_; ++r) {
         ths.emplace_back([&, r]() {
             cudaSetDevice(r);
             auto stream = streams_[r];
@@ -211,22 +216,25 @@ Status Hy41Tp4Runner::encode_image_vit_to_host(const std::vector<float>& img_rgb
             cudaMemcpyAsync(d_img, img_rgb_hw3.data(), img_rgb_hw3.size() * sizeof(float), cudaMemcpyHostToDevice, stream);
             cuda_ops::launch_vit_patch_pos_embed(d_img, vt.patch_w, vt.patch_b, vt.pos_emb, d_x, grid_h, grid_w, stream);
 
-            // 27 TP=4 FP16 ViT Layers (2D-RoPE theta=10000 + Full SDPA + GELU MLP!)
+            // 27 TP=N FP16 ViT Layers (2D-RoPE theta=10000 + Full SDPA + GELU MLP!)
+            const int32_t vit_h_loc = rank_heads_cnt(16, r);
+            const int32_t q_loc = vit_h_loc * 72;
+            const int32_t m_loc = rank_heads_cnt(4304, r);
             for (int l = 0; l < 27; ++l) {
                 const auto& vl = vt.layers[l];
                 cuda_ops::launch_vit_layernorm(d_x, vl.ln1_w, vl.ln1_b, d_ln, N, 1152, 1e-5f, stream);
-                cuda_ops::launch_vit_fp16_gemm_bias(d_ln, vl.q_w, vl.q_b, d_q, N, 288, 1152, false, stream);
-                cuda_ops::launch_vit_fp16_gemm_bias(d_ln, vl.k_w, vl.k_b, d_k, N, 288, 1152, false, stream);
-                cuda_ops::launch_vit_fp16_gemm_bias(d_ln, vl.v_w, vl.v_b, d_v, N, 288, 1152, false, stream);
-                cuda_ops::launch_vit_2drope_sdpa(d_q, d_k, d_v, d_att, grid_h, grid_w, 4, 10000.0f, stream);
-                cuda_ops::launch_vit_fp16_gemm_bias(d_att, vl.o_w, vl.o_b, d_br, N, 1152, 288, false, stream);
+                cuda_ops::launch_vit_fp16_gemm_bias(d_ln, vl.q_w, vl.q_b, d_q, N, q_loc, 1152, false, stream);
+                cuda_ops::launch_vit_fp16_gemm_bias(d_ln, vl.k_w, vl.k_b, d_k, N, q_loc, 1152, false, stream);
+                cuda_ops::launch_vit_fp16_gemm_bias(d_ln, vl.v_w, vl.v_b, d_v, N, q_loc, 1152, false, stream);
+                cuda_ops::launch_vit_2drope_sdpa(d_q, d_k, d_v, d_att, grid_h, grid_w, vit_h_loc, 10000.0f, stream);
+                cuda_ops::launch_vit_fp16_gemm_bias(d_att, vl.o_w, vl.o_b, d_br, N, 1152, q_loc, false, stream);
                 comm_.allreduce_batched_fp16(r, d_br, N * 1152, stream);
                 cuda_ops::launch_vit_residual_add(d_x, d_br, N * 1152, stream);
 
                 cuda_ops::launch_vit_layernorm(d_x, vl.ln2_w, vl.ln2_b, d_ln, N, 1152, 1e-5f, stream);
-                cuda_ops::launch_vit_fp16_gemm_bias(d_ln, vl.fc1_w, vl.fc1_b, d_mlp, N, 1076, 1152, true, stream);
-                cuda_ops::launch_fp32_to_fp16(d_mlp, d_mf, N * 1076, stream);
-                cuda_ops::launch_vit_fp16_gemm_bias(d_mf, vl.fc2_w, vl.fc2_b, d_br, N, 1152, 1076, false, stream);
+                cuda_ops::launch_vit_fp16_gemm_bias(d_ln, vl.fc1_w, vl.fc1_b, d_mlp, N, m_loc, 1152, true, stream);
+                cuda_ops::launch_fp32_to_fp16(d_mlp, d_mf, N * m_loc, stream);
+                cuda_ops::launch_vit_fp16_gemm_bias(d_mf, vl.fc2_w, vl.fc2_b, d_br, N, 1152, m_loc, false, stream);
                 comm_.allreduce_batched_fp16(r, d_br, N * 1152, stream);
                 cuda_ops::launch_vit_residual_add(d_x, d_br, N * 1152, stream);
             }
@@ -252,7 +260,7 @@ Status Hy41Tp4Runner::encode_image_vit_to_host(const std::vector<float>& img_rgb
         });
     }
     for (auto& th : ths) th.join();
-    for (int r = 0; r < kRanks; ++r) {
+    for (int r = 0; r < num_ranks_; ++r) {
         if (!rank_st[r]) return rank_st[r];
     }
 
@@ -491,7 +499,7 @@ Status Hy41Tp4Runner::generate_multimodal(const std::string& prompt,
             evict_batch_graphs(0);
             evict_verify_graphs(0);
         }
-        for (int r = 0; r < kRanks; ++r) {
+        for (int r = 0; r < num_ranks_; ++r) {
             Status ust = kv_caches_[r]->ensure_uva_pool(cfg_, r, target_uva);
             if (!ust) return ust;
         }
@@ -509,7 +517,7 @@ Status Hy41Tp4Runner::generate_multimodal(const std::string& prompt,
 
     // Upload concatenated vision embeddings to all 4 GPUs & ensure compact 1024-tok prefill scratch!
     std::array<half*, 4> d_vis = {};
-    for (int r = 0; r < kRanks; ++r) {
+    for (int r = 0; r < num_ranks_; ++r) {
         cudaSetDevice(r);
         if (cudaMalloc(&d_vis[r], h_all_vis.size() * sizeof(half)) != cudaSuccess) {
             for (int j = 0; j < r; ++j) { cudaSetDevice(j); cudaFree(d_vis[j]); }
@@ -519,7 +527,7 @@ Status Hy41Tp4Runner::generate_multimodal(const std::string& prompt,
         cudaMemcpy(d_vis[r], h_all_vis.data(), h_all_vis.size() * sizeof(half), cudaMemcpyHostToDevice);
     }
     if (!ensure_prefill_allocated(1024)) {
-        for (int r = 0; r < kRanks; ++r) { cudaSetDevice(r); cudaFree(d_vis[r]); }
+        for (int r = 0; r < num_ranks_; ++r) { cudaSetDevice(r); cudaFree(d_vis[r]); }
         use_uva_kv_ = false;
         return Status::Error("Insufficient VRAM for multimodal prefill workspace");
     }
@@ -557,7 +565,7 @@ Status Hy41Tp4Runner::generate_multimodal(const std::string& prompt,
     cached_prefix_tokens_.clear();
     cached_kv_end_pos_ = 0;
     if (mm_start_off == 0) {
-        for (int r = 0; r < kRanks; ++r) kv_caches_[r]->reset_sequence();
+        for (int r = 0; r < num_ranks_; ++r) kv_caches_[r]->reset_sequence();
     }
 
     const float attn_scale = 1.0f / std::sqrt(256.0f);
@@ -630,13 +638,15 @@ Status Hy41Tp4Runner::generate_multimodal(const std::string& prompt,
         int32_t mm_dsa_shist[2] = {0, 0};
 
         std::vector<std::thread> ths;
-        for (int r = 0; r < kRanks; ++r) {
+        for (int r = 0; r < num_ranks_; ++r) {
             ths.emplace_back([&, r]() {
                 cudaSetDevice(r);
                 auto& pf = pf_[r];
                 auto& dec = scratch_[r];
                 auto stream = streams_[r];
-                const int32_t pair_half = r & 1;
+                const int32_t pair_half = pcie_only_ ? 0 : (r & 1);
+                const int32_t qa_rows   = pcie_only_ ? 1024 : 512;
+                const int32_t kva_rows  = pcie_only_ ? 576  : 288;
 
                 // Reuse preallocated pf.d_mm_pos [3 * max_m] (ZERO per-chunk cudaMalloc/cudaFree!)
                 int32_t* d_pt = pf.d_mm_pos;
@@ -684,8 +694,8 @@ Status Hy41Tp4Runner::generate_multimodal(const std::string& prompt,
                         pf.x_i8_MD, pf.x_scales_M, cm, D, cfg_.hc_eps, cfg_.rms_norm_eps, stream);
                     cuda_ops::launch_sm75_w8a8_imma_dual_gemm(
                         pf.x_i8_MD, pf.x_scales_M,
-                        w.q_a_proj_i8, w.q_a_scales, pf.q_a_fp32, 512, 1024, pair_half * 512,
-                        w.kv_a_proj_i8, w.kv_a_scales, pf.kv_a_fp32, 288, 576, pair_half * 288,
+                        w.q_a_proj_i8, w.q_a_scales, pf.q_a_fp32, qa_rows, 1024, pair_half * 512,
+                        w.kv_a_proj_i8, w.kv_a_scales, pf.kv_a_fp32, kva_rows, 576, pair_half * 288,
                         cm, D, stream);
                     comm_.nvlink_batched_allgather_pair_fp16(r, pf.q_a_fp32, 512, pf.kv_a_fp32, 288, cm, stream);
                     cuda_ops::launch_batched_rmsnorm_fp32_to_int8(pf.q_a_fp32, w.q_a_layernorm, pf.moe_ws.x_lat_i8, pf.moe_ws.x_lat_scales, cm, 1024, cfg_.rms_norm_eps, stream);
@@ -814,15 +824,15 @@ Status Hy41Tp4Runner::generate_multimodal(const std::string& prompt,
                         cuda_ops::launch_sm75_headscreen_0ulp_smallM(
                             d_lm_head_i4_[r], d_lm_head_i4_s_[r], d_lm_head_fp16_[r],
                             dec.normed_fp16, dec.local_logits, spec_[r].moe_ws,
-                            1, local_vocab_, r * local_vocab_, D,
+                            1, vocab_cnt_[r], vocab_off_[r], D,
                             nullptr, nullptr, nullptr, spec_[r].d_max_val, spec_[r].d_max_idx, stream);
                         comm_.distributed_argmax_scalar(r, spec_[r].d_max_val, spec_[r].d_max_idx, &d_step_ptr_[r]->next_token_out, stream);
                     } else {
                         cuda_ops::launch_sm75_fp16_gemv(
                             d_lm_head_fp16_[r], dec.normed_fp16, dec.local_logits,
-                            local_vocab_, D, 1.0f, false, stream);
-                        cudaMemcpyAsync(logits.data() + static_cast<size_t>(r) * local_vocab_,
-                                        dec.local_logits, static_cast<size_t>(local_vocab_) * sizeof(float),
+                            vocab_cnt_[r], D, 1.0f, false, stream);
+                        cudaMemcpyAsync(logits.data() + static_cast<size_t>(vocab_off_[r]),
+                                        dec.local_logits, static_cast<size_t>(vocab_cnt_[r]) * sizeof(float),
                                         cudaMemcpyDeviceToHost, stream);
                     }
                 }
@@ -835,7 +845,7 @@ Status Hy41Tp4Runner::generate_multimodal(const std::string& prompt,
         for (auto& th : ths) th.join();
         vis_consumed += vis_in_chunk;
     }
-    for (int r = 0; r < kRanks; ++r) { cudaSetDevice(r); cudaFree(d_vis[r]); }
+    for (int r = 0; r < num_ranks_; ++r) { cudaSetDevice(r); cudaFree(d_vis[r]); }
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     if (mm_prefill_canceled) {
         cached_mm_prefix_keys_.clear();

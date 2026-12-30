@@ -136,7 +136,7 @@ __global__ void __launch_bounds__(128) sm75_tp4_moe_down_reduce_kernel(
     int32_t dim,                                // 1536
     int32_t inter_local,                        // 384
     int32_t topk) {                             // 16
-    __shared__ alignas(16) half s_mid[16 * 384]; // 12 KB holds ALL 16 active experts at once!
+    __shared__ alignas(16) half s_mid[16 * 768]; // 24 KB holds ALL 16 active experts for TP=2/3/4 (I_loc<=768)!
     __shared__ int32_t s_slots[16];
     __shared__ float   s_rw[16];
 

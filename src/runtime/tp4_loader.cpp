@@ -837,8 +837,11 @@ void build_w4a8_lane_strided_from_fp8_cols(const MappedTensor* mt_w, const Mappe
 
 using namespace tp4_detail;
 
-Status Tp4RankScratch::allocate(int32_t gpu_id, int32_t local_vocab) {
+Status Tp4RankScratch::allocate(int32_t gpu_id, int32_t local_vocab,
+                                int32_t max_h_loc, int32_t dense_inter_loc) {
     if (cudaSetDevice(gpu_id) != cudaSuccess) return Status::Error("cudaSetDevice failed");
+    const size_t HL = static_cast<size_t>(std::max(16, max_h_loc));
+    const size_t DI = static_cast<size_t>(std::max(3456, dense_inter_loc));
     auto ad = [](auto** p, size_t n) -> bool {
         return cudaMalloc(reinterpret_cast<void**>(p), n * sizeof(**p)) == cudaSuccess;
     };
@@ -846,13 +849,13 @@ Status Tp4RankScratch::allocate(int32_t gpu_id, int32_t local_vocab) {
         !ad(&normed_fp16, 3072) || !ad(&branch_out_fp32, 3072) ||
         !ad(&h_pre_4, 4) || !ad(&h_post_4, 4) ||
         !ad(&q_a_fp32, 1024) || !ad(&q_a_fp16, 1024) ||
-        !ad(&q_full_fp32, 16 * 256) || !ad(&q_buf, 16 * 256) ||
+        !ad(&q_full_fp32, HL * 256) || !ad(&q_buf, HL * 256) ||
         !ad(&kv_a_fp32, 576) || !ad(&c_kv_fp16, 512) || !ad(&k_rope_fp16, 64) ||
-        !ad(&q_lat_buf, 16 * 512) || !ad(&c_out_buf, 16 * 512) ||
-        !ad(&attn_out, 16 * 256) || !ad(&gate_logits, 16 * 256) ||
+        !ad(&q_lat_buf, HL * 512) || !ad(&c_out_buf, HL * 512) ||
+        !ad(&attn_out, HL * 256) || !ad(&gate_logits, HL * 256) ||
         !ad(&router_logits, 512) || !ad(&topk_ids, 16) || !ad(&topk_weights, 16) ||
         !ad(&latent_in, 1536) || !ad(&latent_partial, 1536) || !ad(&mid_batched_16xI, 16 * 1536) ||
-        !ad(&mlp_gate, 3456) || !ad(&mlp_up, 3456) || !ad(&mlp_mid, 3456) ||
+        !ad(&mlp_gate, DI) || !ad(&mlp_up, DI) || !ad(&mlp_mid, DI) ||
         !ad(&local_logits, local_vocab) || !ad(&lora_rank_scratch, 128)) {
         return Status::Error("cudaMalloc failed in Tp4RankScratch");
     }
@@ -871,39 +874,43 @@ void Tp4RankScratch::free_all(int32_t gpu_id) {
     fr(mlp_gate); fr(mlp_up); fr(mlp_mid); fr(local_logits); fr(lora_rank_scratch);
 }
 
-Status Tp4PrefillScratch::allocate(int32_t gpu_id, int32_t m_max) {
+Status Tp4PrefillScratch::allocate(int32_t gpu_id, int32_t m_max,
+                                   int32_t max_h_loc, int32_t dense_inter_loc, int32_t moe_inter_loc) {
     if (cudaSetDevice(gpu_id) != cudaSuccess) return Status::Error("cudaSetDevice failed");
     max_m = m_max;
     const size_t M = static_cast<size_t>(m_max);
+    const size_t HL = static_cast<size_t>(std::max(16, max_h_loc));
+    const size_t DI = static_cast<size_t>(std::max(3456, dense_inter_loc));
+    const size_t MI = static_cast<size_t>(std::max(384, moe_inter_loc));
+    const size_t MG = MI >> 7; // 3 (TP=4), 4 (TP=3), 6 (TP=2)
+    const size_t x_i8_cols = std::max<size_t>({4096ULL, HL * 256ULL, DI});
     auto ad = [](auto** p, size_t n) -> bool {
         return cudaMalloc(reinterpret_cast<void**>(p), n * sizeof(**p)) == cudaSuccess;
     };
     const size_t max_tiles = (M * 16 + 31) / 32 + 512;
-    // Lean Arena Aliasing (fits M=4096 in ~495 MiB/GPU with >150 MiB headroom!):
-    //   - Layer 0 Dense MLP & MLA_123 sub-chunk at <= 2048 -> mlp_gate+up (54 MiB), q_lat (32 MiB), branch_out (24 MiB) capped!
     const size_t m_cap_2k    = std::min<size_t>(M, 2048);
     const size_t br_floats   = std::max<size_t>((M * 3072 + 1) / 2, m_cap_2k * 3072);
-    const size_t q_lat_halfs = m_cap_2k * 16 * 512;
-    const size_t c_out_halfs = std::max<size_t>(m_cap_2k * 16 * 512, M * (1536 + 1536 + 512) * 2);
-    const size_t q_buf_halfs = std::max<size_t>(M * 16 * 256, std::max<size_t>(m_cap_2k * 3456, (M * 16 * 384 + 1) / 2));
+    const size_t q_lat_halfs = m_cap_2k * HL * 512;
+    const size_t c_out_halfs = std::max<size_t>(m_cap_2k * HL * 512, M * (1536 + 1536 + 512) * 2);
+    const size_t q_buf_halfs = std::max<size_t>(M * HL * 256, std::max<size_t>(m_cap_2k * DI, (M * 16 * MI + 1) / 2));
     if (!ad(&d_tok_ids, M) || !ad(&d_mm_pos, M * 3) || !ad(&streams_M4D, M * 4 * 3072) || !ad(&h_post_M4, M * 4) ||
-        !ad(&normed_MD, M * 3072) || !ad(&x_i8_MD, M * 4096) || !ad(&x_scales_M, M) ||
+        !ad(&normed_MD, M * 3072) || !ad(&x_i8_MD, M * x_i8_cols) || !ad(&x_scales_M, M) ||
         !ad(&branch_out_MD, br_floats) || !ad(&q_a_fp32, M * 1024) ||
         !ad(&kv_a_fp32, M * 576) || !ad(&q_buf, q_buf_halfs) || !ad(&q_lat, q_lat_halfs) ||
-        !ad(&c_out, c_out_halfs) || !ad(&attn_out, M * 16 * 256) ||
+        !ad(&c_out, c_out_halfs) || !ad(&attn_out, M * HL * 256) ||
         !ad(&topk_ids, M * 16) || !ad(&topk_weights, M * 16) ||
-        !ad(&mlp_gate, m_cap_2k * 3456 * 2) ||
+        !ad(&mlp_gate, m_cap_2k * DI * 2) ||
         !ad(&moe_ws.counts, 512) || !ad(&moe_ws.offsets, 513) || !ad(&moe_ws.cursors, 512) ||
         !ad(&moe_ws.sorted_tok, M * 16) || !ad(&moe_ws.sorted_wt, M * 16) ||
         !ad(&moe_ws.tile_expert, max_tiles) || !ad(&moe_ws.tile_start, max_tiles) ||
         !ad(&moe_ws.tile_len, max_tiles) || !ad(&moe_ws.d_num_tiles, 1) ||
         !ad(&moe_ws.x_lat_i8, M * 1536) || !ad(&moe_ws.x_lat_scales, M * 12) ||
-        !ad(&moe_ws.mid_sorted_scales, M * 16 * 3) ||
+        !ad(&moe_ws.mid_sorted_scales, M * 16 * MG) ||
         !ad(&moe_ws.tok_slot_map, M * 16)) {
         return Status::Error("cudaMalloc failed in Tp4PrefillScratch on GPU " + std::to_string(gpu_id));
     }
     q_a_fp16 = nullptr;
-    mlp_up = mlp_gate + m_cap_2k * 3456; // Contiguous 2*min(M,2048)*3456 floats (~54 MiB): stages up to 48K UVA KV!
+    mlp_up = mlp_gate + m_cap_2k * DI; // Contiguous 2*min(M,2048)*DI floats: stages up to 48K UVA KV!
     // Non-overlapping aliases inside dead Attention buffers (0-byte extra VRAM, 256B+ aligned):
     latent_in_fp32       = reinterpret_cast<float*>(c_out);
     latent_out_fp32      = latent_in_fp32 + M * 1536;
@@ -954,34 +961,41 @@ void Tp4PrefillScratch::free_all(int32_t gpu_id) {
     max_m = 0;
 }
 
-Status Tp4SpecScratch::allocate(int32_t gpu_id, int32_t local_vocab) {
+Status Tp4SpecScratch::allocate(int32_t gpu_id, int32_t local_vocab,
+                                int32_t max_h_loc, int32_t dense_inter_loc, int32_t moe_inter_loc) {
     if (cudaSetDevice(gpu_id) != cudaSuccess) return Status::Error("cudaSetDevice failed");
-    constexpr size_t M = cuda_ops::HT_SPEC_MAX_M; // 8
+    constexpr size_t M = cuda_ops::HT_SPEC_MAX_M; // 32
+    const size_t HL = static_cast<size_t>(std::max(16, max_h_loc));
+    const size_t DI = static_cast<size_t>(std::max(4608, dense_inter_loc));
+    const size_t MI = static_cast<size_t>(std::max(384, moe_inter_loc));
+    const size_t MG = MI >> 7;
+    const size_t x_i8_cols = std::max<size_t>({6144ULL, HL * 256ULL, DI, MI + 2048ULL});
+    const size_t split_h   = std::max<size_t>(8ULL, (HL + 1) / 2); // DSA heads <= ceil(32/N) <= ceil(max_h_loc/2)
     auto ad = [](auto** p, size_t n) -> bool {
         return cudaMalloc(reinterpret_cast<void**>(p), n * sizeof(**p)) == cudaSuccess;
     };
     if (!ad(&d_tok_ids, M) || !ad(&streams_M4D, M * 4 * 3072) || !ad(&h_post_M4, M * 4) ||
         !ad(&h_MD, M * 3072) || !ad(&target_postnorm_last, 3072) || !ad(&batch_anchor_h, 16 * 3072) ||
-        !ad(&normed_MD, M * 3072) || !ad(&x_i8_MK, M * 6144) || !ad(&x_sc_M, M * 48) ||
+        !ad(&normed_MD, M * 3072) || !ad(&x_i8_MK, M * x_i8_cols) || !ad(&x_sc_M, M * 64) ||
         !ad(&ihc_partials, M * 32 * 9) ||
         !ad(&branch_MD, M * 3072) || !ad(&rup_scratch_MD, M * 3072) || !ad(&concat_M6144, M * 6144) ||
         !ad(&lc_down_fp32, std::max<size_t>(256, M * 8)) || !ad(&lc_down_fp16, 256) ||
         !ad(&q_a_fp32, M * 1024) || !ad(&q_a_fp16, M * 1024) || !ad(&kv_a_fp32, M * 576) ||
-        !ad(&q_buf, M * 16 * 256) || !ad(&q_lat, M * 16 * 512) || !ad(&c_out, M * 16 * 512) ||
-        !ad(&mla_split_co, 8ULL * M * 8 * 512) || !ad(&mla_split_ml, 8ULL * M * 8 * 2) ||
-        !ad(&attn_out, M * 16 * 256) || !ad(&draft_kv_tail, M * 576) ||
+        !ad(&q_buf, M * HL * 256) || !ad(&q_lat, M * HL * 512) || !ad(&c_out, M * HL * 512) ||
+        !ad(&mla_split_co, 8ULL * M * split_h * 512) || !ad(&mla_split_ml, 8ULL * M * split_h * 2) ||
+        !ad(&attn_out, M * HL * 256) || !ad(&draft_kv_tail, M * 576) ||
         !ad(&router_logits, M * 512) || !ad(&topk_ids, M * 16) || !ad(&topk_weights, M * 16) ||
-        !ad(&latent_fp32, M * 1536) || !ad(&latent_fp16, M * 1536) || !ad(&mlp_mid, M * 4608) ||
+        !ad(&latent_fp32, M * 1536) || !ad(&latent_fp16, M * 1536) || !ad(&mlp_mid, M * DI) ||
         !ad(&local_logits, M * static_cast<size_t>(local_vocab)) ||
         !ad(&d_max_val, M) || !ad(&d_max_idx, M) || !ad(&d_conf_prob, M) || !ad(&unc_alpha_M2, M * 2) ||
         !ad(&moe_ws.unique_eids, 512) || !ad(&moe_ws.unique_off, 512) ||
         !ad(&moe_ws.unique_cnt, 512) || !ad(&moe_ws.route_tok, 512) ||
         !ad(&moe_ws.route_wt, 512) || !ad(&moe_ws.d_num_unique, 1) ||
-        !ad(&moe_ws.mid_compact, 512 * 384) ||
+        !ad(&moe_ws.mid_compact, 512 * MI) ||
         !ad(&moe_ws.x_g128_packed, M * 48 * 32) || !ad(&moe_ws.x_g128_sc, M * 48) ||
         !ad(&moe_ws.x_g128_sum8, M * 48) ||
-        !ad(&moe_ws.mid_g128_packed, 512 * 3 * 32) || !ad(&moe_ws.mid_g128_sc, 512 * 3) ||
-        !ad(&moe_ws.mid_g128_sum8, 512 * 3) || !ad(&moe_ws.dn_compact, 512 * 1536)) {
+        !ad(&moe_ws.mid_g128_packed, 512 * MG * 32) || !ad(&moe_ws.mid_g128_sc, 512 * MG) ||
+        !ad(&moe_ws.mid_g128_sum8, 512 * MG) || !ad(&moe_ws.dn_compact, 512 * 1536)) {
         return Status::Error("cudaMalloc failed in Tp4SpecScratch on GPU " + std::to_string(gpu_id));
     }
     return Status::OK();
@@ -1012,7 +1026,7 @@ Hy41Tp4Runner::~Hy41Tp4Runner() {
     if (sched_thread_.joinable()) sched_thread_.join();
     if (uva_trim_thread_.joinable()) uva_trim_thread_.join();
     if (engram_prewarm_thread_.joinable()) engram_prewarm_thread_.join();
-    for (int r = 0; r < kRanks; ++r) {
+    for (int r = 0; r < num_ranks_; ++r) {
         cudaSetDevice(r);
         if (graph_execs_[r])       { cudaGraphExecDestroy(graph_execs_[r]);       graph_execs_[r] = nullptr; }
         if (graphs_[r])            { cudaGraphDestroy(graphs_[r]);                graphs_[r] = nullptr; }
@@ -1059,6 +1073,7 @@ Hy41Tp4Runner::~Hy41Tp4Runner() {
         if (aux_streams_[r]) { cudaStreamDestroy(aux_streams_[r]);    aux_streams_[r] = nullptr; }
         if (aux_start_ev_[r]){ cudaEventDestroy(aux_start_ev_[r]);    aux_start_ev_[r] = nullptr; }
         if (aux_done_ev_[r]) { cudaEventDestroy(aux_done_ev_[r]);     aux_done_ev_[r] = nullptr; }
+        if (h_host_expert_slab_[r]) { cudaFreeHost(h_host_expert_slab_[r]); h_host_expert_slab_[r] = nullptr; d_host_expert_slab_[r] = nullptr; }
     }
     cudaSetDevice(0);
     if (ev_t0_) cudaEventDestroy(ev_t0_);
@@ -1087,7 +1102,7 @@ Status Hy41Tp4Runner::upload_layer_shard(int32_t l, int32_t rank, TieredMemoryMa
     w.is_moe = cfg_.is_moe_layer(l);
     const int32_t H = (w.attn_type == LayerAttnType::DSA_MLA)
         ? cfg_.num_attention_heads : cfg_.swa_num_attention_heads;
-    const int32_t H_loc = H / kRanks;
+    const int32_t H_loc = rank_heads_cnt(H, rank);
     w.local_heads = H_loc;
 
     std::string p = "model.layers." + std::to_string(l) + ".";
@@ -1105,15 +1120,18 @@ Status Hy41Tp4Runner::upload_layer_shard(int32_t l, int32_t rank, TieredMemoryMa
     w.post_attention_layernorm = upload_fp32_full(loader_.find(p + "post_attention_layernorm.weight"), rank, mem);
     w.post_proj_norm           = upload_fp32_full(loader_.find(p + "self_attn.post_proj_norm.weight"), rank, mem);
 
-    // 2-Way NVLink Row-Sharded q_a (512/GPU) & kv_a (288/GPU) -> -103 MiB VRAM & -103 MB/tok!
-    const size_t pair_half = static_cast<size_t>(rank & 1);
-    build_cert_int8_rows(loader_.find(p + "self_attn.q_a_proj.weight"), pair_half * 512, 512, rank, mem, &w.q_a_proj_i8, &w.q_a_scales);
+    // NVLink mode: 2-Way Row-Sharded q_a (512/GPU) & kv_a (288/GPU).
+    // PCIe-only mode (AMD 2/3/4x): Full replicated q_a (1024) & kv_a (576) -> 0 AllGather barriers!
+    const size_t pair_half = pcie_only_ ? 0 : static_cast<size_t>(rank & 1);
+    const size_t qa_rows   = pcie_only_ ? 1024 : 512;
+    const size_t kva_rows  = pcie_only_ ? 576  : 288;
+    build_cert_int8_rows(loader_.find(p + "self_attn.q_a_proj.weight"), pair_half * 512, qa_rows, rank, mem, &w.q_a_proj_i8, &w.q_a_scales);
     w.q_a_layernorm  = upload_fp32_full(loader_.find(p + "self_attn.q_a_layernorm.weight"), rank, mem);
-    build_cert_int8_rows(loader_.find(p + "self_attn.kv_a_proj_with_mqa.weight"), pair_half * 288, 288, rank, mem, &w.kv_a_proj_i8, &w.kv_a_scales);
+    build_cert_int8_rows(loader_.find(p + "self_attn.kv_a_proj_with_mqa.weight"), pair_half * 288, kva_rows, rank, mem, &w.kv_a_proj_i8, &w.kv_a_scales);
     w.kv_a_layernorm = upload_fp32_full(loader_.find(p + "self_attn.kv_a_layernorm.weight"), rank, mem);
 
-    // Head-sharded Attention projections (H_loc heads per GPU!)
-    const size_t h_off = static_cast<size_t>(rank) * H_loc;
+    // Head-sharded Attention projections (asymmetric-safe for N=2/3/4!)
+    const size_t h_off = static_cast<size_t>(rank_heads_off(H, rank));
     upload_split_kv_b_proj_i8(loader_.find(p + "self_attn.kv_b_proj.weight"),
                               h_off, H_loc, rank, mem,
                               &w.w_knope_T_i8, &w.w_knope_T_scales, &w.w_v_i8, &w.w_v_scales);
@@ -1182,27 +1200,30 @@ Status Hy41Tp4Runner::upload_layer_shard(int32_t l, int32_t rank, TieredMemoryMa
     }
 
     if (!w.is_moe) {
-        // Layer 0 Dense MLP: inter=13824 -> 3456/GPU (27*128 exact!) in Cert-INT8 (+32 MiB VRAM & 2x faster!)
-        const size_t inter_loc = static_cast<size_t>(cfg_.dense_intermediate_size) / kRanks;
+        // Layer 0 Dense MLP: inter=13824 -> 6912/4608/3456 per GPU (all exact multiples of 128!)
+        const size_t inter_loc = static_cast<size_t>(cfg_.dense_intermediate_size) / num_ranks_;
         const size_t i_off = static_cast<size_t>(rank) * inter_loc;
         build_cert_int8_rows(loader_.find(p + "mlp.gate_proj.weight"), i_off, inter_loc, rank, mem, &w.dense_gate_i8, &w.dense_gate_scales);
         build_cert_int8_rows(loader_.find(p + "mlp.up_proj.weight"),   i_off, inter_loc, rank, mem, &w.dense_up_i8,   &w.dense_up_scales);
         build_cert_int8_cols(loader_.find(p + "mlp.down_proj.weight"), i_off, inter_loc, cfg_.hidden_size, cfg_.dense_intermediate_size, rank, mem, &w.dense_down_i8, &w.dense_down_scales);
         w.post_fc2_norm = upload_fp32_full(loader_.find(p + "mlp.post_fc2_norm.weight"), rank, mem);
     } else {
-        // 2-Way NVLink Row-Sharded FP16-Master Router (256/GPU -> 99.99% Top-16 exact!),
-        //              INT8 routed_down (768/GPU), routed_up (1536/GPU) -> +32.2 MiB/GPU net, 140x lower router error!
+        // NVLink mode: 2-Way Row-Sharded Router/RoutedDown/RoutedUp;
+        // PCIe-only mode: Full replicated Router/RoutedDown/RoutedUp -> 0 extra PCIe barriers!
+        const size_t rtr_rows = pcie_only_ ? static_cast<size_t>(cfg_.n_routed_experts)          : static_cast<size_t>(cfg_.n_routed_experts / 2);
+        const size_t rdn_rows = pcie_only_ ? static_cast<size_t>(cfg_.routed_expert_hidden_size) : static_cast<size_t>(cfg_.routed_expert_hidden_size / 2);
+        const size_t rup_rows = pcie_only_ ? static_cast<size_t>(cfg_.hidden_size)               : static_cast<size_t>(cfg_.hidden_size / 2);
         w.router_weight_fp16 = upload_bf16_rows_fp16(
             loader_.find(p + "mlp.gate.weight"),
-            pair_half * (cfg_.n_routed_experts / 2), cfg_.n_routed_experts / 2, cfg_.hidden_size, rank, mem);
+            pair_half * (cfg_.n_routed_experts / 2), rtr_rows, cfg_.hidden_size, rank, mem);
         w.router_bias         = upload_fp32_full(loader_.find(p + "mlp.gate.e_score_correction_bias"), rank, mem);
-        build_cert_int8_rows(loader_.find(p + "mlp.routed_expert_down_proj.weight"), pair_half * (cfg_.routed_expert_hidden_size / 2), cfg_.routed_expert_hidden_size / 2, rank, mem, &w.routed_down_i8, &w.routed_down_scales);
+        build_cert_int8_rows(loader_.find(p + "mlp.routed_expert_down_proj.weight"), pair_half * (cfg_.routed_expert_hidden_size / 2), rdn_rows, rank, mem, &w.routed_down_i8, &w.routed_down_scales);
         const auto* ov_rup = use_ov_l ? unc_overlay_->find(p + "mlp.routed_expert_up_proj.weight") : nullptr;
         if (ov_rup && rank == 0) unc_overlay_applied_.fetch_add(1, std::memory_order_relaxed);
         build_cert_int8_rows(ov_rup ? ov_rup : loader_.find(p + "mlp.routed_expert_up_proj.weight"),
-                             pair_half * (cfg_.hidden_size / 2), cfg_.hidden_size / 2, rank, mem, &w.routed_up_i8, &w.routed_up_scales);
+                             pair_half * (cfg_.hidden_size / 2), rup_rows, rank, mem, &w.routed_up_i8, &w.routed_up_scales);
 
-        const size_t sh_loc = 1536 / kRanks; // 384
+        const size_t sh_loc = static_cast<size_t>(1536 / num_ranks_); // 768 (TP=2), 512 (TP=3), 384 (TP=4)
         const size_t sh_off = static_cast<size_t>(rank) * sh_loc;
         build_cert_int8_rows(loader_.find(p + "mlp.shared_experts.gate_proj.weight"), sh_off, sh_loc, rank, mem, &w.shared_gate_i8, &w.shared_gate_scales);
         build_cert_int8_rows(loader_.find(p + "mlp.shared_experts.up_proj.weight"),   sh_off, sh_loc, rank, mem, &w.shared_up_i8,   &w.shared_up_scales);
@@ -1228,24 +1249,26 @@ Status Hy41Tp4Runner::load_layer_experts_tp4(int32_t l, TieredMemoryManager& mem
     const int32_t E = cfg_.n_routed_experts;                // 512
     const int32_t D = cfg_.routed_expert_hidden_size;       // 1536
     const int32_t I = cfg_.moe_intermediate_size;           // 1536
-    const int32_t I_loc = I / kRanks;                       // 384 (exact 3 * 128 groups!)
+    const int32_t I_loc = I / num_ranks_;                   // 768 (TP=2), 512 (TP=3), 384 (TP=4)
+    const size_t dn_w_row = static_cast<size_t>(I_loc / 8);   // 96 / 64 / 48
+    const size_t dn_s_row = static_cast<size_t>(I_loc / 128); //  6 /  4 /  3
 
-    const size_t full_w_words = static_cast<size_t>(I) * (D / 8);     // 1536 * 192
-    const size_t full_s_elems = static_cast<size_t>(I) * (D / 128);   // 1536 * 12
-    const size_t gu_loc_w_words = static_cast<size_t>(I_loc) * (D / 8);   // 384 * 192
-    const size_t gu_loc_s_elems = static_cast<size_t>(I_loc) * (D / 128); // 384 * 12
-    const size_t dn_loc_w_words = static_cast<size_t>(D) * (I_loc / 8);   // 1536 * 48
-    const size_t dn_loc_s_elems = static_cast<size_t>(D) * (I_loc / 128); // 1536 * 3
+    const size_t full_w_words = static_cast<size_t>(I) * (D / 8);
+    const size_t full_s_elems = static_cast<size_t>(I) * (D / 128);
+    const size_t gu_loc_w_words = static_cast<size_t>(I_loc) * (D / 8);
+    const size_t gu_loc_s_elems = static_cast<size_t>(I_loc) * (D / 128);
+    const size_t dn_loc_w_words = static_cast<size_t>(D) * dn_w_row;
+    const size_t dn_loc_s_elems = static_cast<size_t>(D) * dn_s_row;
 
-    const size_t gu_w_bytes = gu_loc_w_words * 4; // 294,912 B
-    const size_t gu_s_bytes = gu_loc_s_elems * 2; //   9,216 B
-    const size_t dn_w_bytes = dn_loc_w_words * 4; // 294,912 B
-    const size_t dn_s_bytes = dn_loc_s_elems * 2; //   9,216 B
-    const size_t shard_bytes = 2 * (gu_w_bytes + gu_s_bytes) + (dn_w_bytes + dn_s_bytes); // 912,384 B
+    const size_t gu_w_bytes = gu_loc_w_words * 4;
+    const size_t gu_s_bytes = gu_loc_s_elems * 2;
+    const size_t dn_w_bytes = dn_loc_w_words * 4;
+    const size_t dn_s_bytes = dn_loc_s_elems * 2;
+    const size_t shard_bytes = 2 * (gu_w_bytes + gu_s_bytes) + (dn_w_bytes + dn_s_bytes);
 
-    // Per-rank staging buffers [4][512 * 912,384 B]
-    std::array<std::vector<uint8_t>, kRanks> rank_bufs;
-    for (int r = 0; r < kRanks; ++r) rank_bufs[r].resize(static_cast<size_t>(E) * shard_bytes);
+    // Per-rank staging buffers [num_ranks_][512 * shard_bytes]
+    std::array<std::vector<uint8_t>, kMaxRanks> rank_bufs;
+    for (int r = 0; r < num_ranks_; ++r) rank_bufs[r].resize(static_cast<size_t>(E) * shard_bytes);
 
     const auto* src_gu_w = static_cast<const uint32_t*>(gu_w->host_ptr);
     const auto* src_gu_s = static_cast<const uint16_t*>(gu_s->host_ptr);
@@ -1269,7 +1292,7 @@ Status Hy41Tp4Runner::load_layer_experts_tp4(int32_t l, TieredMemoryManager& mem
                 const uint32_t* ed_w = src_dn_w + static_cast<size_t>(e) * full_w_words;
                 const uint16_t* ed_s = src_dn_s + static_cast<size_t>(e) * full_s_elems;
 
-                for (int r = 0; r < kRanks; ++r) {
+                for (int r = 0; r < num_ranks_; ++r) {
                     uint8_t* dst = rank_bufs[r].data() + static_cast<size_t>(e) * shard_bytes;
                     auto* d_Wg = reinterpret_cast<uint32_t*>(dst);
                     auto* d_Sg = reinterpret_cast<uint16_t*>(dst + gu_w_bytes);
@@ -1278,18 +1301,18 @@ Status Hy41Tp4Runner::load_layer_experts_tp4(int32_t l, TieredMemoryManager& mem
                     auto* d_Wd = reinterpret_cast<uint32_t*>(dst + 2 * (gu_w_bytes + gu_s_bytes));
                     auto* d_Sd = reinterpret_cast<uint16_t*>(dst + 2 * (gu_w_bytes + gu_s_bytes) + dn_w_bytes);
 
-                    // Gate & Up: row-sharded [r*384 .. +384, 1536]
+                    // Gate & Up: row-sharded [r*I_loc .. +I_loc, 1536]
                     WeightLoader::repack_int4_g128_lane_strided(eg_w + static_cast<size_t>(r) * gu_loc_w_words, d_Wg, I_loc, D);
                     WeightLoader::convert_bf16_to_fp16(eg_s + static_cast<size_t>(r) * gu_loc_s_elems, d_Sg, gu_loc_s_elems);
                     WeightLoader::repack_int4_g128_lane_strided(eu_w + static_cast<size_t>(r) * gu_loc_w_words, d_Wu, I_loc, D);
                     WeightLoader::convert_bf16_to_fp16(eu_s + static_cast<size_t>(r) * gu_loc_s_elems, d_Su, gu_loc_s_elems);
 
-                    // Down: col-sharded [1536, r*384 .. +384] (= 48 words & 3 scales per row!)
+                    // Down: col-sharded [1536, r*I_loc .. +I_loc] (dn_w_row words & dn_s_row scales per row!)
                     for (int32_t row = 0; row < D; ++row) {
-                        std::memcpy(tmp_dn_w.data() + static_cast<size_t>(row) * 48,
-                                    ed_w + static_cast<size_t>(row) * 192 + static_cast<size_t>(r) * 48, 48 * 4);
-                        std::memcpy(tmp_dn_s.data() + static_cast<size_t>(row) * 3,
-                                    ed_s + static_cast<size_t>(row) * 12 + static_cast<size_t>(r) * 3, 3 * 2);
+                        std::memcpy(tmp_dn_w.data() + static_cast<size_t>(row) * dn_w_row,
+                                    ed_w + static_cast<size_t>(row) * (I / 8) + static_cast<size_t>(r) * dn_w_row, dn_w_row * 4);
+                        std::memcpy(tmp_dn_s.data() + static_cast<size_t>(row) * dn_s_row,
+                                    ed_s + static_cast<size_t>(row) * (I / 128) + static_cast<size_t>(r) * dn_s_row, dn_s_row * 2);
                     }
                     WeightLoader::repack_int4_g128_lane_strided(tmp_dn_w.data(), d_Wd, D, I_loc);
                     WeightLoader::convert_bf16_to_fp16(tmp_dn_s.data(), d_Sd, dn_loc_s_elems);
@@ -1299,17 +1322,27 @@ Status Hy41Tp4Runner::load_layer_experts_tp4(int32_t l, TieredMemoryManager& mem
     }
     for (auto& th : workers) th.join();
 
-    // Direct 1-shot bulk upload of all 512 expert shards per GPU (10x faster load too!)
-    const int32_t layer_offset = (l - cfg_.first_k_dense_replace) * E;
+    // Direct 1-shot bulk upload into VRAM slab (layers 0..vram_moe_layers_-1) OR Mapped Pinned-Host DDR4 slab!
+    const int32_t moe_idx = l - cfg_.first_k_dense_replace;
+    const bool in_vram = (moe_idx < vram_moe_layers_);
+    const int32_t slot_off = (in_vram ? moe_idx : (moe_idx - vram_moe_layers_)) * E;
     std::vector<std::thread> up_ths;
-    for (int r = 0; r < kRanks; ++r) {
+    for (int r = 0; r < num_ranks_; ++r) {
         up_ths.emplace_back([&, r]() {
-            cudaSetDevice(r);
-            uint8_t* dst_base = static_cast<uint8_t*>(mem.get_slab_base(r))
-                                + static_cast<size_t>(layer_offset) * shard_bytes;
-            cudaMemcpy(dst_base, rank_bufs[r].data(), rank_bufs[r].size(), cudaMemcpyHostToDevice);
-            shards_[r][l].layer_slot_offset = layer_offset;
-            gpu_slots_used_[r] += E;
+            if (in_vram) {
+                cudaSetDevice(r);
+                uint8_t* dst_base = static_cast<uint8_t*>(mem.get_slab_base(r))
+                                    + static_cast<size_t>(slot_off) * shard_bytes;
+                cudaMemcpy(dst_base, rank_bufs[r].data(), rank_bufs[r].size(), cudaMemcpyHostToDevice);
+                shards_[r][l].expert_slab_ptr = static_cast<const uint8_t*>(mem.get_slab_base(r));
+                gpu_slots_used_[r] += E;
+            } else {
+                uint8_t* dst_base = static_cast<uint8_t*>(h_host_expert_slab_[r])
+                                    + static_cast<size_t>(slot_off) * shard_bytes;
+                std::memcpy(dst_base, rank_bufs[r].data(), rank_bufs[r].size());
+                shards_[r][l].expert_slab_ptr = d_host_expert_slab_[r];
+            }
+            shards_[r][l].layer_slot_offset = slot_off;
         });
     }
     for (auto& th : up_ths) th.join();
@@ -1322,6 +1355,10 @@ Status Hy41Tp4Runner::load_model(const std::string& model_dir,
                                  int32_t max_seq_len) {
     mem_ = &mem;
     gpu_numa_ = gpu_numa_map;
+    num_ranks_ = static_cast<int32_t>(gpu_numa_map.size());
+    if (num_ranks_ < 2 || num_ranks_ > kMaxRanks) {
+        return Status::Error("Hy41Tp4Runner supports 2, 3, or 4 GPUs (got " + std::to_string(num_ranks_) + ")");
+    }
 
     Status st = Hy41Config::LoadFromJsonFile(model_dir + "/config.json", cfg_);
     if (!st) return st;
@@ -1338,19 +1375,41 @@ Status Hy41Tp4Runner::load_model(const std::string& model_dir,
     st = loader_.open_safetensors_dir(model_dir);
     if (!st) return st;
 
-    // Enable zero-jitter spin-wait synchronization on all 4 GPUs (eliminates futex sleep wakeup latency!)
-    for (int r = 0; r < kRanks; ++r) {
+    // Enable zero-jitter spin-wait synchronization on all active GPUs (eliminates futex sleep wakeup latency!)
+    for (int r = 0; r < num_ranks_; ++r) {
         cudaSetDevice(r);
         cudaSetDeviceFlags(cudaDeviceScheduleSpin);
         cudaGetLastError(); // Ignore cudaErrorSetOnActiveProcess if context was already initialized
     }
-    st = comm_.init(kRanks);
+    st = comm_.init(num_ranks_);
     if (!st) return st;
+    pcie_only_ = comm_.pcie_only();
 
-    local_vocab_ = cfg_.vocab_size / kRanks; // 120832 / 4 = 30208 exact!
-    std::printf("[HuaTeng TP4/EP4] Mapped %zu tensors (%.2f GiB). Initializing 4x RTX 2080 Ti 22GB Global TP=4/EP=4...\n",
-                loader_.num_tensors(),
-                static_cast<double>(loader_.total_mapped_bytes()) / (1024.0 * 1024.0 * 1024.0));
+    // Compute exact per-rank vocab slices (aligned to 32 for warp-clean HeadScreen kernels!)
+    //   N=2: 60416/60416 | N=3: 40288/40288/40256 | N=4: 30208x4
+    {
+        const int32_t base_v = ((cfg_.vocab_size + num_ranks_ - 1) / num_ranks_ + 31) & ~31;
+        int32_t rem_v = cfg_.vocab_size;
+        int32_t cur_off = 0;
+        local_vocab_ = 0;
+        for (int r = 0; r < num_ranks_; ++r) {
+            int32_t cnt = (r + 1 < num_ranks_) ? std::min(base_v, rem_v) : rem_v;
+            vocab_off_[r] = cur_off;
+            vocab_cnt_[r] = cnt;
+            cur_off += cnt;
+            rem_v   -= cnt;
+            local_vocab_ = std::max(local_vocab_, cnt);
+        }
+    }
+    max_h_loc_       = rank_heads_cnt(cfg_.swa_num_attention_heads, 0);
+    dense_inter_loc_ = cfg_.dense_intermediate_size / num_ranks_;
+    moe_inter_loc_   = cfg_.moe_intermediate_size / num_ranks_;
+    std::printf("[HuaTeng TP=%d] Mapped %zu tensors (%.2f GiB). Mode=%s | Heads=%d/%d | Dense=%d | MoE=%d | Vocab0=%d\n",
+                num_ranks_, loader_.num_tensors(),
+                static_cast<double>(loader_.total_mapped_bytes()) / (1024.0 * 1024.0 * 1024.0),
+                pcie_only_ ? "Coherent-PCIe-AllReduce" : "NVLink2+UPI",
+                rank_heads_cnt(cfg_.num_attention_heads, 0), max_h_loc_,
+                dense_inter_loc_, moe_inter_loc_, vocab_cnt_[0]);
 
     // 1. Allocate zero-copy pinned embed_tokens [120832, 3072] FP16 (0 MiB VRAM!) & Tp4StepState
     const auto* emb_mt = loader_.find("model.embed_tokens.weight");
@@ -1378,7 +1437,7 @@ Status Hy41Tp4Runner::load_model(const std::string& model_dir,
 
     // 2. Streams, scratchpads, KV caches, and global head/norm/sharded Cert-INT8 LM Head
     const auto* lm_mt = loader_.find("lm_head.weight");
-    for (int r = 0; r < kRanks; ++r) {
+    for (int r = 0; r < num_ranks_; ++r) {
         cudaSetDevice(r);
         cudaStreamCreateWithFlags(&streams_[r], cudaStreamNonBlocking);
         cudaStreamCreateWithFlags(&aux_streams_[r], cudaStreamNonBlocking);
@@ -1392,7 +1451,7 @@ Status Hy41Tp4Runner::load_model(const std::string& model_dir,
         size_t idx_scr_elems = std::max<size_t>(4096ULL * 128, 2064ULL + static_cast<size_t>(std::max(max_seq_len, kMaxUvaSeqLen)) / 4);
         cudaMalloc(&d_dsa_idx_scratch_[r], idx_scr_elems * sizeof(float));
 
-        st = scratch_[r].allocate(r, local_vocab_);
+        st = scratch_[r].allocate(r, local_vocab_, max_h_loc_, dense_inter_loc_);
         if (!st) return st;
 
         kv_caches_[r] = std::make_unique<HybridKvCache>();
@@ -1429,7 +1488,7 @@ Status Hy41Tp4Runner::load_model(const std::string& model_dir,
         d_hc_head_base_[r]  = upload_fp32_full(loader_.find("model.hc_head.hc_head_base"), r, mem);
         d_hc_head_scale_[r] = upload_fp32_full(loader_.find("model.hc_head.hc_head_scale"), r, mem);
         d_final_norm_[r]    = upload_fp32_full(loader_.find("model.norm.weight"), r, mem);
-        build_headscreen_lm_head_shard(lm_mt, static_cast<size_t>(r) * local_vocab_, local_vocab_,
+        build_headscreen_lm_head_shard(lm_mt, static_cast<size_t>(vocab_off_[r]), vocab_cnt_[r],
                                        r, mem, &d_lm_head_fp16_[r], &d_lm_head_i4_[r], &d_lm_head_i4_s_[r]);
 
         shards_[r].resize(cfg_.num_hidden_layers);
@@ -1442,10 +1501,10 @@ Status Hy41Tp4Runner::load_model(const std::string& model_dir,
     cudaEventCreate(&ev_t3_);
     cudaEventCreate(&ev_t4_);
 
-    // 3. Upload all 42 sharded non-expert layers across all 4 GPUs in parallel!
+    // 3. Upload all 42 sharded non-expert layers across all active GPUs in parallel!
     std::vector<std::thread> sh_ths;
-    std::array<Status, kRanks> sh_st;
-    for (int r = 0; r < kRanks; ++r) {
+    std::array<Status, kMaxRanks> sh_st;
+    for (int r = 0; r < num_ranks_; ++r) {
         sh_ths.emplace_back([&, r]() {
             for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
                 auto s = upload_layer_shard(l, r, mem);
@@ -1454,7 +1513,7 @@ Status Hy41Tp4Runner::load_model(const std::string& model_dir,
         });
     }
     for (auto& th : sh_ths) th.join();
-    for (int r = 0; r < kRanks; ++r) if (!sh_st[r]) return sh_st[r];
+    for (int r = 0; r < num_ranks_; ++r) if (!sh_st[r]) return sh_st[r];
     if (has_unc_overlay_) {
         const int32_t n_ov = unc_overlay_applied_.load(std::memory_order_relaxed);
         unc_overlay_.reset(); // Immediately unmap overlay file after Cert-INT8 GPU upload!
@@ -1467,26 +1526,68 @@ Status Hy41Tp4Runner::load_model(const std::string& model_dir,
         }
     }
 
-    // 4. Allocate exact 20,992-shard Intra-Expert TP=4 VRAM slab on each GPU (17.84 GiB/GPU -> ZERO router skew!)
-    const size_t shard_bytes = 3ULL * (static_cast<size_t>(384) * 192 * 4 + static_cast<size_t>(384) * 12 * 2); // 912,384 B
-    const int32_t need_slots = (cfg_.num_hidden_layers - cfg_.first_k_dense_replace) * cfg_.n_routed_experts; // 20,992
-    const size_t need_bytes = static_cast<size_t>(need_slots) * shard_bytes;
-    for (int r = 0; r < kRanks; ++r) {
+    // 4. Dynamic Layered Intra-Expert TP=N Allocation:
+    //    - 4 GPUs (96/88 GB): 41/41 MoE layers 100% resident in VRAM (0 host overflow!)
+    //    - 3 GPUs (72 GB):    ~32-33/41 MoE layers in VRAM + 8-9 layers in Mapped Pinned DDR4 Zero-Copy!
+    //    - 2 GPUs (48 GB):    ~19-20/41 MoE layers in VRAM + 21-22 layers in Mapped Pinned DDR4 Zero-Copy!
+    const int32_t num_moe_layers = cfg_.num_hidden_layers - cfg_.first_k_dense_replace; // 41
+    const size_t shard_bytes = 3ULL * (static_cast<size_t>(moe_inter_loc_) * (cfg_.routed_expert_hidden_size / 8) * 4 +
+                                       static_cast<size_t>(moe_inter_loc_) * (cfg_.routed_expert_hidden_size / 128) * 2);
+    expert_bytes_per_shard_ = shard_bytes;
+    const size_t layer_bytes = static_cast<size_t>(cfg_.n_routed_experts) * shard_bytes;
+    const int32_t need_slots = num_moe_layers * cfg_.n_routed_experts; // 20,992
+    const size_t total_expert_bytes = static_cast<size_t>(need_slots) * shard_bytes;
+
+    size_t min_free_v = ~size_t(0);
+    for (int r = 0; r < num_ranks_; ++r) {
         cudaSetDevice(r);
         size_t free_v = 0, total_v = 0;
         cudaMemGetInfo(&free_v, &total_v);
-        std::printf("[HuaTeng TP4] GPU %d: Free VRAM before expert slab = %.2f GiB (need %.2f GiB for %d TP4 shards)\n",
-                    r, static_cast<double>(free_v) / (1024.0 * 1024.0 * 1024.0),
-                    static_cast<double>(need_bytes) / (1024.0 * 1024.0 * 1024.0), need_slots);
-        if (free_v < need_bytes + 64ULL * 1024 * 1024) {
-            return Status::Error("Insufficient VRAM on GPU " + std::to_string(r) + " for 100% TP4 experts");
+        min_free_v = std::min(min_free_v, free_v);
+        std::printf("[HuaTeng TP=%d] GPU %d: Free VRAM before expert slab = %.2f GiB (all-41 need %.2f GiB, %.1f MiB/layer)\n",
+                    num_ranks_, r, static_cast<double>(free_v) / (1024.0 * 1024.0 * 1024.0),
+                    static_cast<double>(total_expert_bytes) / (1024.0 * 1024.0 * 1024.0),
+                    static_cast<double>(layer_bytes) / (1024.0 * 1024.0));
+    }
+    if (min_free_v >= total_expert_bytes + 64ULL * 1024 * 1024) {
+        vram_moe_layers_ = num_moe_layers;
+    } else {
+        // Reserve headroom for DFly2.1 + ViT + Engram + Spec/Prefill workspaces + HIP Graphs
+        const size_t reserve_bytes = (num_ranks_ == 2) ? (2200ULL * 1024 * 1024) : (1800ULL * 1024 * 1024);
+        const size_t avail = (min_free_v > reserve_bytes) ? (min_free_v - reserve_bytes) : 0;
+        vram_moe_layers_ = std::clamp<int32_t>(static_cast<int32_t>(avail / layer_bytes), 0, num_moe_layers);
+    }
+    if (const char* env_vl = std::getenv("HUATENG_VRAM_MOE_LAYERS"); env_vl && env_vl[0] != '\0') {
+        vram_moe_layers_ = std::clamp<int32_t>(std::atoi(env_vl), 0, num_moe_layers);
+    }
+    const int32_t host_moe_layers = num_moe_layers - vram_moe_layers_;
+    const size_t vram_bytes = static_cast<size_t>(vram_moe_layers_) * layer_bytes;
+    const size_t host_bytes = static_cast<size_t>(host_moe_layers) * layer_bytes;
+    std::printf("[HuaTeng TP=%d Tiering] %d/%d MoE layers in VRAM (%.2f GiB/GPU) + %d/%d in Mapped Pinned DDR4 (%.2f GiB/GPU)\n",
+                num_ranks_, vram_moe_layers_, num_moe_layers,
+                static_cast<double>(vram_bytes) / (1024.0 * 1024.0 * 1024.0),
+                host_moe_layers, num_moe_layers,
+                static_cast<double>(host_bytes) / (1024.0 * 1024.0 * 1024.0));
+
+    for (int r = 0; r < num_ranks_; ++r) {
+        cudaSetDevice(r);
+        if (vram_bytes > 0) {
+            st = mem.init_hot_slab(r, gpu_numa_[r], vram_bytes, shard_bytes);
+            if (!st) return st;
         }
-        st = mem.init_hot_slab(r, gpu_numa_[r], need_bytes, shard_bytes);
-        if (!st) return st;
+        if (host_bytes > 0) {
+            cudaError_t herr = cudaHostAlloc(&h_host_expert_slab_[r], host_bytes,
+                                             cudaHostAllocMapped | cudaHostAllocPortable);
+            if (herr != cudaSuccess) {
+                return Status::Error("cudaHostAlloc failed for pinned MoE overflow slab on GPU " + std::to_string(r));
+            }
+            cudaHostGetDevicePointer(&d_host_expert_slab_[r], h_host_expert_slab_[r], 0);
+        }
     }
 
-    // 5. Repack & upload all 20,992 Intra-Expert TP=4 shards (ZERO router skew!)
-    std::printf("[HuaTeng TP4] Repacking & sharding all 20,992 INT4 experts (Intra-Expert TP=4 = 0%% skew!)...\n");
+    // 5. Repack & upload all 20,992 Intra-Expert TP=N shards (ZERO router skew!)
+    std::printf("[HuaTeng TP=%d] Repacking & sharding all 20,992 INT4 experts (I_loc=%d, 0%% skew!)...\n",
+                num_ranks_, moe_inter_loc_);
     for (int l = 1; l < cfg_.num_hidden_layers; ++l) {
         st = load_layer_experts_tp4(l, mem);
         if (!st) return st;
@@ -1495,13 +1596,13 @@ Status Hy41Tp4Runner::load_model(const std::string& model_dir,
         }
     }
 
-    // 6. Load TP=4 DFly2.1 5-Layer Parallel Drafter (~230 MiB/GPU; reuses target lm_head!)
+    // 6. Load TP=N DFly2.1 5-Layer Parallel Drafter (~230-350 MiB/GPU; reuses target lm_head!)
     cudaSetDevice(0);
-    cudaHostAlloc(&h_spec_max_val_, kRanks * cuda_ops::HT_SPEC_MAX_M * sizeof(float), cudaHostAllocPortable);
-    cudaHostAlloc(&h_spec_max_idx_, kRanks * cuda_ops::HT_SPEC_MAX_M * sizeof(int32_t), cudaHostAllocPortable);
+    cudaHostAlloc(&h_spec_max_val_, kMaxRanks * cuda_ops::HT_SPEC_MAX_M * sizeof(float), cudaHostAllocPortable);
+    cudaHostAlloc(&h_spec_max_idx_, kMaxRanks * cuda_ops::HT_SPEC_MAX_M * sizeof(int32_t), cudaHostAllocPortable);
     cudaHostAlloc(&h_dfly_conf_, cuda_ops::HT_SPEC_MAX_M * sizeof(float), cudaHostAllocPortable);
-    for (int r = 0; r < kRanks; ++r) {
-        st = spec_[r].allocate(r, local_vocab_);
+    for (int r = 0; r < num_ranks_; ++r) {
+        st = spec_[r].allocate(r, local_vocab_, max_h_loc_, dense_inter_loc_, moe_inter_loc_);
         if (!st) return st;
     }
     auto dfly_st = load_dfly_tp4(mem);
@@ -1522,14 +1623,15 @@ Status Hy41Tp4Runner::load_model(const std::string& model_dir,
         std::fprintf(stderr, "[HuaTeng] Engram load skipped: %s\n", eng_st.message.c_str());
     }
 
-    for (int r = 0; r < kRanks; ++r) {
+    for (int r = 0; r < num_ranks_; ++r) {
         cudaSetDevice(r);
         size_t free_v = 0, total_v = 0;
         cudaMemGetInfo(&free_v, &total_v);
         int32_t idx_cnt = 0;
         for (int l = 0; l < cfg_.num_hidden_layers; ++l) if (shards_[r][l].dsa_idx.loaded) ++idx_cnt;
-        std::printf("[HuaTeng TP4/EP4] GPU %d READY: %d/%d experts + DFly2.1=%s + DSAIdx=%d/12 + ViT=%s + Engram=%s, %.0f MiB free headroom\n",
-                    r, gpu_slots_used_[r], need_slots, dfly_[r].loaded ? "ON" : "OFF",
+        std::printf("[HuaTeng TP=%d] GPU %d READY: %d/%d VRAM experts (+%d host) + DFly2.1=%s + DSAIdx=%d/12 + ViT=%s + Engram=%s, %.0f MiB free\n",
+                    num_ranks_, r, gpu_slots_used_[r], need_slots, need_slots - gpu_slots_used_[r],
+                    dfly_[r].loaded ? "ON" : "OFF",
                     idx_cnt, vit_[r].loaded ? "ON" : "OFF", engram_loaded_ ? "ON" : "OFF",
                     static_cast<double>(free_v) / (1024.0 * 1024.0));
     }
@@ -1546,8 +1648,8 @@ Status Hy41Tp4Runner::load_dfly_tp4(TieredMemoryManager& mem) {
     }
     static constexpr int32_t kTargetKvLayers[5] = {25, 29, 33, 37, 41};
     std::vector<std::thread> ths;
-    std::array<Status, kRanks> statuses;
-    for (int r = 0; r < kRanks; ++r) {
+    std::array<Status, kMaxRanks> statuses;
+    for (int r = 0; r < num_ranks_; ++r) {
         ths.emplace_back([&, r]() {
             cudaSetDevice(r);
             size_t free_v = 0, total_v = 0;
@@ -1558,7 +1660,8 @@ Status Hy41Tp4Runner::load_dfly_tp4(TieredMemoryManager& mem) {
             }
             auto& df = dfly_[r];
             df.num_layers = 5;
-            df.inter_local = 9216 / kRanks; // 2304
+            df.inter_local  = 9216 / num_ranks_; // 4608 (TP=2), 3072 (TP=3), 2304 (TP=4)
+            df.lc_inter_loc = 3072 / num_ranks_; // 1536 (TP=2), 1024 (TP=3),  768 (TP=4)
             df.mask_token_id = 120009;
             df.rms_eps = 1e-5f;
 
@@ -1572,49 +1675,45 @@ Status Hy41Tp4Runner::load_dfly_tp4(TieredMemoryManager& mem) {
             df.mtp_gate2  = upload_fp32_full(loader_.find("model.dfly_layers.mtp_fusion.gate2"), r, mem);
             df.final_norm = upload_fp32_full(loader_.find("model.dfly_layers.final_norm.weight"), r, mem);
 
-            // Ultra-Lean TP=4 Sharded DFly2.1 (182 MB/step Stage-1 = 1.85x smaller, +141 MiB/GPU VRAM!)
-            //   - q_a (512/GPU) + kv_a (288/GPU) 2-way NVLink split
-            //   - Attention 8 heads/GPU exact Cert-INT8 (82.5 MB across all 5 layers -> 2x faster MLA!)
-            //   - MLP 2304/GPU W4A8 INT4-G128 (53.1 MB across all 5 layers -> 2x smaller than & TP=2!)
-            //   - Official INT4 logit_correction kept in native TP=4 W4A8 INT4-G128 (768/GPU -> 6.70 MB fits L2!)
-            const size_t pair_half = static_cast<size_t>(r & 1);
-            df.inter_local  = 2304; // 9216 / 4 (18 exact Group-128 blocks!)
-            df.lc_inter_loc = 768;  // 3072 / 4 (6 exact Group-128 blocks!)
+            const size_t pair_half = pcie_only_ ? 0 : static_cast<size_t>(r & 1);
+            const size_t qa_rows   = pcie_only_ ? 1024 : 512;
+            const size_t kva_rows  = pcie_only_ ? 576  : 288;
+            const int32_t df_h_loc = rank_heads_cnt(32, r);
+            const size_t  df_h_off = static_cast<size_t>(rank_heads_off(32, r));
             for (int l = 0; l < 5; ++l) {
                 auto& dl = df.layers[l];
                 dl.target_kv_layer = kTargetKvLayers[l];
-                dl.local_heads = 8; // 32 / 4
-                const size_t h_off = static_cast<size_t>(r) * 8;
+                dl.local_heads = df_h_loc;
                 std::string p = "model.dfly_layers." + std::to_string(l) + ".";
 
                 dl.input_layernorm          = upload_fp32_full(loader_.find(p + "input_layernorm.weight"), r, mem);
                 dl.post_attention_layernorm = upload_fp32_full(loader_.find(p + "post_attention_layernorm.weight"), r, mem);
                 dl.post_proj_norm           = upload_fp32_full(loader_.find(p + "self_attn.post_proj_norm.weight"), r, mem);
 
-                build_cert_int8_rows(loader_.find(p + "self_attn.q_a_proj.weight"), pair_half * 512, 512, r, mem, &dl.q_a_proj_i8, &dl.q_a_scales);
+                build_cert_int8_rows(loader_.find(p + "self_attn.q_a_proj.weight"), pair_half * 512, qa_rows, r, mem, &dl.q_a_proj_i8, &dl.q_a_scales);
                 dl.q_a_layernorm = upload_fp32_full(loader_.find(p + "self_attn.q_a_layernorm.weight"), r, mem);
-                build_cert_int8_rows(loader_.find(p + "self_attn.kv_a_proj_with_mqa.weight"), pair_half * 288, 288, r, mem, &dl.kv_a_proj_i8, &dl.kv_a_scales);
+                build_cert_int8_rows(loader_.find(p + "self_attn.kv_a_proj_with_mqa.weight"), pair_half * 288, kva_rows, r, mem, &dl.kv_a_proj_i8, &dl.kv_a_scales);
                 dl.kv_a_layernorm = upload_fp32_full(loader_.find(p + "self_attn.kv_a_layernorm.weight"), r, mem);
 
                 upload_split_kv_b_proj_i8(loader_.find(p + "self_attn.kv_b_proj.weight"),
-                                          h_off, 8, r, mem,
+                                          df_h_off, df_h_loc, r, mem,
                                           &dl.w_knope_T_i8, &dl.w_knope_T_scales, &dl.w_v_i8, &dl.w_v_scales);
-                dl.learnable_sink = upload_fp32_slice(loader_.find(p + "self_attn.learnable_sink_param"), h_off, 8, r, mem);
+                dl.learnable_sink = upload_fp32_slice(loader_.find(p + "self_attn.learnable_sink_param"), df_h_off, df_h_loc, r, mem);
 
                 build_cert_int8_from_fp8_rows(
                     loader_.find(p + "self_attn.q_b_proj.weight"),
                     loader_.find(p + "self_attn.q_b_proj.weight_scale"),
-                    h_off * 256, 8 * 256, 1024, r, mem, &dl.q_b_proj_i8, &dl.q_b_scales);
+                    df_h_off * 256, static_cast<size_t>(df_h_loc) * 256, 1024, r, mem, &dl.q_b_proj_i8, &dl.q_b_scales);
                 build_cert_int8_from_fp8_rows(
                     loader_.find(p + "self_attn.linear_gate.weight"),
                     loader_.find(p + "self_attn.linear_gate.weight_scale"),
-                    h_off * 256, 8 * 256, cfg_.hidden_size, r, mem, &dl.linear_gate_i8, &dl.linear_gate_scales);
+                    df_h_off * 256, static_cast<size_t>(df_h_loc) * 256, cfg_.hidden_size, r, mem, &dl.linear_gate_i8, &dl.linear_gate_scales);
                 build_cert_int8_from_fp8_cols(
                     loader_.find(p + "self_attn.o_proj.weight"),
                     loader_.find(p + "self_attn.o_proj.weight_scale"),
-                    h_off * 256, 8 * 256, cfg_.hidden_size, 32 * 256, r, mem, &dl.o_proj_i8, &dl.o_proj_scales);
+                    df_h_off * 256, static_cast<size_t>(df_h_loc) * 256, cfg_.hidden_size, 32 * 256, r, mem, &dl.o_proj_i8, &dl.o_proj_scales);
 
-                // Ultra-Lean TP=4 Dense MLP (9216 -> 2304/GPU) in W4A8 Lane-Strided INT4-G128 (53.1 MB total!)
+                // Ultra-Lean TP=N Dense MLP (9216 -> 4608/3072/2304 per GPU) in W4A8 Lane-Strided INT4-G128
                 const size_t i_off = static_cast<size_t>(r) * df.inter_local;
                 build_w4a8_lane_strided_from_fp8_rows(
                     loader_.find(p + "mlp.gate_proj.weight"),
@@ -1630,12 +1729,12 @@ Status Hy41Tp4Runner::load_dfly_tp4(TieredMemoryManager& mem) {
                     i_off, df.inter_local, cfg_.hidden_size, 9216, r, mem, &dl.mlp_down_i4, &dl.mlp_down_i4_s);
             }
 
-            // Load Native Official INT4-G128 TP=4 Predecessor-Conditioned Logit Correction Head (6.70 MB total!)
+            // Load Native Official INT4-G128 TP=N Predecessor-Conditioned Logit Correction Head
             const std::string lcp = "model.dfly_layers.logit_correction.";
             if (loader_.find(lcp + "gate_proj.weight_packed")) {
                 df.lc_embed_norm  = upload_fp32_full(loader_.find(lcp + "embed_norm.weight"), r, mem);
                 df.lc_hidden_norm = upload_fp32_full(loader_.find(lcp + "hidden_norm.weight"), r, mem);
-                const size_t lc_off = static_cast<size_t>(r) * df.lc_inter_loc; // 768
+                const size_t lc_off = static_cast<size_t>(r) * df.lc_inter_loc;
                 build_w4a8_lane_strided_from_int4_rows(
                     loader_.find(lcp + "gate_proj.weight_packed"),
                     loader_.find(lcp + "gate_proj.weight_scale"),
@@ -1651,7 +1750,7 @@ Status Hy41Tp4Runner::load_dfly_tp4(TieredMemoryManager& mem) {
                 build_w4a8_lane_strided_from_int4_rows(
                     loader_.find(lcp + "out_proj.weight_packed"),
                     loader_.find(lcp + "out_proj.weight_scale"),
-                    static_cast<size_t>(r) * local_vocab_, local_vocab_, df.lc_rank, r, mem,
+                    static_cast<size_t>(vocab_off_[r]), vocab_cnt_[r], df.lc_rank, r, mem,
                     &df.lc_out_i4, &df.lc_out_i4_s);
                 const auto* ss = loader_.find(lcp + "slot_scale");
                 if (ss) {
@@ -1669,7 +1768,7 @@ Status Hy41Tp4Runner::load_dfly_tp4(TieredMemoryManager& mem) {
                 int32_t hv_tot = hv_env ? std::atoi(hv_env) : 0;
                 if (hv_tot > 0 && hv_tot < cfg_.vocab_size && df.has_lc) {
                     hv_tot = (hv_tot / 512) * 512;
-                    const int32_t hv_loc = hv_tot / kRanks;
+                    const int32_t hv_loc = hv_tot / num_ranks_;
                     const int32_t n_spec = 256;
                     const int32_t n_bpe  = hv_tot - n_spec;
                     std::vector<int32_t> rank_ids;
@@ -1714,9 +1813,9 @@ Status Hy41Tp4Runner::load_dfly_tp4(TieredMemoryManager& mem) {
         });
     }
     for (auto& th : ths) th.join();
-    for (int r = 0; r < kRanks; ++r) if (!statuses[r]) return statuses[r];
-    std::printf("[HuaTeng] Loaded Ultra-Lean TP=4 DFly2.1 + W4A8-MLP (53MB) + Native-INT4-LC=%s (6.7MB) + FR-Spec-HotVocab=%d (%d/GPU) + ConfHead=%s!\n",
-                dfly_[0].has_lc ? "ON" : "OFF", dfly_[0].hot_vocab_local * kRanks, dfly_[0].hot_vocab_local,
+    for (int r = 0; r < num_ranks_; ++r) if (!statuses[r]) return statuses[r];
+    std::printf("[HuaTeng] Loaded Ultra-Lean TP=%d DFly2.1 + W4A8-MLP + Native-INT4-LC=%s + FR-Spec-HotVocab=%d (%d/GPU) + ConfHead=%s!\n",
+                num_ranks_, dfly_[0].has_lc ? "ON" : "OFF", dfly_[0].hot_vocab_local * num_ranks_, dfly_[0].hot_vocab_local,
                 dfly_[0].has_conf_head ? "ON" : "OFF");
     if (unc_overlay_applied_.load(std::memory_order_relaxed) > 0) {
         // Exact BF16 Writer Overlay (v3 lambda=0.65) preserves Stock DFly2.1 alignment natively;
@@ -1758,7 +1857,7 @@ void Hy41Tp4Runner::load_dfly_uncensor_adapter(const std::string& default_path, 
             b_trans[static_cast<size_t>(k) * cfg_.hidden_size + d] = v;
         }
     }
-    for (int r = 0; r < kRanks; ++r) {
+    for (int r = 0; r < num_ranks_; ++r) {
         dfly_[r].unc_A    = upload_bf16_rows_fp16(mt_A, 0, R, cfg_.hidden_size, r, mem);
         void* d_bt = mem.alloc_vram(b_trans.size() * sizeof(uint16_t), r);
         if (d_bt) {
@@ -1846,9 +1945,9 @@ Status Hy41Tp4Runner::load_uncensor_pack(const std::string& safetensors_path, bo
         }
     }
 
-    const int32_t inter_local = cfg_.moe_intermediate_size / kRanks; // 384
+    const int32_t inter_local = cfg_.moe_intermediate_size / num_ranks_;
     const size_t expected_q_ffn = static_cast<size_t>(42) * 2 * static_cast<size_t>(inter_local) * sizeof(float);
-    for (int r = 0; r < kRanks; ++r) {
+    for (int r = 0; r < num_ranks_; ++r) {
         cudaSetDevice(r);
         if (d_unc_u_attn_[r])       { cudaFree(d_unc_u_attn_[r]);       d_unc_u_attn_[r] = nullptr; }
         if (d_unc_v_attn_[r])       { cudaFree(d_unc_v_attn_[r]);       d_unc_v_attn_[r] = nullptr; }
@@ -1924,7 +2023,7 @@ void Hy41Tp4Runner::with_exclusive_gpu_and_evict_graphs(const std::function<void
         }
     } guard{this};
 
-    for (int r = 0; r < kRanks; ++r) {
+    for (int r = 0; r < num_ranks_; ++r) {
         cudaSetDevice(r);
         if (streams_[r]) {
             check_cuda_watchdog(cudaStreamSynchronize(streams_[r]), "adapter_excl_sync", r);
@@ -1951,7 +2050,7 @@ void Hy41Tp4Runner::set_uncensor_default(bool enabled) {
 void Hy41Tp4Runner::set_uncensor_runtime_flag(bool enabled) {
     if (!uncensor_loaded_) return;
     const int32_t v = enabled ? 1 : 0;
-    for (int r = 0; r < kRanks; ++r) {
+    for (int r = 0; r < num_ranks_; ++r) {
         if (!d_uncensor_enabled_[r]) continue;
         cudaSetDevice(r);
         cudaMemcpyAsync(d_uncensor_enabled_[r], &v, sizeof(int32_t), cudaMemcpyHostToDevice, streams_[r]);
@@ -2032,6 +2131,18 @@ void Hy41Tp4Runner::check_cuda_watchdog(cudaError_t err, const char* where, int3
     std::fflush(stderr);
     // Sticky / unrecoverable device faults -> exit(2) so systemd Restart=always auto-heals immediately!
     switch (err) {
+#if defined(__HIP_PLATFORM_AMD__)
+        case hipErrorIllegalAddress:
+        case hipErrorIllegalState:
+        case hipErrorLaunchFailure:
+        case hipErrorLaunchTimeOut:
+        case hipErrorAssert:
+        case hipErrorECCNotCorrectable:
+        case hipErrorNotInitialized:
+        case hipErrorInvalidDevice:
+        case hipErrorInsufficientDriver:
+        case hipErrorNoDevice:
+#else
         case cudaErrorIllegalAddress:
         case cudaErrorIllegalInstruction:
         case cudaErrorLaunchFailure:
@@ -2044,7 +2155,8 @@ void Hy41Tp4Runner::check_cuda_watchdog(cudaError_t err, const char* where, int3
         case cudaErrorSystemNotReady:
         case cudaErrorSystemDriverMismatch:
         case cudaErrorDevicesUnavailable:
-            std::fprintf(stderr, "[HUATENG WATCHDOG FATAL] Unrecoverable CUDA state -> exiting(2) for systemd self-heal!\n");
+#endif
+            std::fprintf(stderr, "[HUATENG WATCHDOG FATAL] Unrecoverable GPU state -> exiting(2) for systemd self-heal!\n");
             std::fflush(stderr);
             _exit(2);
         default:
@@ -2361,7 +2473,7 @@ bool Hy41Tp4Runner::restore_tier3_prefix(const std::vector<int32_t>& ids,
     const int32_t L = cfg_.num_hidden_layers;
     if (use_uva_kv_) {
         if (!best_need_swa_rebuild) {
-            for (int r = 0; r < kRanks; ++r) {
+            for (int r = 0; r < num_ranks_; ++r) {
                 cudaSetDevice(r);
                 for (int32_t l = 0; l < L; ++l) {
                     auto& kv = kv_caches_[r]->layer(l);
@@ -2400,7 +2512,7 @@ bool Hy41Tp4Runner::restore_tier3_prefix(const std::vector<int32_t>& ids,
                 const size_t strip_bytes = static_cast<size_t>(t1 - t0) * 576 * sizeof(uint16_t);
                 const size_t off_el = static_cast<size_t>(t0) * 576;
                 if (strip_bytes > 0) {
-                    for (int r = 1; r < kRanks; ++r) {
+                    for (int r = 1; r < num_ranks_; ++r) {
                         auto& kvr = kv_caches_[r]->layer(l);
                         if (kvr.kv_latent_uva_host) {
                             std::memcpy(static_cast<uint16_t*>(kvr.kv_latent_uva_host) + off_el,
@@ -2411,7 +2523,7 @@ bool Hy41Tp4Runner::restore_tier3_prefix(const std::vector<int32_t>& ids,
             }
             if (s == 0 && copy_idx_bytes > 0 && e.layer_idx_bytes[l] > 0) {
                 const size_t ib = std::min(copy_idx_bytes, e.layer_idx_bytes[l]);
-                for (int r = 0; r < kRanks; ++r) {
+                for (int r = 0; r < num_ranks_; ++r) {
                     auto& kvr = kv_caches_[r]->layer(l);
                     if (kvr.indexer_k_uva_host) {
                         std::memcpy(kvr.indexer_k_uva_host, e.uva_host_slab.data() + e.layer_idx_uva_off[l], ib);
@@ -2420,13 +2532,13 @@ bool Hy41Tp4Runner::restore_tier3_prefix(const std::vector<int32_t>& ids,
             }
         }
         if (!best_need_swa_rebuild) {
-            for (int r = 0; r < kRanks; ++r) {
+            for (int r = 0; r < num_ranks_; ++r) {
                 cudaSetDevice(r);
                 check_cuda_watchdog(cudaStreamSynchronize(streams_[r]), "tier3_uva_restore_sync", r);
             }
         }
     } else {
-        for (int r = 0; r < kRanks; ++r) {
+        for (int r = 0; r < num_ranks_; ++r) {
             cudaSetDevice(r);
             for (int32_t l = 0; l < L; ++l) {
                 auto& kv = kv_caches_[r]->layer(l);
@@ -2454,7 +2566,7 @@ bool Hy41Tp4Runner::restore_tier3_prefix(const std::vector<int32_t>& ids,
                                 cudaMemcpyHostToDevice, streams_[r]);
             }
         }
-        for (int r = 0; r < kRanks; ++r) {
+        for (int r = 0; r < num_ranks_; ++r) {
             cudaSetDevice(r);
             check_cuda_watchdog(cudaStreamSynchronize(streams_[r]), "tier3_restore_sync", r);
         }
@@ -2548,7 +2660,7 @@ bool Hy41Tp4Runner::try_restore_l1_uva_prefix(const std::vector<int32_t>& ids,
     if (!need_swa_rebuild) {
         const int32_t L = cfg_.num_hidden_layers;
         const uint8_t* base = static_cast<const uint8_t*>(l1_uva_swa_pinned_);
-        for (int r = 0; r < kRanks; ++r) {
+        for (int r = 0; r < num_ranks_; ++r) {
             cudaSetDevice(r);
             for (int32_t l = 0; l < L; ++l) {
                 if (l1_uva_swa_bytes_[l] == 0) continue;
@@ -2557,7 +2669,7 @@ bool Hy41Tp4Runner::try_restore_l1_uva_prefix(const std::vector<int32_t>& ids,
                                 l1_uva_swa_bytes_[l], cudaMemcpyHostToDevice, streams_[r]);
             }
         }
-        for (int r = 0; r < kRanks; ++r) {
+        for (int r = 0; r < num_ranks_; ++r) {
             cudaSetDevice(r);
             check_cuda_watchdog(cudaStreamSynchronize(streams_[r]), "l1_uva_swa_restore_sync", r);
         }
@@ -2575,23 +2687,23 @@ void Hy41Tp4Runner::trim_uva_pool_if_grown() {
     invalidate_l1_uva_cache();
     touch_progress();
     const int32_t prev_k = kv_caches_[0]->max_uva_seq_len() / 1024;
-    for (int r = 0; r < kRanks; ++r) {
+    for (int r = 0; r < num_ranks_; ++r) {
         cudaSetDevice(r);
         cudaStreamSynchronize(streams_[r]);
     }
     evict_batch_graphs(0);
     evict_verify_graphs(0);
-    std::array<Status, kRanks> tsts;
+    std::array<Status, kMaxRanks> tsts;
     std::vector<std::thread> t_ths;
-    t_ths.reserve(kRanks);
-    for (int r = 0; r < kRanks; ++r) {
+    t_ths.reserve(num_ranks_);
+    for (int r = 0; r < num_ranks_; ++r) {
         t_ths.emplace_back([&, r]() {
             tsts[r] = kv_caches_[r]->trim_uva_pool(cfg_, r, kInitUvaSeqLen);
         });
     }
     for (auto& th : t_ths) th.join();
     touch_progress();
-    for (int r = 0; r < kRanks; ++r) {
+    for (int r = 0; r < num_ranks_; ++r) {
         if (!tsts[r]) {
             std::fprintf(stderr, "[HuaTeng SSD-TRIM] Rank %d trim warn: %s\n", r, tsts[r].message.c_str());
         }
@@ -2612,14 +2724,14 @@ Status Hy41Tp4Runner::migrate_solo_vram_to_uva(int32_t cur_len, int32_t target_t
         evict_batch_graphs(0);
         evict_verify_graphs(0);
     }
-    for (int r = 0; r < kRanks; ++r) {
+    for (int r = 0; r < num_ranks_; ++r) {
         Status ust = kv_caches_[r]->ensure_uva_pool(cfg_, r, target_uva);
         if (!ust) return ust;
     }
     const size_t kv_bytes = static_cast<size_t>(cur_len) * 576 * sizeof(uint16_t);
     const size_t idx_grps = (static_cast<size_t>(cur_len) + 3) / 4;
     const size_t idx_bytes = idx_grps * static_cast<size_t>(cfg_.index_head_dim) * sizeof(uint16_t);
-    for (int r = 0; r < kRanks; ++r) {
+    for (int r = 0; r < num_ranks_; ++r) {
         cudaSetDevice(r);
         for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
             auto& kv = kv_caches_[r]->layer(l);
@@ -2638,7 +2750,7 @@ Status Hy41Tp4Runner::migrate_solo_vram_to_uva(int32_t cur_len, int32_t target_t
             }
         }
     }
-    for (int r = 0; r < kRanks; ++r) {
+    for (int r = 0; r < num_ranks_; ++r) {
         cudaSetDevice(r);
         check_cuda_watchdog(cudaStreamSynchronize(streams_[r]), "solo_vram_to_uva_sync", r);
     }
@@ -2672,7 +2784,7 @@ void Hy41Tp4Runner::sync_hot_vram_tail_to_uva(int32_t gen_len) {
                                              dst0 + static_cast<size_t>(t) * 576);
             }
             const size_t fp16_bytes = static_cast<size_t>(gen_len) * 576 * sizeof(uint16_t);
-            for (int r = 1; r < kRanks; ++r) {
+            for (int r = 1; r < num_ranks_; ++r) {
                 auto& kvr = kv_caches_[r]->layer(l);
                 if (kvr.kv_latent_uva_host) {
                     std::memcpy(static_cast<uint16_t*>(kvr.kv_latent_uva_host)
@@ -2683,7 +2795,7 @@ void Hy41Tp4Runner::sync_hot_vram_tail_to_uva(int32_t gen_len) {
         return;
     }
     const size_t copy_bytes = static_cast<size_t>(gen_len) * 576 * sizeof(uint16_t);
-    for (int r = 0; r < kRanks; ++r) {
+    for (int r = 0; r < num_ranks_; ++r) {
         cudaSetDevice(r);
         for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
             auto& kv = kv_caches_[r]->layer(l);
@@ -2697,7 +2809,7 @@ void Hy41Tp4Runner::sync_hot_vram_tail_to_uva(int32_t gen_len) {
                 "hot_vram_tail_to_uva", r);
         }
     }
-    for (int r = 0; r < kRanks; ++r) {
+    for (int r = 0; r < num_ranks_; ++r) {
         cudaSetDevice(r);
         check_cuda_watchdog(cudaStreamSynchronize(streams_[r]), "hot_vram_tail_to_uva_sync", r);
     }
@@ -2769,7 +2881,7 @@ int32_t Hy41Tp4Runner::apply_eviction_bloom_hot_patch(const std::vector<int32_t>
     }
     __atomic_thread_fence(__ATOMIC_RELEASE);
 
-    for (int r = 0; r < kRanks; ++r) {
+    for (int r = 0; r < num_ranks_; ++r) {
         cudaSetDevice(r);
         for (int32_t l = 0; l < cfg_.num_hidden_layers; ++l) {
             auto& kv = kv_caches_[r]->layer(l);
@@ -2780,7 +2892,7 @@ int32_t Hy41Tp4Runner::apply_eviction_bloom_hot_patch(const std::vector<int32_t>
                 d_patch_idx_, d_patch_idx_ + 2048, num_rows, streams_[r]);
         }
     }
-    for (int r = 0; r < kRanks; ++r) {
+    for (int r = 0; r < num_ranks_; ++r) {
         cudaSetDevice(r);
         check_cuda_watchdog(cudaStreamSynchronize(streams_[r]), "bloom_hot_patch_sync", r);
     }

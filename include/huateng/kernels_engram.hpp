@@ -26,7 +26,8 @@ void launch_sm75_engram_value_and_key_stats(
     int32_t M,
     int32_t rank,
     float rms_eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int32_t key_d_loc = 768);
 
 //   2. sm75_engram_gate_add_ihc4: computes signed-sqrt-sigmoid gates from reduced stats_M8[M, 8]
 //      ([k_sq[0..3], kq_dot[0..3]]) and adds (gate[s] + hc_scales[s]) * main_sig into streams_M4D[M, 4, 3072].

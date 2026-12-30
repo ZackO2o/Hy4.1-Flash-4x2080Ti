@@ -293,18 +293,20 @@ Status Hy41Tp4Runner::load_engram_tp4(TieredMemoryManager& mem) {
         return Status::Error("cudaHostAlloc failed for EngramSmallState");
     }
     std::memset(h_engram_small_, 0, sizeof(EngramSmallState));
-    for (int r = 0; r < kRanks; ++r) {
+    for (int r = 0; r < num_ranks_; ++r) {
         cudaSetDevice(r);
         cudaHostGetDevicePointer(&d_engram_small_[r], h_engram_small_, 0);
     }
 
-    // 3. Upload TP=4 sharded Cert-INT8 projections + norms/scales (~23.6 MiB/GPU total across all 4 layers!)
+    // 3. Upload TP=N sharded Cert-INT8 projections + norms/scales
+    const int32_t d_loc = eng_key_d_loc(); // 1536 (TP=2), 1024 (TP=3), 768 (TP=4)
+    const size_t vk_rows = 3072 + 4 * static_cast<size_t>(d_loc);
     std::vector<std::thread> ths;
-    std::array<Status, kRanks> statuses;
-    for (int r = 0; r < kRanks; ++r) {
+    std::array<Status, kMaxRanks> statuses;
+    for (int r = 0; r < num_ranks_; ++r) {
         ths.emplace_back([&, r]() {
             cudaSetDevice(r);
-            const size_t row0 = static_cast<size_t>(r) * 768;
+            const size_t row0 = static_cast<size_t>(r) * static_cast<size_t>(d_loc);
             for (int ei = 0; ei < 4; ++ei) {
                 const int32_t l = kEngramLayerIdx[ei];
                 const std::string p = "model.layers." + std::to_string(l) + ".engram_layer.";
@@ -322,11 +324,11 @@ Status Hy41Tp4Runner::load_engram_tp4(TieredMemoryManager& mem) {
                     statuses[r] = Status::Error("Missing Engram projection weights at layer " + std::to_string(l));
                     return;
                 }
-                build_engram_vk_cert_int8(mt_val, mt_keys, row0, 768, 1536, r, mem, &eg.vk_w_i8, &eg.vk_w_s);
+                build_engram_vk_cert_int8(mt_val, mt_keys, row0, d_loc, 1536, r, mem, &eg.vk_w_i8, &eg.vk_w_s);
 
-                // [val_bias(3072 full); key_bias[0..3](4*768 local)] = 6144 floats
+                // [val_bias(3072 full); key_bias[0..3](4*d_loc local)] = vk_rows floats
                 {
-                    std::vector<float> bbuf(6144, 0.0f);
+                    std::vector<float> bbuf(vk_rows, 0.0f);
                     auto copy_b = [&](const MappedTensor* mt, size_t soff, size_t cnt, size_t doff) {
                         if (!mt) return;
                         if (mt->dtype == DType::FP32) {
@@ -337,10 +339,10 @@ Status Hy41Tp4Runner::load_engram_tp4(TieredMemoryManager& mem) {
                         }
                     };
                     copy_b(loader_.find(p + "value_proj.bias"), 0, 3072, 0);
-                    copy_b(loader_.find(p + "key_projs.0.bias"), row0, 768, 3072 + 0 * 768);
-                    copy_b(loader_.find(p + "key_projs.1.bias"), row0, 768, 3072 + 1 * 768);
-                    copy_b(loader_.find(p + "key_projs.2.bias"), row0, 768, 3072 + 2 * 768);
-                    copy_b(loader_.find(p + "key_projs.3.bias"), row0, 768, 3072 + 3 * 768);
+                    copy_b(loader_.find(p + "key_projs.0.bias"), row0, d_loc, 3072 + 0 * d_loc);
+                    copy_b(loader_.find(p + "key_projs.1.bias"), row0, d_loc, 3072 + 1 * d_loc);
+                    copy_b(loader_.find(p + "key_projs.2.bias"), row0, d_loc, 3072 + 2 * d_loc);
+                    copy_b(loader_.find(p + "key_projs.3.bias"), row0, d_loc, 3072 + 3 * d_loc);
                     void* dev_b = mem.alloc_vram(bbuf.size() * sizeof(float), r);
                     cudaSetDevice(r);
                     cudaMemcpy(dev_b, bbuf.data(), bbuf.size() * sizeof(float), cudaMemcpyHostToDevice);
@@ -353,7 +355,7 @@ Status Hy41Tp4Runner::load_engram_tp4(TieredMemoryManager& mem) {
                     loader_.find(p + "norm_key.2.weight"),
                     loader_.find(p + "norm_key.3.weight")
                 };
-                eg.norm_key_w = upload_concat_fp32_slices(mt_nk, 4, row0, 768, r, mem);
+                eg.norm_key_w = upload_concat_fp32_slices(mt_nk, 4, row0, d_loc, r, mem);
 
                 const MappedTensor* mt_nq[4] = {
                     loader_.find(p + "norm_query.0.weight"),
@@ -379,12 +381,13 @@ Status Hy41Tp4Runner::load_engram_tp4(TieredMemoryManager& mem) {
         });
     }
     for (auto& th : ths) th.join();
-    for (int r = 0; r < kRanks; ++r) {
+    for (int r = 0; r < num_ranks_; ++r) {
         if (!statuses[r]) return statuses[r];
     }
 
     engram_loaded_ = true;
-    const size_t freed_non_engram = loader_.release_unused_shards(keep_engram_shards);
+    const size_t freed_non_engram = (std::getenv("HUATENG_KEEP_PAGE_CACHE") != nullptr)
+        ? 0 : loader_.release_unused_shards(keep_engram_shards);
     std::printf("[HuaTeng Engram] Loaded 4-Layer 63.5B Engram (118.2 GiB mmap DDR4 + ~38.0 MiB/GPU Replicated-Value TP=4, 0 main_sig AR, fp8_rt=%d | reclaimed %.2f GiB dead GPU-shard page cache)!\n",
                 engram_fp8_rt_ ? 1 : 0, static_cast<double>(freed_non_engram) / (1024.0 * 1024.0 * 1024.0));
 
@@ -787,32 +790,33 @@ void Hy41Tp4Runner::apply_engram_on_rank(int32_t r, int32_t l, int32_t M, float*
     auto stream = streams_[r];
     constexpr float kEngramEps = 1.1920929e-7f;
 
+    const int32_t d_loc = eng_key_d_loc();
+    const int32_t vk_rows = 3072 + 4 * d_loc;
     if (!is_prefill) {
         auto& sp = spec_[r];
-        float* vk_out   = sp.q_lat;     // [M, 6144] <= 16*8192 FP32 (256B aligned)
-        float* stats_m8 = sp.c_out;     // [M, 8]    <= 16*8192 FP32 (16B float4 aligned!)
-        float* main_sig = sp.branch_MD; // [M, 3072]
+        float* vk_out   = sp.q_lat;
+        float* stats_m8 = sp.c_out;
+        float* main_sig = sp.branch_MD;
 
         cuda_ops::launch_quant_fp16_to_i8_smallM(d_emb_M1536, sp.x_i8_MK, sp.x_sc_M, M, 1536, stream);
         cuda_ops::launch_sm75_dp4a_gemm_smallM(
             eg.vk_w_i8, eg.vk_w_s, sp.x_i8_MK, sp.x_sc_M, vk_out, nullptr,
-            M, 6144, 1536, 0, false, stream);
+            M, vk_rows, 1536, 0, false, stream);
         cuda_ops::launch_sm75_engram_value_and_key_stats(
             vk_out, eg.vk_bias, eg.pre_gamma, d_streams_M4D, eg.norm_key_w, eg.norm_query_w,
-            main_sig, stats_m8, M, r, kEngramEps, stream);
+            main_sig, stats_m8, M, r, kEngramEps, stream, d_loc);
         comm_.allreduce_fp32(r, stats_m8, M * 8, stream);
         cuda_ops::launch_sm75_engram_gate_add_ihc4(
             d_streams_M4D, main_sig, stats_m8, eg.hc_scales, d_mask_M, M, kEngramEps, stream);
     } else {
         auto& pf = pf_[r];
-        float* vk_out = reinterpret_cast<float*>(pf.q_lat); // [<=1024, 6144] <= 8,388,608 FP32
-        // Exact 256-byte aligned offset right after full d_emb_M1536 inside pf.c_out!
+        float* vk_out = reinterpret_cast<float*>(pf.q_lat);
         const size_t emb_bytes_aligned = (static_cast<size_t>(M) * 1536 * sizeof(half) + 255ULL) & ~255ULL;
         float* stats_m8 = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(pf.c_out) + emb_bytes_aligned);
-        float* main_sig = pf.branch_out_MD; // [<=1024, 3072] FP32
+        float* main_sig = pf.branch_out_MD;
 
-        // Sub-chunk strictly within pf.q_lat capacity (pf.max_m * 4096 FP32 elems / 6144 cols per token)!
-        const int32_t max_sub = std::max<int32_t>(1, std::min<int32_t>(1024, (pf.max_m * 4096) / 6144));
+        const int32_t q_lat_floats = std::min(pf.max_m, 2048) * max_h_loc_ * 256;
+        const int32_t max_sub = std::max<int32_t>(1, std::min<int32_t>(1024, q_lat_floats / vk_rows));
         for (int32_t s0 = 0; s0 < M; s0 += max_sub) {
             const int32_t sm = std::min(max_sub, M - s0);
             const half*    emb_s  = d_emb_M1536 + static_cast<size_t>(s0) * 1536;
@@ -822,10 +826,10 @@ void Hy41Tp4Runner::apply_engram_on_rank(int32_t r, int32_t l, int32_t M, float*
             cuda_ops::launch_quant_fp16_to_int8_per_token(emb_s, pf.x_i8_MD, pf.x_scales_M, sm, 1536, stream);
             cuda_ops::launch_sm75_w8a8_imma_gemm(
                 pf.x_i8_MD, pf.x_scales_M, eg.vk_w_i8, eg.vk_w_s,
-                vk_out, sm, 6144, 1536, false, stream);
+                vk_out, sm, vk_rows, 1536, false, stream);
             cuda_ops::launch_sm75_engram_value_and_key_stats(
                 vk_out, eg.vk_bias, eg.pre_gamma, str_s, eg.norm_key_w, eg.norm_query_w,
-                main_sig, stats_m8, sm, r, kEngramEps, stream);
+                main_sig, stats_m8, sm, r, kEngramEps, stream, d_loc);
             comm_.allreduce_fp32(r, stats_m8, sm * 8, stream);
             cuda_ops::launch_sm75_engram_gate_add_ihc4(
                 str_s, main_sig, stats_m8, eg.hc_scales, mask_s, sm, kEngramEps, stream);

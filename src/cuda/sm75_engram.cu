@@ -18,16 +18,17 @@ __device__ __forceinline__ float warp_sum_eng(float v) {
 }
 
 __global__ void __launch_bounds__(256) sm75_engram_value_and_key_stats_kernel(
-    float*       __restrict__ vk_out_M6144,
-    const float* __restrict__ vk_bias_6144,
+    float*       __restrict__ vk_out_M_vk,
+    const float* __restrict__ vk_bias_vk,
     const float* __restrict__ pre_gamma_3072,
     const float* __restrict__ streams_M4D,
-    const float* __restrict__ norm_key_w_4x768,
+    const float* __restrict__ norm_key_w_4xdloc,
     const float* __restrict__ norm_query_w_4x3072,
     float*       __restrict__ main_sig_M3072,
     float*       __restrict__ stats_M8,
     int32_t M,
     int32_t rank,
+    int32_t key_d_loc,
     float rms_eps) {
     const int m = blockIdx.x;
     if (m >= M) return;
@@ -37,15 +38,16 @@ __global__ void __launch_bounds__(256) sm75_engram_value_and_key_stats_kernel(
     const int tid  = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
+    const int vk_stride = 3072 + 4 * key_d_loc;
 
-    float* vkm = vk_out_M6144 + static_cast<size_t>(m) * 6144;
+    float* vkm = vk_out_M_vk + static_cast<size_t>(m) * vk_stride;
     float* ms_dst = main_sig_M3072 + static_cast<size_t>(m) * 3072;
     float* stm = stats_M8 + static_cast<size_t>(m) * 8;
 
     // 1. Full replicated value_proj[0..3071] + bias -> exact local FP32 main_sig (0 cross-GPU AR!)
     float v_sq = 0.0f;
     for (int d = tid; d < 3072; d += 256) {
-        float v = vkm[d] + __ldg(&vk_bias_6144[d]);
+        float v = vkm[d] + __ldg(&vk_bias_vk[d]);
         vkm[d] = v;
         v_sq = fmaf(v, v, v_sq);
     }
@@ -63,8 +65,8 @@ __global__ void __launch_bounds__(256) sm75_engram_value_and_key_stats_kernel(
         ms_dst[d] = vkm[d] * v_inv * __ldg(&pre_gamma_3072[d]);
     }
 
-    // 2. For each of the 4 iHC streams: full-3072 query RMSNorm + local-768 key_sq & key.query dot
-    const int d_base = rank * 768;
+    // 2. For each of the 4 iHC streams: full-3072 query RMSNorm + local-key_d_loc key_sq & key.query dot
+    const int d_base = rank * key_d_loc;
     for (int s = 0; s < 4; ++s) {
         const float* q_row = streams_M4D + (static_cast<size_t>(m) * 4 + s) * 3072;
         float q_sq = 0.0f;
@@ -83,13 +85,13 @@ __global__ void __launch_bounds__(256) sm75_engram_value_and_key_stats_kernel(
         __syncthreads();
         const float q_inv = s_red0[0];
 
-        float* k_row = vkm + 3072 + s * 768;
-        const float* kb_row = vk_bias_6144 + 3072 + s * 768;
-        const float* nk_w = norm_key_w_4x768 + s * 768;
+        float* k_row = vkm + 3072 + s * key_d_loc;
+        const float* kb_row = vk_bias_vk + 3072 + s * key_d_loc;
+        const float* nk_w = norm_key_w_4xdloc + s * key_d_loc;
         const float* nq_w = norm_query_w_4x3072 + s * 3072;
         float k_sq = 0.0f;
         float kq_dot = 0.0f;
-        for (int dl = tid; dl < 768; dl += 256) {
+        for (int dl = tid; dl < key_d_loc; dl += 256) {
             float kv = k_row[dl] + __ldg(&kb_row[dl]);
             k_sq = fmaf(kv, kv, k_sq);
             const int d = d_base + dl;
@@ -157,12 +159,12 @@ void launch_sm75_engram_value_and_key_stats(
     float* vk_out_M6144, const float* vk_bias_6144, const float* pre_gamma_3072,
     const float* streams_M4D, const float* norm_key_w_4x768, const float* norm_query_w_4x3072,
     float* main_sig_M3072, float* stats_M8,
-    int32_t M, int32_t rank, float rms_eps, cudaStream_t stream) {
+    int32_t M, int32_t rank, float rms_eps, cudaStream_t stream, int32_t key_d_loc) {
     if (M <= 0) return;
     sm75_engram_value_and_key_stats_kernel<<<M, 256, 0, stream>>>(
         vk_out_M6144, vk_bias_6144, pre_gamma_3072, streams_M4D,
         norm_key_w_4x768, norm_query_w_4x3072, main_sig_M3072, stats_M8,
-        M, rank, rms_eps);
+        M, rank, key_d_loc, rms_eps);
 }
 
 void launch_sm75_engram_gate_add_ihc4(
