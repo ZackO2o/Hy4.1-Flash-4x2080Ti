@@ -2811,13 +2811,41 @@ void Hy41Tp4Runner::schedule_lazy_uva_trim() {
             std::unique_lock<std::mutex> lk(req_mu_);
             if (!uva_trim_pending_) break;
             if (engine_busy_ || !pending_reqs_.empty()) continue;
-            // Adaptive idle trim: keep 128K-256K pools resident for 5 min across active coding agent turns
-            // (eliminates mid-session cudaHostAlloc + CUDA Graph thrashing), while trimming 512K-1M after 60s!
+            // Healthy-RAM Prefix Cache Preservation: read Linux /proc/meminfo MemAvailable before
+            // evicting 256K-512K hot L1-UVA prefix caches! Only reclaim <=512K pools under real RAM
+            // pressure (< HUATENG_UVA_IDLE_EVICT_MIB, default 16 GiB) so reading pauses never trigger
+            // 100s cold re-prefills. Still reclaim 1M (>512K) pools after 180s to keep RAM headroom.
             const int32_t cur_uva = kv_caches_[0] ? kv_caches_[0]->max_uva_seq_len() : kInitUvaSeqLen;
-            const int idle_trim_sec = (cur_uva <= 262144) ? 300 : 60;
+            const int idle_trim_sec = (cur_uva <= 262144) ? 300 : ((cur_uva <= 524288) ? 180 : 120);
             auto idle_s = std::chrono::duration_cast<std::chrono::seconds>(
                 std::chrono::steady_clock::now() - last_uva_use_tp_).count();
             if (idle_s < idle_trim_sec) continue;
+            if (cur_uva <= 524288) {
+                int64_t evict_mib = 16384;
+                if (const char* env_e = std::getenv("HUATENG_UVA_IDLE_EVICT_MIB")) {
+                    int64_t v = std::atoll(env_e);
+                    if (v >= 2048 && v <= 65536) evict_mib = v;
+                }
+                int64_t avail_mib = -1;
+                if (FILE* mf = std::fopen("/proc/meminfo", "r")) {
+                    char buf[256];
+                    while (std::fgets(buf, sizeof(buf), mf)) {
+                        unsigned long long kb = 0;
+                        if (std::sscanf(buf, "MemAvailable: %llu kB", &kb) == 1) {
+                            avail_mib = static_cast<int64_t>(kb / 1024ULL);
+                            break;
+                        }
+                    }
+                    std::fclose(mf);
+                }
+                if (avail_mib >= evict_mib) {
+                    uva_trim_pending_ = false;
+                    std::printf("[HuaTeng SSD-TRIM] Preserved %dK hot L1-UVA cache (MemAvailable=%lld MiB >= %lld MiB)\n",
+                                cur_uva / 1024, static_cast<long long>(avail_mib), static_cast<long long>(evict_mib));
+                    std::fflush(stdout);
+                    break;
+                }
+            }
             engine_busy_ = true;
             uva_trim_pending_ = false;
             lk.unlock();

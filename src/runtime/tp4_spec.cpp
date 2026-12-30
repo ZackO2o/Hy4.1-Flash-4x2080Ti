@@ -3237,10 +3237,17 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
             hot_vram_active_ = false;
             hot_kv_i8_active_ = false;
             use_uva_kv_ = false;
+            auto t1 = std::chrono::steady_clock::now();
+            double sec = std::chrono::duration<double>(t1 - t0).count();
             if (was_hot_uva) {
-                const int32_t tier3_min_new = (static_cast<int32_t>(ids.size()) >= 65536) ? 2048 : 256;
-                if (!hit_loop_flag && !stream_canceled && rem_prefill >= tier3_min_new &&
-                    static_cast<int32_t>(ids.size()) <= kMaxTier3UvaTokens && active_adapters.empty()) {
+                const int32_t plen = static_cast<int32_t>(ids.size());
+                // L1-UVA stays hot in RAM (2.9 ms zero-copy reuse); only refresh full Tier-3 DDR4 backup
+                // on cold sessions or major context milestones to eliminate +1..2s synchronous wall stalls!
+                const int32_t tier3_min_new = (plen >= 131072) ? 32768 : ((plen >= 32768) ? 16384 : 2048);
+                const bool need_tier3 = (reported_cached_toks == 0 && rem_prefill >= 2048) ||
+                                        (rem_prefill >= tier3_min_new);
+                if (!hit_loop_flag && !stream_canceled && need_tier3 &&
+                    plen <= kMaxTier3UvaTokens && active_adapters.empty()) {
                     use_uva_kv_ = true;
                     save_tier3_prefix(ids, adp_key, cached_last_next_tok_);
                     use_uva_kv_ = false;
@@ -3251,8 +3258,6 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
             } else {
                 cached_kv_end_pos_ = pos + 8;
             }
-            auto t1 = std::chrono::steady_clock::now();
-            double sec = std::chrono::duration<double>(t1 - t0).count();
             if (out_tok_per_sec && sec > 0.0 && !generated.empty()) {
                 *out_tok_per_sec = static_cast<double>(generated.size()) / sec;
             }

@@ -210,14 +210,24 @@ public:
                                         const std::string& user_message,
                                         bool enable_thinking = false);
 
+    // Action returned by Cross-Turn LoopGuard during prompt formatting:
+    //   - PIVOT: keep tools enabled, diversify sampling, and optionally open bounded <=320-tok micro-thinking
+    //            to shatter no_think induction-head copy locks without interrupting autonomous tasks.
+    //   - BREAK: pause tool calling for this turn so the user immediately receives a concise status/final reply.
+    struct LoopGuardAction {
+        enum Stage : uint8_t { NONE = 0, PIVOT = 1, BREAK = 2 };
+        Stage stage = NONE;
+        bool enable_micro_think = false;
+        bool force_suppress_tools = false;
+        const char* reason = "";
+    };
+
     // Formats full multi-turn OpenAI messages[] + optional tool definitions exactly matching
     // official Tencent-Hunyuan/Hy4.1-flash chat_template.jinja.
-    // Optional `out_force_suppress_tools` is set true when a severe repeated tool-call stall
-    // persists across turns (>=4 repeats or >=3 full cycles) so the server forces a clean user reply.
     static std::string format_hy41_messages(const std::vector<ChatMessage>& messages,
                                             bool enable_thinking = false,
                                             const std::vector<std::string>& tool_defs_json = {},
-                                            bool* out_force_suppress_tools = nullptr);
+                                            LoopGuardAction* out_guard = nullptr);
 
 private:
     std::mt19937_64 rng_;

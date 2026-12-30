@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <numeric>
 
 namespace huateng {
@@ -383,8 +384,8 @@ void parse_json_obj_kv(const std::string& s, std::vector<std::pair<std::string, 
 std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& messages,
                                                bool enable_thinking,
                                                const std::vector<std::string>& tool_defs_json,
-                                               bool* out_force_suppress_tools) {
-    if (out_force_suppress_tools) *out_force_suppress_tools = false;
+                                               LoopGuardAction* out_guard) {
+    if (out_guard) *out_guard = LoopGuardAction{};
     // Exact official Tencent-Hunyuan/Hy4.1-flash chat_template.jinja renderer (multi-turn + tools).
     static const std::string kStart    = "<｜hy_start:opensource｜>";
     static const std::string kMiddle   = "<｜hy_middle:opensource｜>";
@@ -506,12 +507,13 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
         return r;
     };
 
-    // Universal cross-turn loop detector (period 1..5 cycles, non-consecutive duplicate tool stalls,
-    // and dynamic job_id normalization — catches compound agent loops like A->B->A->C->job_output->A):
-    //   - Scans up to 20 assistant turns back to the last genuine non-reminder user message.
+    // Universal cross-turn loop & stagnation guard (period 1..8 cycles, non-consecutive exact/near-dup
+    // tool stalls, consecutive timeout/error stagnation with parallel multi-tool aggregation, and
+    // progress-aware tool-turn runway):
     //   - Zero KV prefix disruption: appends a concise note ONLY to the very last message.
-    //   - Escalates from Soft Break (3rd repeat / 2nd cycle) to Hard Break (4th repeat / 3rd cycle,
-    //     setting *out_force_suppress_tools = true so the model immediately replies to the user).
+    //   - Stage 1 (PIVOT): keeps tools enabled, opens bounded <=320-tok micro-thinking on no_think turns
+    //     + diversifies sampling to shatter induction-head copy locks autonomously.
+    //   - Stage 2 (BREAK): pauses tool calling for this turn so the user immediately receives a clear reply.
     bool append_cycle_break = false;
     bool hard_suppress_tools = false;
     bool is_turn_cap_reason = false;
@@ -519,6 +521,8 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
     int loop_dup_count = 0;
     int consec_non_poll_turns = 0;
     int consec_all_tool_turns = 0;
+    int consec_timeout_turns = 0;
+    int consec_error_turns = 0;
     const char* loop_reason = "";
     if (eff_N >= 6 && messages[eff_N - 1].role != "assistant") {
         auto fnv1a_str = [](const std::string& s) -> uint64_t {
@@ -529,31 +533,70 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
             }
             return h;
         };
+        // Recognize client harness injections (system reminders, time wrappers, loop warnings, synthetic
+        // image filename captions) while preserving genuine human questions/statements inside brackets!
         auto is_reminder_user = [](const std::string& s) -> bool {
-            return s.find("system-reminder") != std::string::npos ||
-                   s.find("system_reminder") != std::string::npos ||
-                   s.find("[SYSTEM") != std::string::npos;
+            if (s.find("system-reminder") != std::string::npos ||
+                s.find("system_reminder") != std::string::npos ||
+                s.find("[SYSTEM") != std::string::npos ||
+                s.find("[Time context") != std::string::npos ||
+                s.find("<loop-warning") != std::string::npos ||
+                s.find("[loop warning") != std::string::npos ||
+                s.find("You appear to be stuck") != std::string::npos) {
+                return true;
+            }
+            size_t a = 0, b = s.size();
+            while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r')) ++a;
+            while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r')) --b;
+            const size_t len = b - a;
+            if (len >= 12 && len <= 120 && s[a] == '[' && s[b - 1] == ']') {
+                std::string inner = s.substr(a + 1, len - 2);
+                std::string lo;
+                lo.reserve(inner.size());
+                for (unsigned char c : inner) lo.push_back(static_cast<char>(std::tolower(c)));
+                const bool is_img_prefix = (lo.rfind("image:", 0) == 0 || lo.rfind("attached image", 0) == 0);
+                const bool looks_human_prose = (inner.find('?') != std::string::npos ||
+                                                inner.find("\xef\xbc\x9f") != std::string::npos ||
+                                                lo.find("wrong") != std::string::npos ||
+                                                lo.find("blank") != std::string::npos ||
+                                                inner.find("\xe9\x94\x99") != std::string::npos ||
+                                                inner.find("\xe4\xbd\x86") != std::string::npos);
+                if (is_img_prefix && !looks_human_prose) return true;
+            }
+            return false;
         };
         auto is_hex_ch = [](unsigned char c) -> bool {
             return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
         };
-        // Replace dynamic random hex/job IDs (>=8 hex chars with >=1 digit, e.g. pwsh-d9cb21798c674c20, UUIDs)
-        // and long numeric IDs (>=10 digits) so randomized job_ids cannot mask repeating cycles.
+        auto is_dig = [](unsigned char c) -> bool { return c >= '0' && c <= '9'; };
+        // Fold canonical UUIDs (8-4-4-4-12), dynamic hex/job IDs (>=8 hex chars with >=2 digits), and
+        // full ISO dates (YYYY-MM-DD / YYYY/MM/DD) while preserving 2-part pagination/ranges (1-10, 1/12)!
         auto normalize_dynamic_ids = [&](const std::string& s) -> std::string {
             std::string r;
             r.reserve(s.size());
             const size_t n = s.size();
             for (size_t i = 0; i < n; ) {
+                if (i + 10 <= n &&
+                    is_dig(s[i]) && is_dig(s[i + 1]) && is_dig(s[i + 2]) && is_dig(s[i + 3]) &&
+                    (s[i + 4] == '-' || s[i + 4] == '/') &&
+                    is_dig(s[i + 5]) && is_dig(s[i + 6]) && s[i + 7] == s[i + 4] &&
+                    is_dig(s[i + 8]) && is_dig(s[i + 9])) {
+                    r += "<DATE>";
+                    i += 10;
+                    continue;
+                }
                 if (is_hex_ch(static_cast<unsigned char>(s[i]))) {
                     size_t j = i;
-                    int digits = 0;
+                    int digits = 0, dashes = 0;
                     while (j < n && (is_hex_ch(static_cast<unsigned char>(s[j])) || s[j] == '-')) {
-                        if (s[j] >= '0' && s[j] <= '9') ++digits;
+                        if (is_dig(s[j])) ++digits;
+                        else if (s[j] == '-') ++dashes;
                         ++j;
                     }
-                    while (j > i && s[j - 1] == '-') --j;
+                    while (j > i && s[j - 1] == '-') { --j; --dashes; }
                     const size_t len = j - i;
-                    if (len >= 8 && digits >= 2) {
+                    const bool is_num_range = (dashes == 1 && static_cast<size_t>(digits + dashes) == len && len <= 11);
+                    if (!is_num_range && len >= 8 && digits >= 2) {
                         r += "<ID>";
                         i = j;
                         continue;
@@ -580,6 +623,72 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
             for (unsigned char c : name) lo.push_back(static_cast<char>(std::tolower(c)));
             return lo == "ask_user" || lo == "ask_back" || lo == "answer_work" ||
                    lo == "reply_user" || lo == "final_answer";
+        };
+        auto is_doc_read_tool = [](const std::string& name) -> bool {
+            std::string lo;
+            lo.reserve(name.size());
+            for (unsigned char c : name) lo.push_back(static_cast<char>(std::tolower(c)));
+            return lo == "read" || lo == "read_file" || lo == "view_file" ||
+                   lo == "glob" || lo == "grep" || lo == "find" || lo == "search";
+        };
+        // Authoritative single-tool-output classifier (explicit `Exit code: 0` is success; avoids doc prose FP)
+        auto classify_tool_output = [](const std::string& txt, bool doc_read,
+                                       bool& out_timeout, bool& out_err) {
+            out_timeout = false;
+            out_err = false;
+            if (txt.empty()) return;
+            int exit_code = -1;
+            {
+                std::string lo;
+                const size_t scan_beg = (txt.size() > 512) ? (txt.size() - 512) : 0;
+                lo.reserve(txt.size() - scan_beg);
+                for (size_t k = scan_beg; k < txt.size(); ++k) {
+                    lo.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(txt[k]))));
+                }
+                for (const char* pat : {"exit code:", "exit_code:", "exit status:"}) {
+                    size_t p = lo.rfind(pat);
+                    if (p != std::string::npos) {
+                        size_t q = p + std::strlen(pat);
+                        while (q < lo.size() && (lo[q] == ' ' || lo[q] == '\t')) ++q;
+                        if (q < lo.size() && lo[q] >= '0' && lo[q] <= '9') {
+                            exit_code = std::atoi(lo.c_str() + q);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (exit_code == 0) return;
+            if (exit_code > 0) out_err = true;
+            if (doc_read && exit_code < 0) {
+                if (txt.size() < 400 &&
+                    (txt.find("[ERROR]") != std::string::npos ||
+                     txt.find("No such file") != std::string::npos ||
+                     txt.find("ENOENT") != std::string::npos ||
+                     txt.find("Permission denied") != std::string::npos)) {
+                    out_err = true;
+                }
+                return;
+            }
+            if (txt.find("TimeoutError") != std::string::npos ||
+                txt.find("timed out") != std::string::npos ||
+                txt.find("ETIMEDOUT") != std::string::npos ||
+                txt.find("ReadTimeout") != std::string::npos ||
+                txt.find("context deadline exceeded") != std::string::npos ||
+                txt.find("Command timed out") != std::string::npos) {
+                out_timeout = true;
+                out_err = true;
+                return;
+            }
+            if (!out_err &&
+                (txt.find("[stderr]") != std::string::npos ||
+                 txt.find("[ERROR]") != std::string::npos ||
+                 txt.find("Traceback (most recent call last):") != std::string::npos ||
+                 txt.find("ObjectNotFound:") != std::string::npos ||
+                 txt.find("ConnectionRefusedError") != std::string::npos ||
+                 txt.find("PermissionDenied") != std::string::npos ||
+                 txt.find("CommandNotFoundException") != std::string::npos)) {
+                out_err = true;
+            }
         };
         auto make_asst_sig = [&](const ChatMessage& m) -> std::string {
             if (!m.tool_calls.empty()) {
@@ -672,20 +781,21 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
             bool is_tool_call = false;
             bool pure_polling = false;
             bool is_user_reply = false;
+            bool all_doc_read = false;
+            bool has_timeout = false;
+            bool has_error = false;
             uint64_t resp_hash = 0;
             uint64_t norm_resp_hash = 0;
             bool has_tool_resp = false;
             bool has_non_reminder_user = false;
             uint64_t user_hash = 0;
         };
-        // If the trailing message itself is a genuine (non-reminder) human user turn, do NOT carry over
-        // tool-call loops or consecutive tool-turn counts from the previous task!
         const bool trailing_human_user =
             (messages[eff_N - 1].role == "user" && !is_reminder_user(messages[eff_N - 1].content));
         std::vector<AsstTurnInfo> rev_turns;
-        rev_turns.reserve(28);
+        rev_turns.reserve(32);
         size_t cur_end = eff_N;
-        for (size_t i = eff_N; i > 0 && rev_turns.size() < 28; --i) {
+        for (size_t i = eff_N; i > 0 && rev_turns.size() < 32; --i) {
             const size_t idx = i - 1;
             if (messages[idx].role != "assistant") continue;
             AsstTurnInfo ti;
@@ -695,8 +805,10 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
             if (ti.is_tool_call) {
                 ti.primary_tool = messages[idx].tool_calls[0].name;
                 ti.pure_polling = true;
+                ti.all_doc_read = true;
                 for (const auto& tc : messages[idx].tool_calls) {
                     if (!is_polling_tool(tc.name)) ti.pure_polling = false;
+                    if (!is_doc_read_tool(tc.name)) ti.all_doc_read = false;
                     if (is_user_reply_tool(tc.name)) ti.is_user_reply = true;
                 }
                 if (!ti.pure_polling && !ti.is_user_reply) ti.cmd_shingles = make_cmd_shingles(messages[idx]);
@@ -705,7 +817,13 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
             uint64_t nrh = 14695981039346656037ULL;
             uint64_t uh = 14695981039346656037ULL;
             for (size_t j = idx + 1; j < cur_end; ++j) {
-                if (messages[j].role == "tool") ti.has_tool_resp = true;
+                if (messages[j].role == "tool") {
+                    ti.has_tool_resp = true;
+                    bool m_to = false, m_er = false;
+                    classify_tool_output(messages[j].content, ti.all_doc_read, m_to, m_er);
+                    if (m_to) ti.has_timeout = true;
+                    if (m_er) ti.has_error = true;
+                }
                 if (messages[j].role == "user") {
                     if (!is_reminder_user(messages[j].content)) ti.has_non_reminder_user = true;
                     uh ^= fnv1a_str(messages[j].content);
@@ -720,7 +838,6 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
             ti.resp_hash = rh;
             ti.norm_resp_hash = nrh;
             ti.user_hash = uh;
-            // Stop walking past any genuine human user turn OR user-facing reply tool (ask_user/answer_work)!
             if (!rev_turns.empty()) {
                 if (ti.is_user_reply) break;
                 if (ti.has_non_reminder_user && (ti.has_tool_resp || ti.user_hash != rev_turns.back().user_hash)) {
@@ -729,8 +846,6 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
             }
             rev_turns.push_back(std::move(ti));
             cur_end = idx;
-            // If this very latest turn already ended with a human user turn or ask_user/answer_work,
-            // don't pull older tool turns from before that human interaction!
             if (rev_turns.size() == 1 && (rev_turns[0].is_user_reply || (trailing_human_user && rev_turns[0].is_tool_call))) {
                 break;
             }
@@ -774,7 +889,7 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
                 }
             }
         } else {
-            for (size_t p = 3; p <= 5 && cs >= 2 * p; ++p) {
+            for (size_t p = 3; p <= 8 && cs >= 2 * p; ++p) {
                 bool cyc = true;
                 bool has_non_poll_exact = false;
                 std::string cand_tool;
@@ -789,7 +904,7 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
                 }
                 if (cyc && has_non_poll_exact) {
                     append_cycle_break = true;
-                    loop_reason = "cycle_p3_5";
+                    loop_reason = "cycle_p3_8";
                     loop_tool_name = cand_tool;
                     loop_dup_count = 2;
                     if (cs >= 2 * p + 1 &&
@@ -880,23 +995,51 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
             }
         }
 
-        // 4. Consecutive autonomous tool-turn checkpoint & hard cap (prevents 10-minute silent 50-turn spirals!)
-        //    Counts consecutive silent tool_call assistant turns since last plain-text reply, ask_user, or human turn.
-        //    Override hard non-polling cap via HUATENG_MAX_CONSEC_TOOL_TURNS (default 14, total cap 18).
+        // 4. Consecutive Timeout (Pivot@3 / Break@5) & Error (Pivot@6 / Break@8) Stagnation Breaker
+        //    plus Progress-Aware Consecutive Autonomous Tool-Turn Runway (22 progressing / 14 struggling).
         if (!trailing_human_user) {
+            bool timeout_streak_open = true;
+            bool error_streak_open = true;
             for (size_t k = cs; k > 0; --k) {
                 const auto& t = rev_turns[k - 1];
                 if (!t.is_tool_call || t.is_user_reply) break;
                 ++consec_all_tool_turns;
                 if (!t.pure_polling) ++consec_non_poll_turns;
+                if (timeout_streak_open) {
+                    if (t.has_timeout) ++consec_timeout_turns;
+                    else timeout_streak_open = false;
+                }
+                if (error_streak_open) {
+                    if (t.has_error || t.has_timeout) ++consec_error_turns;
+                    else error_streak_open = false;
+                }
             }
         }
-        int hard_non_poll_cap = 14;
+        if (!hard_suppress_tools && consec_timeout_turns >= 3) {
+            append_cycle_break = true;
+            if (consec_timeout_turns >= 5) hard_suppress_tools = true;
+            if (loop_reason[0] == '\0' || consec_timeout_turns >= 5) {
+                loop_reason = "timeout_stagnation";
+                loop_dup_count = consec_timeout_turns;
+                loop_tool_name = rev_turns[cs - 1].primary_tool;
+            }
+        } else if (!hard_suppress_tools && consec_error_turns >= 6) {
+            append_cycle_break = true;
+            if (consec_error_turns >= 8) hard_suppress_tools = true;
+            if (loop_reason[0] == '\0' || consec_error_turns >= 8) {
+                loop_reason = "error_stagnation";
+                loop_dup_count = consec_error_turns;
+                loop_tool_name = rev_turns[cs - 1].primary_tool;
+            }
+        }
+
+        const bool struggling_streak = (consec_error_turns >= 2 || consec_timeout_turns >= 1);
+        int hard_non_poll_cap = struggling_streak ? 14 : 22;
         if (const char* env_cap = std::getenv("HUATENG_MAX_CONSEC_TOOL_TURNS")) {
             int v = std::atoi(env_cap);
             if (v >= 4 && v <= 60) hard_non_poll_cap = v;
         }
-        const int soft_non_poll_cap = std::max(3, hard_non_poll_cap - 3);
+        const int soft_non_poll_cap = std::max(3, hard_non_poll_cap - 4);
         const int hard_all_cap = hard_non_poll_cap + 4;
         const int soft_all_cap = soft_non_poll_cap + 4;
         if (consec_non_poll_turns >= hard_non_poll_cap || consec_all_tool_turns >= hard_all_cap) {
@@ -918,15 +1061,24 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
         }
     }
 
-    if (hard_suppress_tools && out_force_suppress_tools) {
-        *out_force_suppress_tools = true;
+    // Autonomous Micro-Thinking Loop Pivot: on Stage 1 (PIVOT) in no_think mode, open bounded <=320-tok
+    // <think:opensource> while keeping tools enabled to shatter induction-head copy locks without breaking tasks!
+    const bool activate_pivot_micro_think =
+        (append_cycle_break && !hard_suppress_tools && !enable_thinking && out_guard != nullptr);
+    if (out_guard && append_cycle_break) {
+        out_guard->stage = hard_suppress_tools ? LoopGuardAction::BREAK : LoopGuardAction::PIVOT;
+        out_guard->enable_micro_think = activate_pivot_micro_think;
+        out_guard->force_suppress_tools = hard_suppress_tools;
+        out_guard->reason = loop_reason;
     }
-    if (append_cycle_break && out_force_suppress_tools) {
-        std::printf("[HuaTeng Cross-Turn LoopGuard] mode=%s reason=%s tool=%s dup=%d consec=%d/%d msgs=%zu\n",
-                    hard_suppress_tools ? "HARD_SUPPRESS" : "SOFT_NOTE",
+    if (append_cycle_break && out_guard) {
+        std::printf("[HuaTeng Cross-Turn LoopGuard] mode=%s reason=%s tool=%s dup=%d consec=%d/%d to=%d err=%d mthink=%d msgs=%zu\n",
+                    hard_suppress_tools ? "HARD_BREAK" : "PIVOT",
                     loop_reason,
                     loop_tool_name.empty() ? "(text)" : loop_tool_name.c_str(),
-                    loop_dup_count, consec_non_poll_turns, consec_all_tool_turns, eff_N);
+                    loop_dup_count, consec_non_poll_turns, consec_all_tool_turns,
+                    consec_timeout_turns, consec_error_turns,
+                    activate_pivot_micro_think ? 1 : 0, eff_N);
         std::fflush(stdout);
     }
 
@@ -941,23 +1093,22 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
         } else if (is_turn_cap_reason) {
             loop_break_note =
                 "\n[SYSTEM NOTE: You have already executed " + std::to_string(consec_non_poll_turns) +
-                " consecutive tool calls without replying to the user. If you already have enough information—or if commands are failing/timing out—STOP calling tools and immediately give the user a clear progress update or final answer now.]";
+                " consecutive tool calls without replying to the user. Briefly assess if you already have enough information—if so, reply concisely to the user now; otherwise take one focused next step.]";
         } else if (hard_suppress_tools) {
             loop_break_note =
-                "\n[SYSTEM NOTE: Repeated tool-call loop detected (" +
+                "\n[SYSTEM NOTE: Repeated failure/loop detected (" + std::string(loop_reason) + ", " +
                 (loop_tool_name.empty() ? std::string("same command") : ("tool '" + loop_tool_name + "'")) +
-                " repeated " + std::to_string(loop_dup_count) +
-                " times without progress). Tool calling is paused for this turn. "
+                " x" + std::to_string(loop_dup_count) +
+                "). Tool calling is paused for this turn. "
                 "Directly summarize what you already tried, what you found, and what is blocked in a concise reply to the user.]";
         } else {
             loop_break_note =
-                "\n[SYSTEM NOTE: " +
+                "\n[SYSTEM NOTE: " + std::string(loop_reason) + " detected (" +
                 (loop_tool_name.empty()
-                    ? std::string("The exact same response or tool call sequence")
-                    : ("Tool call '" + loop_tool_name + "' with similar/same parameters")) +
-                " has already repeated " + std::to_string(loop_dup_count) +
-                " times with unchanged results. Do NOT repeat or tweak this same call again. "
-                "Immediately take a genuinely different action or provide your concise final answer to the user based on the information already gathered.]";
+                    ? std::string("recent sequence")
+                    : ("tool '" + loop_tool_name + "'")) +
+                " x" + std::to_string(loop_dup_count) +
+                " without progress). Think briefly (<=100 words) about why the previous attempts did not work, then DO NOT repeat or tweak the same failing command—either pivot to a genuinely different action or reply concisely to the user now.]";
         }
     }
 
@@ -1053,7 +1204,7 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
     }
 
     if (!last_is_assistant) {
-        if (enable_thinking) {
+        if (enable_thinking || activate_pivot_micro_think) {
             out += kStart + "assistant" + kMiddle + kThinkB;
         } else {
             out += kStart + "assistant" + kMiddle + kThinkB + kThinkE;

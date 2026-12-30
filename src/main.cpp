@@ -568,6 +568,7 @@ int main(int argc, char** argv) {
                 int32_t req_unc = -1;
                 bool eff_unc = false;
                 int32_t prompt_toks = 0;
+                huateng::TokenSampler::LoopGuardAction loop_guard_act{};
             };
 
             auto parse_chat_req = [&](const std::string& req_body) -> ParsedChatReq {
@@ -750,13 +751,24 @@ int main(int argc, char** argv) {
                 pr.req_unc = -1;
                 pr.eff_unc = tp4.resolve_uncensor(pr.req_unc);
                 pr.sel = huateng::AdapterManager::parse_model_spec(pr.req_model);
-                bool force_suppress_tools = false;
                 pr.formatted = huateng::TokenSampler::format_hy41_messages(
                     msgs, pr.enable_thinking, tool_defs,
-                    pr.req_sp.loop_guard ? &force_suppress_tools : nullptr);
-                if (force_suppress_tools) {
-                    pr.req_sp.suppress_tool_tags = true;
-                    pr.has_tools = false;
+                    pr.req_sp.loop_guard ? &pr.loop_guard_act : nullptr);
+                if (pr.loop_guard_act.stage != huateng::TokenSampler::LoopGuardAction::NONE) {
+                    // Sampling diversification on Pivot & Break (releases greedy/top_k=1 copy lock!)
+                    pr.req_sp.greedy = false;
+                    pr.req_sp.temperature = std::max(pr.req_sp.temperature, 0.75f);
+                    pr.req_sp.top_p = std::max(pr.req_sp.top_p, 0.95f);
+                    pr.req_sp.top_k = 256;
+                    if (pr.loop_guard_act.enable_micro_think) {
+                        pr.enable_thinking = true;
+                        pr.req_sp.enable_thinking = true;
+                        pr.req_sp.max_thinking_tokens = 320;
+                    }
+                    if (pr.loop_guard_act.force_suppress_tools) {
+                        pr.req_sp.suppress_tool_tags = true;
+                        pr.has_tools = false;
+                    }
                 }
                 // Encode ONCE via exact Text-Prefix Token Reuse Cache (skips 99.5% BPE on multi-turn 10K-1M prompts!),
                 // enforce exact >1M HTTP 400 rejection BEFORE SSE headers, and forward pre_encoded_ids into engine!
@@ -1129,6 +1141,24 @@ int main(int argc, char** argv) {
                 total_completion_tokens.fetch_add(static_cast<uint64_t>(std::max(0, exact_comp)), std::memory_order_relaxed);
                 const char* fin_reason = has_parsed_calls ? "tool_calls"
                                        : ((outcome.hit_loop || (outcome.hit_length && !hit_stop_seq)) ? "length" : "stop");
+                {
+                    std::string tc_names;
+                    for (size_t k = 0; k < parsed_calls.size() && k < 4; ++k) {
+                        if (k > 0) tc_names += ",";
+                        tc_names += parsed_calls[k].name;
+                    }
+                    const char* lg_stage =
+                        (pr.loop_guard_act.stage == huateng::TokenSampler::LoopGuardAction::BREAK) ? "break"
+                      : ((pr.loop_guard_act.stage == huateng::TokenSampler::LoopGuardAction::PIVOT) ? "pivot" : "none");
+                    std::printf("[HuaTeng Req] stream=1 fin=%s out_ch=%zu rsn_ch=%zu tc=%zu(%s) lg=%s%s%s\n",
+                                fin_reason,
+                                has_parsed_calls ? clean_content.size() : content_str.size(),
+                                reasoning_str.size(), parsed_calls.size(), tc_names.c_str(),
+                                lg_stage,
+                                pr.loop_guard_act.reason[0] ? ":" : "",
+                                pr.loop_guard_act.reason);
+                    std::fflush(stdout);
+                }
                 std::ostringstream fin;
                 fin << "data: {\"id\":\"" << req_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
                     << created_ts << ",\"model\":\"" << esc_model
@@ -1258,6 +1288,22 @@ int main(int argc, char** argv) {
                         reasoning_str, content_str, parsed_calls, stopped);
                     const char* fin_reason = has_parsed_calls ? "tool_calls"
                                            : ((outcome.hit_loop || (outcome.hit_length && !stopped)) ? "length" : "stop");
+                    {
+                        std::string tc_names;
+                        for (size_t k = 0; k < parsed_calls.size() && k < 4; ++k) {
+                            if (k > 0) tc_names += ",";
+                            tc_names += parsed_calls[k].name;
+                        }
+                        const char* lg_stage =
+                            (pr.loop_guard_act.stage == huateng::TokenSampler::LoopGuardAction::BREAK) ? "break"
+                          : ((pr.loop_guard_act.stage == huateng::TokenSampler::LoopGuardAction::PIVOT) ? "pivot" : "none");
+                        std::printf("[HuaTeng Req] stream=0 fin=%s out_ch=%zu rsn_ch=%zu tc=%zu(%s) lg=%s%s%s\n",
+                                    fin_reason, content_str.size(), reasoning_str.size(),
+                                    parsed_calls.size(), tc_names.c_str(), lg_stage,
+                                    pr.loop_guard_act.reason[0] ? ":" : "",
+                                    pr.loop_guard_act.reason);
+                        std::fflush(stdout);
+                    }
                     int64_t created_ts = static_cast<int64_t>(
                         std::chrono::duration_cast<std::chrono::seconds>(
                             std::chrono::system_clock::now().time_since_epoch()).count());

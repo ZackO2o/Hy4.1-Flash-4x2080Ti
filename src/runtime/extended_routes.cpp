@@ -371,12 +371,23 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
 
             const int32_t req_unc = -1;
             auto sel = AdapterManager::parse_model_spec(req_model);
-            bool force_suppress_tools = false;
+            TokenSampler::LoopGuardAction lg_act{};
             std::string formatted = TokenSampler::format_hy41_messages(
-                msgs, enable_think, tool_defs, rsp.loop_guard ? &force_suppress_tools : nullptr);
-            if (force_suppress_tools) {
-                rsp.suppress_tool_tags = true;
-                tool_defs.clear();
+                msgs, enable_think, tool_defs, rsp.loop_guard ? &lg_act : nullptr);
+            if (lg_act.stage != TokenSampler::LoopGuardAction::NONE) {
+                rsp.greedy = false;
+                rsp.temperature = std::max(rsp.temperature, 0.75f);
+                rsp.top_p = std::max(rsp.top_p, 0.95f);
+                rsp.top_k = 256;
+                if (lg_act.enable_micro_think) {
+                    enable_think = true;
+                    rsp.enable_thinking = true;
+                    rsp.max_thinking_tokens = 320;
+                }
+                if (lg_act.force_suppress_tools) {
+                    rsp.suppress_tool_tags = true;
+                    tool_defs.clear();
+                }
             }
             const bool want_stream = top_json_bool(body, "stream", false);
 
@@ -604,12 +615,23 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
 
             const int32_t req_unc = -1;
             auto sel = AdapterManager::parse_model_spec(req_model);
-            bool force_suppress_tools = false;
+            TokenSampler::LoopGuardAction lg_act{};
             std::string formatted = TokenSampler::format_hy41_messages(
-                msgs, resp_enable_think, resp_tool_defs, rsp.loop_guard ? &force_suppress_tools : nullptr);
-            if (force_suppress_tools) {
-                rsp.suppress_tool_tags = true;
-                resp_tool_defs.clear();
+                msgs, resp_enable_think, resp_tool_defs, rsp.loop_guard ? &lg_act : nullptr);
+            if (lg_act.stage != TokenSampler::LoopGuardAction::NONE) {
+                rsp.greedy = false;
+                rsp.temperature = std::max(rsp.temperature, 0.75f);
+                rsp.top_p = std::max(rsp.top_p, 0.95f);
+                rsp.top_k = 256;
+                if (lg_act.enable_micro_think) {
+                    resp_enable_think = true;
+                    rsp.enable_thinking = true;
+                    rsp.max_thinking_tokens = 320;
+                }
+                if (lg_act.force_suppress_tools) {
+                    rsp.suppress_tool_tags = true;
+                    resp_tool_defs.clear();
+                }
             }
             std::string reply;
             double tps = 0.0;
