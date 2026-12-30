@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <numeric>
 
 namespace huateng {
@@ -513,8 +514,11 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
     //     setting *out_force_suppress_tools = true so the model immediately replies to the user).
     bool append_cycle_break = false;
     bool hard_suppress_tools = false;
+    bool is_turn_cap_reason = false;
     std::string loop_tool_name;
     int loop_dup_count = 0;
+    int consec_non_poll_turns = 0;
+    int consec_all_tool_turns = 0;
     const char* loop_reason = "";
     if (eff_N >= 6 && messages[eff_N - 1].role != "assistant") {
         auto fnv1a_str = [](const std::string& s) -> uint64_t {
@@ -602,10 +606,62 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
             return "EMPTY";
         };
 
+        // Build sorted unique 4-byte FNV-1a shingles of non-metadata tool args (for fuzzy tweaked-command detection)
+        auto make_cmd_shingles = [&](const ChatMessage& m) -> std::vector<uint32_t> {
+            std::string body;
+            for (const auto& tc : m.tool_calls) {
+                std::vector<std::pair<std::string, std::string>> kvs;
+                parse_json_obj_kv(tc.arguments_json, kvs);
+                if (!kvs.empty()) {
+                    std::sort(kvs.begin(), kvs.end());
+                    for (const auto& kv : kvs) {
+                        if (kv.first == "description" || kv.first == "timeout" ||
+                            kv.first == "timeoutMs" || kv.first == "timeout_ms" || kv.first == "workdir") {
+                            continue;
+                        }
+                        body += kv.first;
+                        body.push_back('=');
+                        body += kv.second;
+                        body.push_back('\n');
+                    }
+                } else {
+                    body += tc.arguments_json;
+                }
+            }
+            body = normalize_dynamic_ids(body);
+            // Only fuzzy-match substantial commands (>=48 bytes) so short distinct checks never false-trigger
+            if (body.size() < 48) return {};
+            std::vector<uint32_t> sh;
+            sh.reserve(body.size() - 3);
+            for (size_t i = 0; i + 4 <= body.size(); ++i) {
+                uint32_t h = 2166136261u;
+                for (size_t k = 0; k < 4; ++k) {
+                    h ^= static_cast<unsigned char>(body[i + k]);
+                    h *= 16777619u;
+                }
+                sh.push_back(h);
+            }
+            std::sort(sh.begin(), sh.end());
+            sh.erase(std::unique(sh.begin(), sh.end()), sh.end());
+            return sh;
+        };
+        auto shingle_jaccard = [](const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) -> float {
+            if (a.empty() || b.empty()) return 0.0f;
+            size_t i = 0, j = 0, inter = 0;
+            while (i < a.size() && j < b.size()) {
+                if (a[i] == b[j]) { ++inter; ++i; ++j; }
+                else if (a[i] < b[j]) ++i;
+                else ++j;
+            }
+            const size_t uni = a.size() + b.size() - inter;
+            return uni > 0 ? static_cast<float>(inter) / static_cast<float>(uni) : 0.0f;
+        };
+
         struct AsstTurnInfo {
             std::string sig;
             std::string norm_sig;
             std::string primary_tool;
+            std::vector<uint32_t> cmd_shingles;
             bool is_tool_call = false;
             bool pure_polling = false;
             uint64_t resp_hash = 0;
@@ -615,9 +671,9 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
             uint64_t user_hash = 0;
         };
         std::vector<AsstTurnInfo> rev_turns;
-        rev_turns.reserve(20);
+        rev_turns.reserve(28);
         size_t cur_end = eff_N;
-        for (size_t i = eff_N; i > 0 && rev_turns.size() < 20; --i) {
+        for (size_t i = eff_N; i > 0 && rev_turns.size() < 28; --i) {
             const size_t idx = i - 1;
             if (messages[idx].role != "assistant") continue;
             AsstTurnInfo ti;
@@ -630,6 +686,7 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
                 for (const auto& tc : messages[idx].tool_calls) {
                     if (!is_polling_tool(tc.name)) { ti.pure_polling = false; break; }
                 }
+                if (!ti.pure_polling) ti.cmd_shingles = make_cmd_shingles(messages[idx]);
             }
             uint64_t rh = 14695981039346656037ULL;
             uint64_t nrh = 14695981039346656037ULL;
@@ -767,23 +824,103 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
                 }
             }
         }
+
+        // 3. Near-duplicate / slightly-tweaked tool-call spiral (e.g. changing tail -40 -> -60, IP, or description)
+        if (cs >= 3 && !hard_suppress_tools) {
+            const size_t win_beg = (cs > 14) ? (cs - 14) : 0;
+            const size_t probe_beg = (cs > 2) ? (cs - 2) : 0;
+            int best_ndup = 0;
+            std::string best_ntool;
+            for (size_t pi = cs; pi > probe_beg; --pi) {
+                const auto& cur = rev_turns[pi - 1];
+                if (!cur.is_tool_call || cur.pure_polling || cur.cmd_shingles.empty()) continue;
+                int ndup = 0;
+                for (size_t j = win_beg; j < cs; ++j) {
+                    const auto& o = rev_turns[j];
+                    if (!o.is_tool_call || o.pure_polling || o.primary_tool != cur.primary_tool) continue;
+                    if (o.sig == cur.sig || shingle_jaccard(cur.cmd_shingles, o.cmd_shingles) >= 0.70f) {
+                        ++ndup;
+                    }
+                }
+                if (ndup >= 3 && ndup > best_ndup) {
+                    best_ndup = ndup;
+                    best_ntool = cur.primary_tool;
+                }
+            }
+            if (best_ndup >= 3) {
+                append_cycle_break = true;
+                if (best_ndup > loop_dup_count) {
+                    loop_dup_count = best_ndup;
+                    loop_tool_name = best_ntool;
+                    loop_reason = "near_dup_tool_stall";
+                }
+                if (best_ndup >= 4) {
+                    hard_suppress_tools = true;
+                }
+            }
+        }
+
+        // 4. Consecutive autonomous tool-turn checkpoint & hard cap (prevents 10-minute silent 50-turn spirals!)
+        //    Counts consecutive tool_call assistant turns since last plain-text reply or real human user turn.
+        //    Override hard non-polling cap via HUATENG_MAX_CONSEC_TOOL_TURNS (default 14, total cap 18).
+        for (size_t k = cs; k > 0; --k) {
+            const auto& t = rev_turns[k - 1];
+            if (!t.is_tool_call) break;
+            ++consec_all_tool_turns;
+            if (!t.pure_polling) ++consec_non_poll_turns;
+        }
+        int hard_non_poll_cap = 14;
+        if (const char* env_cap = std::getenv("HUATENG_MAX_CONSEC_TOOL_TURNS")) {
+            int v = std::atoi(env_cap);
+            if (v >= 4 && v <= 60) hard_non_poll_cap = v;
+        }
+        const int soft_non_poll_cap = std::max(3, hard_non_poll_cap - 3);
+        const int hard_all_cap = hard_non_poll_cap + 4;
+        const int soft_all_cap = soft_non_poll_cap + 4;
+        if (consec_non_poll_turns >= hard_non_poll_cap || consec_all_tool_turns >= hard_all_cap) {
+            append_cycle_break = true;
+            hard_suppress_tools = true;
+            if (loop_reason[0] == '\0') {
+                loop_reason = "tool_turn_cap";
+                is_turn_cap_reason = true;
+                loop_dup_count = consec_non_poll_turns;
+                loop_tool_name = rev_turns[cs - 1].primary_tool;
+            }
+        } else if (!append_cycle_break &&
+                   (consec_non_poll_turns >= soft_non_poll_cap || consec_all_tool_turns >= soft_all_cap)) {
+            append_cycle_break = true;
+            loop_reason = "tool_turn_checkpoint";
+            is_turn_cap_reason = true;
+            loop_dup_count = consec_non_poll_turns;
+            loop_tool_name = rev_turns[cs - 1].primary_tool;
+        }
     }
 
     if (hard_suppress_tools && out_force_suppress_tools) {
         *out_force_suppress_tools = true;
     }
     if (append_cycle_break && out_force_suppress_tools) {
-        std::printf("[HuaTeng Cross-Turn LoopGuard] mode=%s reason=%s tool=%s dup=%d msgs=%zu\n",
+        std::printf("[HuaTeng Cross-Turn LoopGuard] mode=%s reason=%s tool=%s dup=%d consec=%d/%d msgs=%zu\n",
                     hard_suppress_tools ? "HARD_SUPPRESS" : "SOFT_NOTE",
                     loop_reason,
                     loop_tool_name.empty() ? "(text)" : loop_tool_name.c_str(),
-                    loop_dup_count, eff_N);
+                    loop_dup_count, consec_non_poll_turns, consec_all_tool_turns, eff_N);
         std::fflush(stdout);
     }
 
     std::string loop_break_note;
     if (append_cycle_break) {
-        if (hard_suppress_tools) {
+        if (is_turn_cap_reason && hard_suppress_tools) {
+            loop_break_note =
+                "\n[SYSTEM NOTE: You have already executed " + std::to_string(consec_non_poll_turns) +
+                " consecutive tool calls (" + std::to_string(consec_all_tool_turns) +
+                " turns) without replying to the user. Tool calling is paused for this turn so the user is not left waiting. "
+                "Immediately write a clear, concise status report / final answer summarizing what you checked, what you found, any blockers, and suggested next steps.]";
+        } else if (is_turn_cap_reason) {
+            loop_break_note =
+                "\n[SYSTEM NOTE: You have already executed " + std::to_string(consec_non_poll_turns) +
+                " consecutive tool calls without replying to the user. If you already have enough information—or if commands are failing/timing out—STOP calling tools and immediately give the user a clear progress update or final answer now.]";
+        } else if (hard_suppress_tools) {
             loop_break_note =
                 "\n[SYSTEM NOTE: Repeated tool-call loop detected (" +
                 (loop_tool_name.empty() ? std::string("same command") : ("tool '" + loop_tool_name + "'")) +
@@ -795,9 +932,9 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
                 "\n[SYSTEM NOTE: " +
                 (loop_tool_name.empty()
                     ? std::string("The exact same response or tool call sequence")
-                    : ("Tool call '" + loop_tool_name + "' with the same parameters")) +
+                    : ("Tool call '" + loop_tool_name + "' with similar/same parameters")) +
                 " has already repeated " + std::to_string(loop_dup_count) +
-                " times with unchanged results. Do NOT repeat this call again. "
+                " times with unchanged results. Do NOT repeat or tweak this same call again. "
                 "Immediately take a genuinely different action or provide your concise final answer to the user based on the information already gathered.]";
         }
     }
