@@ -117,6 +117,41 @@ WeightLoader::~WeightLoader() {
     files_.clear();
 }
 
+size_t WeightLoader::release_unused_shards(const std::vector<int32_t>& keep_shard_indices) {
+    std::vector<uint8_t> keep(files_.size(), 0);
+    for (int32_t idx : keep_shard_indices) {
+        if (idx >= 0 && static_cast<size_t>(idx) < keep.size()) keep[static_cast<size_t>(idx)] = 1;
+    }
+    size_t released = 0;
+    for (size_t i = 0; i < files_.size(); ++i) {
+        if (keep[i]) continue;
+        auto& f = files_[i];
+        if (f.base && f.base != MAP_FAILED) {
+            (void)madvise(f.base, f.size, MADV_DONTNEED);
+            munmap(f.base, f.size);
+            f.base = nullptr;
+        }
+        if (f.fd >= 0) {
+            (void)posix_fadvise(f.fd, 0, 0, POSIX_FADV_DONTNEED);
+            close(f.fd);
+            f.fd = -1;
+        }
+        released += f.size;
+        f.size = 0;
+    }
+    for (auto it = tensors_.begin(); it != tensors_.end(); ) {
+        const int32_t si = it->second.shard_idx;
+        if (si >= 0 && static_cast<size_t>(si) < keep.size() && !keep[static_cast<size_t>(si)]) {
+            it = tensors_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (released <= total_bytes_) total_bytes_ -= released;
+    else total_bytes_ = 0;
+    return released;
+}
+
 Status WeightLoader::open_safetensors_file(const std::string& file_path) {
     return map_and_parse_safetensors(file_path);
 }

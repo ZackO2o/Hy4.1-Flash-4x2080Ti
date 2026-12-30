@@ -10,6 +10,9 @@
 #include <cstring>
 #include <sys/mman.h>
 #include <thread>
+#ifdef HUATENG_HAS_NUMA
+#include <numa.h>
+#endif
 #if defined(__AVX512F__) && defined(__AVX512BW__)
 #include <immintrin.h>
 #endif
@@ -241,6 +244,8 @@ Status Hy41Tp4Runner::load_engram_tp4(TieredMemoryManager& mem) {
     };
 
     // 1. Bind all 4 zero-copy mmap host tables + LUT + per-head RMSNorm weights (0 B VRAM!)
+    std::vector<int32_t> keep_engram_shards;
+    keep_engram_shards.reserve(4);
     for (int ei = 0; ei < 4; ++ei) {
         const int32_t l = kEngramLayerIdx[ei];
         const std::string p = "model.layers." + std::to_string(l) + ".engram_layer.";
@@ -254,6 +259,7 @@ Status Hy41Tp4Runner::load_engram_tp4(TieredMemoryManager& mem) {
         eh.layer_id_1based = kEngramLayerId1[ei];
         eh.emb_bf16 = static_cast<const uint16_t*>(mt_emb->host_ptr);
         eh.total_rows = (mt_emb->shape.size() >= 1) ? mt_emb->shape[0] : 0;
+        if (mt_emb->shard_idx >= 0) keep_engram_shards.push_back(mt_emb->shard_idx);
 
         // Advise kernel for random 192B lookups so page cache doesn't waste readahead bandwidth
         const uintptr_t addr = reinterpret_cast<uintptr_t>(mt_emb->host_ptr);
@@ -378,8 +384,9 @@ Status Hy41Tp4Runner::load_engram_tp4(TieredMemoryManager& mem) {
     }
 
     engram_loaded_ = true;
-    std::printf("[HuaTeng Engram] Loaded 4-Layer 63.5B Engram (118.2 GiB mmap DDR4 + ~38.0 MiB/GPU Replicated-Value TP=4, 0 main_sig AR, fp8_rt=%d)!\n",
-                engram_fp8_rt_ ? 1 : 0);
+    const size_t freed_non_engram = loader_.release_unused_shards(keep_engram_shards);
+    std::printf("[HuaTeng Engram] Loaded 4-Layer 63.5B Engram (118.2 GiB mmap DDR4 + ~38.0 MiB/GPU Replicated-Value TP=4, 0 main_sig AR, fp8_rt=%d | reclaimed %.2f GiB dead GPU-shard page cache)!\n",
+                engram_fp8_rt_ ? 1 : 0, static_cast<double>(freed_non_engram) / (1024.0 * 1024.0 * 1024.0));
 
     // Background async DDR4 Page-Cache prewarm (eliminates cold NVMe page faults forever!)
     const char* no_pw = std::getenv("HUATENG_NO_ENGRAM_PREWARM");
@@ -430,6 +437,13 @@ Status Hy41Tp4Runner::load_engram_tp4(TieredMemoryManager& mem) {
             std::array<std::thread, 4> pw_ths;
             for (int ei = 0; ei < 4; ++ei) {
                 pw_ths[ei] = std::thread([this, ei, &sink]() {
+#ifdef HUATENG_HAS_NUMA
+                    // Pin Engram layers 0,2 -> NUMA Node 0 and 1,3 -> NUMA Node 1 (50/50 12-channel DDR4 symmetry!)
+                    if (numa_available() >= 0 && numa_num_configured_nodes() >= 2) {
+                        numa_run_on_node(ei & 1);
+                        numa_set_localalloc();
+                    }
+#endif
                     constexpr size_t kChunk = 16ULL * 1024ULL * 1024ULL;
                     const uint8_t* base = reinterpret_cast<const uint8_t*>(engram_host_[ei].emb_bf16);
                     const size_t total_b = static_cast<size_t>(engram_host_[ei].total_rows) * 96ULL * 2ULL;

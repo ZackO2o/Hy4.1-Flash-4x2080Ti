@@ -41,6 +41,10 @@ public:
     size_t num_tensors() const { return tensors_.size(); }
     size_t total_mapped_bytes() const { return total_bytes_; }
 
+    // Unmaps and drops Linux Page Cache (MADV_DONTNEED + POSIX_FADV_DONTNEED) for all shards
+    // not listed in `keep_shard_indices` (e.g. frees ~82.6 GiB of GPU-uploaded weight cache on 192 GB hosts!).
+    size_t release_unused_shards(const std::vector<int32_t>& keep_shard_indices);
+
     // Copies and converts an INT4_G128 tensor [N, K/8] uint32 from contiguous safetensors
     // packing into HuaTeng lane-strided layout on the fly (zero external dependency!)
     static void repack_int4_g128_lane_strided(
