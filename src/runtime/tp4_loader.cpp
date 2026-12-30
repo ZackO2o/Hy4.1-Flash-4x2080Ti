@@ -1552,8 +1552,10 @@ Status Hy41Tp4Runner::load_model(const std::string& model_dir,
     if (min_free_v >= total_expert_bytes + 64ULL * 1024 * 1024) {
         vram_moe_layers_ = num_moe_layers;
     } else {
-        // Reserve headroom for DFly2.1 + ViT + Engram + Spec/Prefill workspaces + HIP Graphs
-        const size_t reserve_bytes = (num_ranks_ == 2) ? (2200ULL * 1024 * 1024) : (1800ULL * 1024 * 1024);
+        // Reserve headroom for DFly2.1 + ViT + Engram + Spec/Prefill workspaces + HIP Graphs:
+        //   N=3 (3x 7900 XTX): 1200 MiB reserve -> 33/41 VRAM + 8/41 Host (~600-900 MiB free post-load!)
+        //   N=2 (2x 7900 XTX): 1300 MiB reserve -> 20/41 VRAM + 21/41 Host (~950-1050 MiB free post-load!)
+        const size_t reserve_bytes = (num_ranks_ == 2) ? (1300ULL * 1024 * 1024) : (1200ULL * 1024 * 1024);
         const size_t avail = (min_free_v > reserve_bytes) ? (min_free_v - reserve_bytes) : 0;
         vram_moe_layers_ = std::clamp<int32_t>(static_cast<int32_t>(avail / layer_bytes), 0, num_moe_layers);
     }

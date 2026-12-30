@@ -3045,9 +3045,15 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                     const size_t keep = std::min<size_t>(draft_tokens.size(), 4);
                     mem_sib.assign(draft_tokens.begin(), draft_tokens.begin() + keep);
                 }
-                const int32_t max_tree_nodes = std::min<int32_t>(7, std::max<int32_t>(2, remaining + 1));
+                // On heavy host-overflow tiers (e.g., 2-GPU 20/41 VRAM + 21/41 DDR4), large M=7 verify trees
+                // amplify PCIe expert fan-out; cap cold DFly2.1 tree to M<=3 (while keeping SpecMem K<=9!).
+                const int32_t tier_tree_cap = (vram_moe_layers_ <= 24) ? 3 : 7;
+                const int32_t max_tree_nodes = std::min<int32_t>(tier_tree_cap, std::max<int32_t>(2, remaining + 1));
                 propose_dfly_tree_tp4(next_tok, pos, max_tree_nodes, dfly_fuse_mode_, dfly_draft_temp,
                                       eff_sp.seed, mem_sib, tree);
+                if (vram_moe_layers_ <= 24 && tree.toks.size() > 1 && tree.root_p0 < 0.62f && mem_sib.empty()) {
+                    tree.toks.resize(1); // Skip low-conf verify on 2-GPU host-tier -> instant M=1 fast path!
+                }
                 // Post-DFly2.1 Tail-Chaining (0 extra GPU draft cost, < 3 us CPU, TVD=0 lossless!):
                 // Only fire when root confidence is genuinely high (>= 0.78, e.g. Code/Refactor/JSON)
                 // and snap extended tree size strictly to clean pre-captured bucket M=10 (zero graph thrash!).

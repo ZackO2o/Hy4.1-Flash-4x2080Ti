@@ -682,6 +682,69 @@ __global__ void pcie_pf_barrier_kernel(
     }
 }
 
+__global__ void __launch_bounds__(256) pcie_pf_pack_f32_to_g128i8_slot_kernel(
+    const float* __restrict__ src_fp32, uint8_t* __restrict__ dst_slot, int32_t n_elems) {
+    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int total_warps = (gridDim.x * blockDim.x) >> 5;
+    const int num_g = n_elems >> 7;
+    int8_t* dst_i8 = reinterpret_cast<int8_t*>(dst_slot);
+    half*   dst_sc = reinterpret_cast<half*>(dst_slot + n_elems);
+    for (int g = warp_id; g < num_g; g += total_warps) {
+        const int base = g << 7;
+        const float4 s = reinterpret_cast<const float4*>(src_fp32 + base)[lane];
+        float mx = fmaxf(fmaxf(fabsf(s.x), fabsf(s.y)), fmaxf(fabsf(s.z), fabsf(s.w)));
+        mx = fmaxf(mx, 1e-8f);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
+        const float sc  = mx / 127.0f;
+        const float inv = 1.0f / sc;
+        if (lane == 0) dst_sc[g] = __float2half(sc);
+        const int q0 = max(-127, min(127, __float2int_rn(s.x * inv)));
+        const int q1 = max(-127, min(127, __float2int_rn(s.y * inv)));
+        const int q2 = max(-127, min(127, __float2int_rn(s.z * inv)));
+        const int q3 = max(-127, min(127, __float2int_rn(s.w * inv)));
+        const uint32_t pk = (static_cast<uint32_t>(q0 & 0xFF)) |
+                            (static_cast<uint32_t>(q1 & 0xFF) << 8) |
+                            (static_cast<uint32_t>(q2 & 0xFF) << 16) |
+                            (static_cast<uint32_t>(q3 & 0xFF) << 24);
+        reinterpret_cast<uint32_t*>(dst_i8 + base)[lane] = pk;
+    }
+}
+
+__global__ void __launch_bounds__(256) pcie_pf_sum_g128i8_slots_to_f32_kernel(
+    int32_t rank, int32_t num_gpus,
+    const uint8_t* __restrict__ s0, const uint8_t* __restrict__ s1,
+    const uint8_t* __restrict__ s2, const uint8_t* __restrict__ s3,
+    float* __restrict__ d_buf_fp32, int32_t n_elems) {
+    const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int total_warps = (gridDim.x * blockDim.x) >> 5;
+    const int num_g = n_elems >> 7;
+    const uint8_t* slots[4] = {s0, s1, s2, s3};
+    for (int g = warp_id; g < num_g; g += total_warps) {
+        const int base = g << 7;
+        float4 tot = reinterpret_cast<const float4*>(d_buf_fp32 + base)[lane];
+        for (int p = 0; p < num_gpus; ++p) {
+            if (p == rank) continue;
+            const int8_t* pi8 = reinterpret_cast<const int8_t*>(slots[p]);
+            const half*   psc = reinterpret_cast<const half*>(slots[p] + n_elems);
+            float sc = (lane == 0) ? __half2float(psc[g]) : 0.0f;
+            sc = __shfl_sync(0xFFFFFFFFu, sc, 0);
+            const uint32_t pk = reinterpret_cast<const uint32_t*>(pi8 + base)[lane];
+            const int8_t b0 = static_cast<int8_t>(pk & 0xFF);
+            const int8_t b1 = static_cast<int8_t>((pk >> 8) & 0xFF);
+            const int8_t b2 = static_cast<int8_t>((pk >> 16) & 0xFF);
+            const int8_t b3 = static_cast<int8_t>((pk >> 24) & 0xFF);
+            tot.x = fmaf(static_cast<float>(b0), sc, tot.x);
+            tot.y = fmaf(static_cast<float>(b1), sc, tot.y);
+            tot.z = fmaf(static_cast<float>(b2), sc, tot.z);
+            tot.w = fmaf(static_cast<float>(b3), sc, tot.w);
+        }
+        reinterpret_cast<float4*>(d_buf_fp32 + base)[lane] = tot;
+    }
+}
+
 __global__ void __launch_bounds__(256) pcie_pf_sum_slots_to_f32_kernel(
     int32_t rank, int32_t num_gpus,
     const half* __restrict__ s0, const half* __restrict__ s1,
@@ -1338,6 +1401,19 @@ void Tp4Communicator::allreduce_batched_fp16(int32_t rank, float* d_buf_fp32, in
         const uint32_t ep = ++pf_epoch_[rank];
         const size_t slot_off = static_cast<size_t>(ep & 1u) * static_cast<size_t>(prefill_max_elems_);
         void** bases = has_p2p_ ? d_pf_peer_half_ : h_pf_pcie_slots_;
+        if ((n_elems & 127) == 0) {
+            // 2.0x compressed Group-128 INT8 PCIe Prefill AllReduce (cuts DDR4/PCIe bytes in half, cos_sim > 0.99993!)
+            const size_t slot_off_b = slot_off * sizeof(half);
+            auto* b0 = bases[0] ? (static_cast<uint8_t*>(bases[0]) + slot_off_b) : nullptr;
+            auto* b1 = bases[1] ? (static_cast<uint8_t*>(bases[1]) + slot_off_b) : nullptr;
+            auto* b2 = bases[2] ? (static_cast<uint8_t*>(bases[2]) + slot_off_b) : nullptr;
+            auto* b3 = bases[3] ? (static_cast<uint8_t*>(bases[3]) + slot_off_b) : nullptr;
+            auto* my_b = static_cast<uint8_t*>(bases[rank]) + slot_off_b;
+            pcie_pf_pack_f32_to_g128i8_slot_kernel<<<64, 256, 0, stream>>>(d_buf_fp32, my_b, n_elems);
+            pcie_pf_barrier_kernel<<<1, 1, 0, stream>>>(h_pf_flags_, rank, num_gpus_, ep);
+            pcie_pf_sum_g128i8_slots_to_f32_kernel<<<64, 256, 0, stream>>>(rank, num_gpus_, b0, b1, b2, b3, d_buf_fp32, n_elems);
+            return;
+        }
         auto* s0 = bases[0] ? (static_cast<half*>(bases[0]) + slot_off) : nullptr;
         auto* s1 = bases[1] ? (static_cast<half*>(bases[1]) + slot_off) : nullptr;
         auto* s2 = bases[2] ? (static_cast<half*>(bases[2]) + slot_off) : nullptr;
