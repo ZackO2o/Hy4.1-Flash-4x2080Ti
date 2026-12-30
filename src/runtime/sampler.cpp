@@ -574,6 +574,13 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
                    lo.find("wait") != std::string::npos ||
                    lo == "sleep";
         };
+        auto is_user_reply_tool = [](const std::string& name) -> bool {
+            std::string lo;
+            lo.reserve(name.size());
+            for (unsigned char c : name) lo.push_back(static_cast<char>(std::tolower(c)));
+            return lo == "ask_user" || lo == "ask_back" || lo == "answer_work" ||
+                   lo == "reply_user" || lo == "final_answer";
+        };
         auto make_asst_sig = [&](const ChatMessage& m) -> std::string {
             if (!m.tool_calls.empty()) {
                 std::string sig = "TC:";
@@ -664,12 +671,17 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
             std::vector<uint32_t> cmd_shingles;
             bool is_tool_call = false;
             bool pure_polling = false;
+            bool is_user_reply = false;
             uint64_t resp_hash = 0;
             uint64_t norm_resp_hash = 0;
             bool has_tool_resp = false;
             bool has_non_reminder_user = false;
             uint64_t user_hash = 0;
         };
+        // If the trailing message itself is a genuine (non-reminder) human user turn, do NOT carry over
+        // tool-call loops or consecutive tool-turn counts from the previous task!
+        const bool trailing_human_user =
+            (messages[eff_N - 1].role == "user" && !is_reminder_user(messages[eff_N - 1].content));
         std::vector<AsstTurnInfo> rev_turns;
         rev_turns.reserve(28);
         size_t cur_end = eff_N;
@@ -684,9 +696,10 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
                 ti.primary_tool = messages[idx].tool_calls[0].name;
                 ti.pure_polling = true;
                 for (const auto& tc : messages[idx].tool_calls) {
-                    if (!is_polling_tool(tc.name)) { ti.pure_polling = false; break; }
+                    if (!is_polling_tool(tc.name)) ti.pure_polling = false;
+                    if (is_user_reply_tool(tc.name)) ti.is_user_reply = true;
                 }
-                if (!ti.pure_polling) ti.cmd_shingles = make_cmd_shingles(messages[idx]);
+                if (!ti.pure_polling && !ti.is_user_reply) ti.cmd_shingles = make_cmd_shingles(messages[idx]);
             }
             uint64_t rh = 14695981039346656037ULL;
             uint64_t nrh = 14695981039346656037ULL;
@@ -707,13 +720,20 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
             ti.resp_hash = rh;
             ti.norm_resp_hash = nrh;
             ti.user_hash = uh;
-            // Stop walking past a genuine distinct human user turn (non-tool, non-reminder, different text)!
-            if (!rev_turns.empty() && !ti.has_tool_resp && ti.has_non_reminder_user &&
-                ti.user_hash != rev_turns.back().user_hash) {
-                break;
+            // Stop walking past any genuine human user turn OR user-facing reply tool (ask_user/answer_work)!
+            if (!rev_turns.empty()) {
+                if (ti.is_user_reply) break;
+                if (ti.has_non_reminder_user && (ti.has_tool_resp || ti.user_hash != rev_turns.back().user_hash)) {
+                    break;
+                }
             }
             rev_turns.push_back(std::move(ti));
             cur_end = idx;
+            // If this very latest turn already ended with a human user turn or ask_user/answer_work,
+            // don't pull older tool turns from before that human interaction!
+            if (rev_turns.size() == 1 && (rev_turns[0].is_user_reply || (trailing_human_user && rev_turns[0].is_tool_call))) {
+                break;
+            }
         }
         std::reverse(rev_turns.begin(), rev_turns.end());
         const size_t cs = rev_turns.size();
@@ -861,13 +881,15 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
         }
 
         // 4. Consecutive autonomous tool-turn checkpoint & hard cap (prevents 10-minute silent 50-turn spirals!)
-        //    Counts consecutive tool_call assistant turns since last plain-text reply or real human user turn.
+        //    Counts consecutive silent tool_call assistant turns since last plain-text reply, ask_user, or human turn.
         //    Override hard non-polling cap via HUATENG_MAX_CONSEC_TOOL_TURNS (default 14, total cap 18).
-        for (size_t k = cs; k > 0; --k) {
-            const auto& t = rev_turns[k - 1];
-            if (!t.is_tool_call) break;
-            ++consec_all_tool_turns;
-            if (!t.pure_polling) ++consec_non_poll_turns;
+        if (!trailing_human_user) {
+            for (size_t k = cs; k > 0; --k) {
+                const auto& t = rev_turns[k - 1];
+                if (!t.is_tool_call || t.is_user_reply) break;
+                ++consec_all_tool_turns;
+                if (!t.pure_polling) ++consec_non_poll_turns;
+            }
         }
         int hard_non_poll_cap = 14;
         if (const char* env_cap = std::getenv("HUATENG_MAX_CONSEC_TOOL_TURNS")) {
