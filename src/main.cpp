@@ -750,7 +750,14 @@ int main(int argc, char** argv) {
                 pr.req_unc = -1;
                 pr.eff_unc = tp4.resolve_uncensor(pr.req_unc);
                 pr.sel = huateng::AdapterManager::parse_model_spec(pr.req_model);
-                pr.formatted = huateng::TokenSampler::format_hy41_messages(msgs, pr.enable_thinking, tool_defs);
+                bool force_suppress_tools = false;
+                pr.formatted = huateng::TokenSampler::format_hy41_messages(
+                    msgs, pr.enable_thinking, tool_defs,
+                    pr.req_sp.loop_guard ? &force_suppress_tools : nullptr);
+                if (force_suppress_tools) {
+                    pr.req_sp.suppress_tool_tags = true;
+                    pr.has_tools = false;
+                }
                 // Encode ONCE via exact Text-Prefix Token Reuse Cache (skips 99.5% BPE on multi-turn 10K-1M prompts!),
                 // enforce exact >1M HTTP 400 rejection BEFORE SSE headers, and forward pre_encoded_ids into engine!
                 pr.req_sp.pre_encoded_ids = encode_with_text_prefix_cache(pr.formatted);

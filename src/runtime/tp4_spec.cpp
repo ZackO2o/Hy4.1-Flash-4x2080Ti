@@ -3238,7 +3238,8 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
             hot_kv_i8_active_ = false;
             use_uva_kv_ = false;
             if (was_hot_uva) {
-                if (!hit_loop_flag && !stream_canceled && rem_prefill >= 256 &&
+                const int32_t tier3_min_new = (static_cast<int32_t>(ids.size()) >= 65536) ? 2048 : 256;
+                if (!hit_loop_flag && !stream_canceled && rem_prefill >= tier3_min_new &&
                     static_cast<int32_t>(ids.size()) <= kMaxTier3UvaTokens && active_adapters.empty()) {
                     use_uva_kv_ = true;
                     save_tier3_prefix(ids, adp_key, cached_last_next_tok_);

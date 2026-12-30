@@ -212,9 +212,12 @@ public:
 
     // Formats full multi-turn OpenAI messages[] + optional tool definitions exactly matching
     // official Tencent-Hunyuan/Hy4.1-flash chat_template.jinja.
+    // Optional `out_force_suppress_tools` is set true when a severe repeated tool-call stall
+    // persists across turns (>=4 repeats or >=3 full cycles) so the server forces a clean user reply.
     static std::string format_hy41_messages(const std::vector<ChatMessage>& messages,
                                             bool enable_thinking = false,
-                                            const std::vector<std::string>& tool_defs_json = {});
+                                            const std::vector<std::string>& tool_defs_json = {},
+                                            bool* out_force_suppress_tools = nullptr);
 
 private:
     std::mt19937_64 rng_;
