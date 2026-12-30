@@ -2708,7 +2708,11 @@ bool finalize_assistant_reply(const std::string& raw_reply,
         out_content = std::move(clean_content);
     } else if (tc_truncated || suppress_tool_tags ||
                find_tool_tag_start(out_content, nullptr, true) != std::string::npos) {
+        const bool had_raw_content = !out_content.empty();
         out_content = strip_hy41_tool_blocks(out_content, true);
+        if (out_content.empty() && had_raw_content && !has_tools) {
+            out_content = "I cannot execute tool calls in this session because no tools are available.";
+        }
     }
     return has_calls;
 }

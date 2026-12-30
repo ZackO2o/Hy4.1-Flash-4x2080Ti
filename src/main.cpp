@@ -819,6 +819,7 @@ int main(int argc, char** argv) {
                 }
                 int32_t comp_toks = 0;
                 bool client_alive = true;
+                bool emitted_any_content = false;
 
                 // 5-second SSE `: keepalive\n\n` heartbeat during long 212K-1M Prefill AND long buffered <tool_call>!
                 pr.req_sp.keepalive_tick = [&]() {
@@ -832,6 +833,7 @@ int main(int argc, char** argv) {
 
                 auto flush_delta = [&](const std::string& delta, bool as_reasoning) -> bool {
                     if (delta.empty()) return true;
+                    if (!as_reasoning) emitted_any_content = true;
                     last_sse_tp = std::chrono::steady_clock::now();
                     std::ostringstream chunk;
                     if (pr.is_legacy_completion && !as_reasoning) {
@@ -940,7 +942,9 @@ int main(int argc, char** argv) {
                              tool_span_buf.find("</tool_call:opensource>") != std::string::npos ||
                              tool_span_buf.find("</tool_calls>") != std::string::npos ||
                              tool_span_buf.find("</tool_call>") != std::string::npos ||
-                             tool_span_buf.find("</function_calls>") != std::string::npos)) {
+                             tool_span_buf.find("</function_calls>") != std::string::npos ||
+                             tool_span_buf.find("</|DSML|function_calls>") != std::string::npos ||
+                             tool_span_buf.find("</\xef\xbd\x9c" "DSML" "\xef\xbd\x9c" "function_calls>") != std::string::npos)) {
                             in_tool_call_span = false;
                             tool_span_buf.clear();
                         }
@@ -1090,11 +1094,15 @@ int main(int argc, char** argv) {
                 const bool has_parsed_calls = pr.has_tools && !hit_stop_seq &&
                                               parse_hy41_tool_calls(content_str, clean_content, parsed_calls,
                                                                     &pr.tool_param_types, &tc_truncated, true);
-                // If a tool call was truncated/malformed during streaming, strip broken markup
-                // (never leak raw XML/DSML tags) and only emit clean prose if present!
-                if (pr.has_tools && in_tool_call_span && !has_parsed_calls && !hit_stop_seq) {
+                // If a tool call was truncated/malformed during streaming (or stripped in no-tools mode),
+                // strip broken markup (never leak raw XML/DSML tags) and emit clean prose or no-tools fallback!
+                if (in_tool_call_span && !has_parsed_calls && !hit_stop_seq) {
                     std::string fallback = strip_hy41_tool_blocks(tool_span_buf, true);
                     if (!fallback.empty()) (void)flush_delta(fallback, false);
+                }
+                if (!pr.has_tools && !has_parsed_calls && !hit_stop_seq && !emitted_any_content &&
+                    !content_str.empty() && strip_hy41_tool_blocks(content_str, true).empty()) {
+                    (void)flush_delta("I cannot execute tool calls in this session because no tools are available.", false);
                 }
                 if (has_parsed_calls) {
                     std::ostringstream tc_chunk;

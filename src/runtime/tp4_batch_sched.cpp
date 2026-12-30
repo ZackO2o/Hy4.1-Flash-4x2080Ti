@@ -471,6 +471,7 @@ void Hy41Tp4Runner::step_batch_tp4(int32_t B, const int32_t* tok_ids, const int3
                 }
                 const int32_t* hptr = hist.empty() ? nullptr : hist.data();
                 if (TokenSampler::is_suppressed_special_token(best_i, bsp.suppress_tool_tags, bsp.enable_thinking, hptr, hist.size())) {
+                    const bool avoid_eos = (bsp.suppress_tool_tags && TokenSampler::is_native_tool_token(best_i));
                     float fb_v = -1e30f;
                     int32_t fb_i = best_i;
                     for (int r = 0; r < kRanks; ++r) {
@@ -478,6 +479,7 @@ void Hy41Tp4Runner::step_batch_tp4(int32_t B, const int32_t* tok_ids, const int3
                             const int32_t tid = h_batch_state_->top64_idx[r][b][j];
                             const float val = h_batch_state_->top64_val[r][b][j];
                             if (tid >= 0 && std::isfinite(val) && val > fb_v &&
+                                !(avoid_eos && tid == cfg_.eos_token_id) &&
                                 !TokenSampler::is_suppressed_special_token(tid, bsp.suppress_tool_tags, bsp.enable_thinking, hptr, hist.size())) {
                                 fb_v = val;
                                 fb_i = tid;
@@ -512,6 +514,7 @@ void Hy41Tp4Runner::step_batch_tp4(int32_t B, const int32_t* tok_ids, const int3
             const bool st = (sps_opt && sps_opt[b]) ? sps_opt[b]->suppress_tool_tags : false;
             const bool et = (sps_opt && sps_opt[b]) ? sps_opt[b]->enable_thinking : true;
             if (TokenSampler::is_suppressed_special_token(best_i, st, et, hist.data(), hist.size())) {
+                const bool avoid_eos = (st && TokenSampler::is_native_tool_token(best_i));
                 float fb_v = -1e30f;
                 int32_t fb_i = best_i;
                 for (int r = 0; r < kRanks; ++r) {
@@ -519,6 +522,7 @@ void Hy41Tp4Runner::step_batch_tp4(int32_t B, const int32_t* tok_ids, const int3
                         const int32_t tid = h_batch_state_->top64_idx[r][b][j];
                         const float val = h_batch_state_->top64_val[r][b][j];
                         if (tid >= 0 && std::isfinite(val) && val > fb_v &&
+                            !(avoid_eos && tid == cfg_.eos_token_id) &&
                             !TokenSampler::is_suppressed_special_token(tid, st, et, hist.data(), hist.size())) {
                             fb_v = val;
                             fb_i = tid;
@@ -870,6 +874,7 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
         int32_t slot_id = 0;
         bool in_uva = false;
         std::shared_ptr<PendingHttpReq> req;
+        SamplingParams eff_sp;
         std::vector<int32_t> prompt_ids;
         int32_t pf_off = 0;
         bool pf_done = false;
@@ -894,6 +899,19 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
 
     std::array<ContinuousSlot, 16> slots{};
     for (int i = 0; i < 16; ++i) slots[i].slot_id = i;
+    auto should_close_think_slot = [&](const ContinuousSlot& sref, int32_t last_tok) -> bool {
+        if (sref.think_toks < sref.think_budget) return false;
+        if (sref.think_toks >= sref.think_budget + 48 || sref.eff_sp.max_new_tokens - sref.think_toks <= 32) {
+            return true;
+        }
+        const std::string piece = tokenizer_.decode_token(last_tok);
+        if (piece.empty()) return false;
+        const char ch = piece.back();
+        if (ch == '\n' || ch == '.' || ch == '!' || ch == '?' || ch == ';') return true;
+        return (piece.find("\xe3\x80\x82") != std::string::npos ||
+                piece.find("\xef\xbc\x81") != std::string::npos ||
+                piece.find("\xef\xbc\x9f") != std::string::npos);
+    };
     int32_t active_count = 0;
     // Collision-free Dual-Tier SSD-FTL Layout (switched ONLY when active_count == 0):
     //   - VRAM stride: 1024 tok/slot (8 slots) for C <= 8, or 512 tok/slot (16 slots) for C = 9..16 bursts
@@ -1174,6 +1192,7 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
             sl.slot_id = free_slot;
             sl.in_uva = (free_slot >= max_vram_slots || static_cast<int32_t>(toks.size()) >= cur_vram_stride);
             sl.req = cand;
+            sl.eff_sp = cand->sp;
             sl.prompt_ids = std::move(toks);
             sl.hist = sl.prompt_ids;
             sl.pf_off = 0;
@@ -1417,13 +1436,15 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                     ++sl.think_toks;
                     if (!think_end_toks_.empty() && sl.cur_tok == think_end_toks_[0]) {
                         sl.in_thinking = false;
+                        sl.eff_sp.enable_thinking = false;
                         sl.phase_tok_start = sl.gen.size();
                     }
                 }
                 const bool loop_now = rsp.loop_guard && detect_repetition_loop(sl.gen, sl.in_thinking, sl.phase_tok_start, &tokenizer_);
-                if (sl.in_thinking && (sl.think_toks >= sl.think_budget || loop_now) && !think_end_toks_.empty()) {
+                if (sl.in_thinking && (should_close_think_slot(sl, sl.cur_tok) || loop_now) && !think_end_toks_.empty()) {
                     sl.inject_think_end_next = true;
                     sl.in_thinking = false;
+                    sl.eff_sp.enable_thinking = false;
                     sl.thinking_forced_closed = true;
                     sl.phase_tok_start = sl.gen.size();
                     thinking_forced_closes_telemetry_.fetch_add(1, std::memory_order_relaxed);
@@ -1449,7 +1470,7 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                 slot_in[active_B]      = sl.slot_id;
                 unc_in[active_B]       = sl.unc_flag;
                 uva_in[active_B]       = sl.in_uva ? 1 : 0;
-                sp_ptrs[active_B]      = &rsp;
+                sp_ptrs[active_B]      = &sl.eff_sp;
                 hist_ptrs[active_B]    = &sl.hist;
                 ++active_B;
             }
@@ -1711,13 +1732,15 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                             ++sl.think_toks;
                             if (!think_end_toks_.empty() && tok == think_end_toks_[0]) {
                                 sl.in_thinking = false;
+                                sl.eff_sp.enable_thinking = false;
                                 sl.phase_tok_start = sl.gen.size();
                             }
                         }
                         const bool loop_now = rsp.loop_guard && detect_repetition_loop(sl.gen, sl.in_thinking, sl.phase_tok_start, &tokenizer_);
-                        if (sl.in_thinking && (sl.think_toks >= sl.think_budget || loop_now) && !think_end_toks_.empty()) {
+                        if (sl.in_thinking && (should_close_think_slot(sl, tok) || loop_now) && !think_end_toks_.empty()) {
                             sl.inject_think_end_next = true;
                             sl.in_thinking = false;
+                            sl.eff_sp.enable_thinking = false;
                             sl.thinking_forced_closed = true;
                             sl.phase_tok_start = sl.gen.size();
                             thinking_forced_closes_telemetry_.fetch_add(1, std::memory_order_relaxed);
