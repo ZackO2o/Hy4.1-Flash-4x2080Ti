@@ -802,7 +802,8 @@ void Hy41Tp4Runner::record_verify_step_on_rank(int32_t r, int32_t M,
                 slab_base, bytes_per_shard, w.layer_slot_offset,
                 sp.topk_ids, sp.topk_weights, sp.latent_fp16, sp.latent_fp32,
                 sp.moe_ws, M, cfg_.num_experts_per_tok, cfg_.routed_expert_hidden_size,
-                inter_local, cfg_.swiglu_limit, stream);
+                inter_local, cfg_.swiglu_limit, stream,
+                w.expert_ptrs, w.expert_touched);
 
             // Fused NVLink Pair-Reduce (or Local-Only on PCIe) + Dual Quant + Linear FFN Uncensor
             int8_t* a_i8 = sp.x_i8_MK;
@@ -1048,6 +1049,7 @@ void Hy41Tp4Runner::verify_block_tp4(const std::vector<int32_t>& block_tokens, i
         for (auto& th : ths) th.join();
     }
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    promote_hot_experts_lru(6);
 
     out_target_tokens.resize(M);
     if (use_top256_coupled) {
@@ -1149,6 +1151,7 @@ int32_t Hy41Tp4Runner::prefill_short_suffix_tp4(const std::vector<int32_t>& sub_
         check_cuda_watchdog(cudaStreamSynchronize(streams_[r]), "short_pf_commit_sync", r);
     }
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    promote_hot_experts_lru(16);
 
     out_last_top256.clear();
     out_last_top256.reserve(256);
@@ -1759,6 +1762,7 @@ void Hy41Tp4Runner::verify_tree_tp4(const SpecTree& tree, int32_t start_pos,
         for (auto& th : ths) th.join();
     }
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    promote_hot_experts_lru(6);
 
     out_target_tokens.resize(M);
     if (use_top256_coupled) {

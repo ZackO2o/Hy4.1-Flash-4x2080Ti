@@ -3281,7 +3281,9 @@ __global__ void __launch_bounds__(THREADS, (BM_TILE == 64 ? 1 : 2)) sm75_w4a8_mo
     const float*  __restrict__ x_lat_scales,    // [M, 12]
     int8_t* __restrict__ mid_sorted_i8,         // [M*16, 384]
     float*  __restrict__ mid_sorted_scales,     // [M*16, 3]
-    int32_t dim, int32_t inter_local, float swiglu_limit) {
+    int32_t dim, int32_t inter_local, float swiglu_limit,
+    const uint8_t* const* __restrict__ expert_ptrs,
+    uint8_t* __restrict__ touched_layer) {
     const int t_idx = blockIdx.y;
     if (t_idx >= *d_num_tiles) return;
 
@@ -3298,10 +3300,13 @@ __global__ void __launch_bounds__(THREADS, (BM_TILE == 64 ? 1 : 2)) sm75_w4a8_mo
     const int32_t eid = tile_expert[t_idx];
     const int32_t t_start = tile_start[t_idx];
     const int32_t t_len   = tile_len[t_idx];
+    if (touched_layer && blockIdx.x == 0 && tid == 0 && t_len >= 8) touched_layer[eid] = 1;
 
     const size_t gu_w_bytes = static_cast<size_t>(inter_local) * (dim >> 3) * 4;
     const size_t gu_s_bytes = static_cast<size_t>(inter_local) * (dim >> 7) * 2;
-    const uint8_t* base = vram_slab_base + static_cast<size_t>(layer_slot_offset + eid) * bytes_per_shard;
+    const uint8_t* base = expert_ptrs
+        ? expert_ptrs[eid]
+        : (vram_slab_base + static_cast<size_t>(layer_slot_offset + eid) * bytes_per_shard);
     const uint32_t* W_gate = reinterpret_cast<const uint32_t*>(base);
     const half*     S_gate = reinterpret_cast<const half*>(base + gu_w_bytes);
     const uint32_t* W_up   = reinterpret_cast<const uint32_t*>(base + gu_w_bytes + gu_s_bytes);
@@ -3570,7 +3575,8 @@ __global__ void __launch_bounds__(THREADS, 2) sm75_w4a8_moe_down_kernel(
     const int8_t*  __restrict__ mid_sorted_i8,      // [M*16, 384]
     const float*   __restrict__ mid_sorted_scales,  // [M*16, 3]
     void* __restrict__ y_out_raw,                   // DET_WRITE ? half*[M*16, 1536] : float*[M, 1536]
-    int32_t dim, int32_t inter_local) {
+    int32_t dim, int32_t inter_local,
+    const uint8_t* const* __restrict__ expert_ptrs) {
     const int t_idx = blockIdx.y;
     if (t_idx >= *d_num_tiles) return;
 
@@ -3592,7 +3598,9 @@ __global__ void __launch_bounds__(THREADS, 2) sm75_w4a8_moe_down_kernel(
     const size_t dn_w_off = 2 * (gu_w_bytes + gu_s_bytes);
     const size_t dn_s_off = dn_w_off + static_cast<size_t>(dim) * (inter_local >> 3) * 4;
 
-    const uint8_t* base = vram_slab_base + static_cast<size_t>(layer_slot_offset + eid) * bytes_per_shard;
+    const uint8_t* base = expert_ptrs
+        ? expert_ptrs[eid]
+        : (vram_slab_base + static_cast<size_t>(layer_slot_offset + eid) * bytes_per_shard);
     const uint32_t* W_down = reinterpret_cast<const uint32_t*>(base + dn_w_off);
     const half*     S_down = reinterpret_cast<const half*>(base + dn_s_off);
 
@@ -3727,7 +3735,11 @@ __global__ void __launch_bounds__(THREADS, 2) sm75_w4a8_moe_down_kernel(
 //   - __ldcs streaming on cold INT4 expert weights preserves 6 MB x_lat_i8 inside 5.5 MB L2 cache!
 //   - Zero bank conflicts on sX/sW via chunk_phys = chunk ^ (row & 7) (0 padding bytes, 0 spills!)
 // =============================================================================
+#if defined(__HIP_PLATFORM_AMD__)
+__global__ void __launch_bounds__(256, 3) sm75_w4a8_moe_gate_up_v17_kernel(
+#else
 __global__ void __launch_bounds__(256, 2) sm75_w4a8_moe_gate_up_v17_kernel(
+#endif
     const uint8_t* __restrict__ vram_slab_base,
     size_t bytes_per_shard,
     int32_t layer_slot_offset,
@@ -3740,7 +3752,9 @@ __global__ void __launch_bounds__(256, 2) sm75_w4a8_moe_gate_up_v17_kernel(
     const float*   __restrict__ x_lat_scales,
     int8_t*        __restrict__ mid_sorted_i8,
     float*         __restrict__ mid_sorted_scales,
-    int32_t dim, int32_t inter_local, float swiglu_limit) {
+    int32_t dim, int32_t inter_local, float swiglu_limit,
+    const uint8_t* const* __restrict__ expert_ptrs,
+    uint8_t* __restrict__ touched_layer) {
     const int t_idx = blockIdx.y;
     if (t_idx >= *d_num_tiles) return;
 
@@ -3758,10 +3772,13 @@ __global__ void __launch_bounds__(256, 2) sm75_w4a8_moe_gate_up_v17_kernel(
     const int32_t eid     = tile_expert[t_idx];
     const int32_t t_start = tile_start[t_idx];
     const int32_t t_len   = tile_len[t_idx];
+    if (touched_layer && blockIdx.x == 0 && tid == 0 && t_len >= 24) touched_layer[eid] = 1;
 
     const size_t gu_w_bytes = static_cast<size_t>(inter_local) * (dim >> 3) * 4;
     const size_t gu_s_bytes = static_cast<size_t>(inter_local) * (dim >> 7) * 2;
-    const uint8_t* base = vram_slab_base + static_cast<size_t>(layer_slot_offset + eid) * bytes_per_shard;
+    const uint8_t* base = expert_ptrs
+        ? expert_ptrs[eid]
+        : (vram_slab_base + static_cast<size_t>(layer_slot_offset + eid) * bytes_per_shard);
     const uint32_t* W_gate = reinterpret_cast<const uint32_t*>(base);
     const half*     S_gate = reinterpret_cast<const half*>(base + gu_w_bytes);
     const uint32_t* W_up   = reinterpret_cast<const uint32_t*>(base + gu_w_bytes + gu_s_bytes);
@@ -4084,7 +4101,11 @@ __global__ void __launch_bounds__(256, 2) sm75_w4a8_moe_gate_up_v17_kernel(
 }
 
 template <bool DET_WRITE>
+#if defined(__HIP_PLATFORM_AMD__)
+__global__ void __launch_bounds__(256, 3) sm75_w4a8_moe_down_v17_kernel(
+#else
 __global__ void __launch_bounds__(256, 2) sm75_w4a8_moe_down_v17_kernel(
+#endif
     const uint8_t* __restrict__ vram_slab_base,
     size_t bytes_per_shard,
     int32_t layer_slot_offset,
@@ -4097,7 +4118,8 @@ __global__ void __launch_bounds__(256, 2) sm75_w4a8_moe_down_v17_kernel(
     const int8_t*  __restrict__ mid_sorted_i8,
     const float*   __restrict__ mid_sorted_scales,
     void* __restrict__ y_out_raw,
-    int32_t dim, int32_t inter_local) {
+    int32_t dim, int32_t inter_local,
+    const uint8_t* const* __restrict__ expert_ptrs) {
     const int t_idx = blockIdx.y;
     if (t_idx >= *d_num_tiles) return;
 
@@ -4120,7 +4142,9 @@ __global__ void __launch_bounds__(256, 2) sm75_w4a8_moe_down_v17_kernel(
     const size_t dn_w_off = 2 * (gu_w_bytes + gu_s_bytes);
     const size_t dn_s_off = dn_w_off + static_cast<size_t>(dim) * (inter_local >> 3) * 4;
 
-    const uint8_t* base = vram_slab_base + static_cast<size_t>(layer_slot_offset + eid) * bytes_per_shard;
+    const uint8_t* base = expert_ptrs
+        ? expert_ptrs[eid]
+        : (vram_slab_base + static_cast<size_t>(layer_slot_offset + eid) * bytes_per_shard);
     const uint32_t* W_down = reinterpret_cast<const uint32_t*>(base + dn_w_off);
     const half*     S_down = reinterpret_cast<const half*>(base + dn_s_off);
 
@@ -4327,7 +4351,11 @@ __global__ void __launch_bounds__(256, 2) sm75_w4a8_moe_down_v17_kernel(
 //     (16 back-to-back IMMA per K-step), 0-way XOR-swizzled bank conflicts, __ldcs
 //     streaming on INT4 weights preserving x_lat_i8 in L2, and 0 register spills!
 // =============================================================================
+#if defined(__HIP_PLATFORM_AMD__)
+__global__ void __launch_bounds__(512, 2) sm75_w4a8_moe_gate_up_bm128_v17_kernel(
+#else
 __global__ void __launch_bounds__(512, 1) sm75_w4a8_moe_gate_up_bm128_v17_kernel(
+#endif
     const uint8_t* __restrict__ vram_slab_base,
     size_t bytes_per_shard,
     int32_t layer_slot_offset,
@@ -4340,7 +4368,9 @@ __global__ void __launch_bounds__(512, 1) sm75_w4a8_moe_gate_up_bm128_v17_kernel
     const float*   __restrict__ x_lat_scales,
     int8_t*        __restrict__ mid_sorted_i8,
     float*         __restrict__ mid_sorted_scales,
-    int32_t dim, int32_t inter_local, float swiglu_limit) {
+    int32_t dim, int32_t inter_local, float swiglu_limit,
+    const uint8_t* const* __restrict__ expert_ptrs,
+    uint8_t* __restrict__ touched_layer) {
     const int t_idx = blockIdx.y;
     if (t_idx >= *d_num_tiles) return;
 
@@ -4358,10 +4388,13 @@ __global__ void __launch_bounds__(512, 1) sm75_w4a8_moe_gate_up_bm128_v17_kernel
     const int32_t eid     = tile_expert[t_idx];
     const int32_t t_start = tile_start[t_idx];
     const int32_t t_len   = tile_len[t_idx];
+    if (touched_layer && blockIdx.x == 0 && tid == 0 && t_len >= 24) touched_layer[eid] = 1;
 
     const size_t gu_w_bytes = static_cast<size_t>(inter_local) * (dim >> 3) * 4;
     const size_t gu_s_bytes = static_cast<size_t>(inter_local) * (dim >> 7) * 2;
-    const uint8_t* base = vram_slab_base + static_cast<size_t>(layer_slot_offset + eid) * bytes_per_shard;
+    const uint8_t* base = expert_ptrs
+        ? expert_ptrs[eid]
+        : (vram_slab_base + static_cast<size_t>(layer_slot_offset + eid) * bytes_per_shard);
     const uint32_t* W_gate = reinterpret_cast<const uint32_t*>(base);
     const half*     S_gate = reinterpret_cast<const half*>(base + gu_w_bytes);
     const uint32_t* W_up   = reinterpret_cast<const uint32_t*>(base + gu_w_bytes + gu_s_bytes);
@@ -4553,7 +4586,11 @@ __global__ void __launch_bounds__(512, 1) sm75_w4a8_moe_gate_up_bm128_v17_kernel
     }
 }
 
+#if defined(__HIP_PLATFORM_AMD__)
+__global__ void __launch_bounds__(512, 2) sm75_w4a8_moe_down_bm128_v17_kernel(
+#else
 __global__ void __launch_bounds__(512, 1) sm75_w4a8_moe_down_bm128_v17_kernel(
+#endif
     const uint8_t* __restrict__ vram_slab_base,
     size_t bytes_per_shard,
     int32_t layer_slot_offset,
@@ -4566,7 +4603,8 @@ __global__ void __launch_bounds__(512, 1) sm75_w4a8_moe_down_bm128_v17_kernel(
     const int8_t*  __restrict__ mid_sorted_i8,
     const float*   __restrict__ mid_sorted_scales,
     float* __restrict__ y_latent_partial_fp32,
-    int32_t dim, int32_t inter_local) {
+    int32_t dim, int32_t inter_local,
+    const uint8_t* const* __restrict__ expert_ptrs) {
     const int t_idx = blockIdx.y;
     if (t_idx >= *d_num_tiles) return;
 
@@ -4589,7 +4627,9 @@ __global__ void __launch_bounds__(512, 1) sm75_w4a8_moe_down_bm128_v17_kernel(
     const size_t dn_w_off = 2 * (gu_w_bytes + gu_s_bytes);
     const size_t dn_s_off = dn_w_off + static_cast<size_t>(dim) * (inter_local >> 3) * 4;
 
-    const uint8_t* base = vram_slab_base + static_cast<size_t>(layer_slot_offset + eid) * bytes_per_shard;
+    const uint8_t* base = expert_ptrs
+        ? expert_ptrs[eid]
+        : (vram_slab_base + static_cast<size_t>(layer_slot_offset + eid) * bytes_per_shard);
     const uint32_t* W_down = reinterpret_cast<const uint32_t*>(base + dn_w_off);
     const half*     S_down = reinterpret_cast<const half*>(base + dn_s_off);
 
@@ -5228,7 +5268,9 @@ void launch_sm75_w4a8_grouped_moe_prefill(
     const float* x_latent_fp32_M1536, float* y_latent_partial_M1536,
     MoePrefillWorkspace& ws,
     int32_t M, int32_t num_experts, int32_t topk,
-    int32_t dim, int32_t inter_local, float swiglu_limit, cudaStream_t stream) {
+    int32_t dim, int32_t inter_local, float swiglu_limit, cudaStream_t stream,
+    const uint8_t* const* expert_ptrs,
+    uint8_t* touched_layer) {
     const int32_t total_pairs = M * topk;
     // Tiered XOR-Swizzled + __ldcs W4A8 MoE Dispatch:
     //   - M >= 2560: BM=128, BN=128, 512t (1x HBM expert weight reads + 4x4 warp MMA + 0 bank conflicts!)
@@ -5280,11 +5322,11 @@ void launch_sm75_w4a8_grouped_moe_prefill(
             vram_slab_base, bytes_per_shard, layer_slot_offset,
             ws.d_num_tiles, ws.tile_expert, ws.tile_start, ws.tile_len, ws.sorted_tok,
             ws.x_lat_i8, ws.x_lat_scales, ws.mid_sorted_i8, ws.mid_sorted_scales,
-            dim, inter_local, swiglu_limit);
+            dim, inter_local, swiglu_limit, expert_ptrs, touched_layer);
         sm75_w4a8_moe_down_bm128_v17_kernel<<<g_dn, 512, kDnSmem128, stream>>>(
             vram_slab_base, bytes_per_shard, layer_slot_offset,
             ws.d_num_tiles, ws.tile_expert, ws.tile_start, ws.tile_len, ws.sorted_tok, ws.sorted_wt,
-            ws.mid_sorted_i8, ws.mid_sorted_scales, y_acc_fp32, dim, inter_local);
+            ws.mid_sorted_i8, ws.mid_sorted_scales, y_acc_fp32, dim, inter_local, expert_ptrs);
         const int64_t npairs = static_cast<int64_t>(M) * (dim >> 1);
         moe_fp32_to_fp16_kernel<<<static_cast<int>((npairs + 255) / 256), 256, 0, stream>>>(y_acc_fp32, y_lat_fp16, npairs);
     } else if (use_v17) {
@@ -5305,12 +5347,12 @@ void launch_sm75_w4a8_grouped_moe_prefill(
             vram_slab_base, bytes_per_shard, layer_slot_offset,
             ws.d_num_tiles, ws.tile_expert, ws.tile_start, ws.tile_len, ws.sorted_tok,
             ws.x_lat_i8, ws.x_lat_scales, ws.mid_sorted_i8, ws.mid_sorted_scales,
-            dim, inter_local, swiglu_limit);
+            dim, inter_local, swiglu_limit, expert_ptrs, touched_layer);
         if (use_det_gather) {
             sm75_w4a8_moe_down_v17_kernel<true><<<g_dn, 256, kDnSmem, stream>>>(
                 vram_slab_base, bytes_per_shard, layer_slot_offset,
                 ws.d_num_tiles, ws.tile_expert, ws.tile_start, ws.tile_len, ws.sorted_tok, ws.sorted_wt,
-                ws.mid_sorted_i8, ws.mid_sorted_scales, ws.det_down_scratch, dim, inter_local);
+                ws.mid_sorted_i8, ws.mid_sorted_scales, ws.det_down_scratch, dim, inter_local, expert_ptrs);
             moe_det_gather_fp32_to_fp16_kernel<<<M, 256, 0, stream>>>(
                 static_cast<const half*>(ws.det_down_scratch), ws.tok_slot_map, d_topk_weights_M16,
                 y_lat_fp16, M, topk, dim);
@@ -5318,7 +5360,7 @@ void launch_sm75_w4a8_grouped_moe_prefill(
             sm75_w4a8_moe_down_v17_kernel<false><<<g_dn, 256, kDnSmem, stream>>>(
                 vram_slab_base, bytes_per_shard, layer_slot_offset,
                 ws.d_num_tiles, ws.tile_expert, ws.tile_start, ws.tile_len, ws.sorted_tok, ws.sorted_wt,
-                ws.mid_sorted_i8, ws.mid_sorted_scales, y_acc_fp32, dim, inter_local);
+                ws.mid_sorted_i8, ws.mid_sorted_scales, y_acc_fp32, dim, inter_local, expert_ptrs);
             const int64_t npairs = static_cast<int64_t>(M) * (dim >> 1);
             moe_fp32_to_fp16_kernel<<<static_cast<int>((npairs + 255) / 256), 256, 0, stream>>>(y_acc_fp32, y_lat_fp16, npairs);
         }
@@ -5329,12 +5371,12 @@ void launch_sm75_w4a8_grouped_moe_prefill(
             vram_slab_base, bytes_per_shard, layer_slot_offset,
             ws.d_num_tiles, ws.tile_expert, ws.tile_start, ws.tile_len, ws.sorted_tok,
             ws.x_lat_i8, ws.x_lat_scales, ws.mid_sorted_i8, ws.mid_sorted_scales,
-            dim, inter_local, swiglu_limit);
+            dim, inter_local, swiglu_limit, expert_ptrs, touched_layer);
         if (use_det_gather) {
             sm75_w4a8_moe_down_kernel<32, 256, true><<<g_dn, 256, 0, stream>>>(
                 vram_slab_base, bytes_per_shard, layer_slot_offset,
                 ws.d_num_tiles, ws.tile_expert, ws.tile_start, ws.tile_len, ws.sorted_tok, ws.sorted_wt,
-                ws.mid_sorted_i8, ws.mid_sorted_scales, ws.det_down_scratch, dim, inter_local);
+                ws.mid_sorted_i8, ws.mid_sorted_scales, ws.det_down_scratch, dim, inter_local, expert_ptrs);
             moe_det_gather_fp32_to_fp16_kernel<<<M, 256, 0, stream>>>(
                 static_cast<const half*>(ws.det_down_scratch), ws.tok_slot_map, d_topk_weights_M16,
                 y_lat_fp16, M, topk, dim);
@@ -5342,7 +5384,7 @@ void launch_sm75_w4a8_grouped_moe_prefill(
             sm75_w4a8_moe_down_kernel<32, 256, false><<<g_dn, 256, 0, stream>>>(
                 vram_slab_base, bytes_per_shard, layer_slot_offset,
                 ws.d_num_tiles, ws.tile_expert, ws.tile_start, ws.tile_len, ws.sorted_tok, ws.sorted_wt,
-                ws.mid_sorted_i8, ws.mid_sorted_scales, y_acc_fp32, dim, inter_local);
+                ws.mid_sorted_i8, ws.mid_sorted_scales, y_acc_fp32, dim, inter_local, expert_ptrs);
             const int64_t npairs = static_cast<int64_t>(M) * (dim >> 1);
             moe_fp32_to_fp16_kernel<<<static_cast<int>((npairs + 255) / 256), 256, 0, stream>>>(y_acc_fp32, y_lat_fp16, npairs);
         }

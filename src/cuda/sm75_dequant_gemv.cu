@@ -10,11 +10,21 @@ namespace cuda_ops {
 namespace {
 
 __device__ __forceinline__ float warp_reduce_sum(float v) {
+#if defined(__HIP_PLATFORM_AMD__)
+    // RDNA 3 (gfx1100) Wave32 0-LDS DPP reduction (1-2 cycles each, 0 ds_bpermute!) -> exact sum in lane 0
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x0B1, 0xf, 0xf, true)); // quad_perm [1,0,3,2] (xor 1)
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x04E, 0xf, 0xf, true)); // quad_perm [2,3,0,1] (xor 2)
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x104, 0xf, 0xf, true)); // row_shl:4 (lane 0 += lane 4)
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x108, 0xf, 0xf, true)); // row_shl:8 (lane 0 += lane 8)
+    v += __shfl_down(v, 16);                                                                 // lane 0 += lane 16
+    return v;
+#else
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
         v += __shfl_down_sync(0xFFFFFFFFu, v, offset);
     }
     return v;
+#endif
 }
 
 // Exact FP8 E4M3 -> FP32 branchless fast decode (0 SMEM bank conflicts!)
@@ -52,7 +62,8 @@ __global__ void __launch_bounds__(128) sm75_tp4_moe_gate_up_swiglu_kernel(
     half* __restrict__ mid_local,             // [16, 384]
     int32_t inter_local,                      // 384
     int32_t dim,                              // 1536
-    float swiglu_limit) {
+    float swiglu_limit,
+    const uint8_t* const* __restrict__ expert_ptrs) {
     __shared__ alignas(16) half s_x[1536];
     const uint4* x4 = reinterpret_cast<const uint4*>(x_latent);
     uint4* sx4 = reinterpret_cast<uint4*>(s_x);
@@ -66,10 +77,12 @@ __global__ void __launch_bounds__(128) sm75_tp4_moe_gate_up_swiglu_kernel(
     const int32_t lane = threadIdx.x & 31;
     if (row >= inter_local) return;
 
-    const int32_t slot = layer_slot_offset + d_topk_ids[k_idx];
+    const int32_t eid = d_topk_ids[k_idx];
     const size_t gu_w_bytes = static_cast<size_t>(inter_local) * (dim >> 3) * 4;
     const size_t gu_s_bytes = static_cast<size_t>(inter_local) * (dim >> 7) * 2;
-    const uint8_t* base = vram_slab_base + static_cast<size_t>(slot) * bytes_per_shard;
+    const uint8_t* base = expert_ptrs
+        ? expert_ptrs[eid]
+        : (vram_slab_base + static_cast<size_t>(layer_slot_offset + eid) * bytes_per_shard);
 
     const uint32_t* W_gate = reinterpret_cast<const uint32_t*>(base);
     const half*     S_gate = reinterpret_cast<const half*>(base + gu_w_bytes);
@@ -135,9 +148,10 @@ __global__ void __launch_bounds__(128) sm75_tp4_moe_down_reduce_kernel(
     float* __restrict__ y_latent_partial,       // [1536]
     int32_t dim,                                // 1536
     int32_t inter_local,                        // 384
-    int32_t topk) {                             // 16
+    int32_t topk,                               // 16
+    const uint8_t* const* __restrict__ expert_ptrs) {
     __shared__ alignas(16) half s_mid[16 * 768]; // 24 KB holds ALL 16 active experts for TP=2/3/4 (I_loc<=768)!
-    __shared__ int32_t s_slots[16];
+    __shared__ int32_t s_eids[16];
     __shared__ float   s_rw[16];
 
     const int total_u4 = (topk * inter_local) >> 3; // 16*384/8 = 768 uint4
@@ -147,8 +161,8 @@ __global__ void __launch_bounds__(128) sm75_tp4_moe_down_reduce_kernel(
         sm4[i] = m4[i];
     }
     if (threadIdx.x < topk) {
-        s_slots[threadIdx.x] = layer_slot_offset + d_topk_ids[threadIdx.x];
-        s_rw[threadIdx.x]    = d_topk_weights[threadIdx.x];
+        s_eids[threadIdx.x] = d_topk_ids[threadIdx.x];
+        s_rw[threadIdx.x]   = d_topk_weights[threadIdx.x];
     }
     __syncthreads();
 
@@ -169,7 +183,10 @@ __global__ void __launch_bounds__(128) sm75_tp4_moe_down_reduce_kernel(
 
     float total_out = 0.0f;
     for (int32_t k = 0; k < topk; ++k) {
-        const uint8_t* base = vram_slab_base + static_cast<size_t>(s_slots[k]) * bytes_per_shard;
+        const int32_t eid = s_eids[k];
+        const uint8_t* base = expert_ptrs
+            ? expert_ptrs[eid]
+            : (vram_slab_base + static_cast<size_t>(layer_slot_offset + eid) * bytes_per_shard);
         const uint32_t* W_down = reinterpret_cast<const uint32_t*>(base + down_w_off) + w_row_off;
         const half*     S_down = reinterpret_cast<const half*>(base + down_s_off) + s_row_off;
         const half*     x_mid  = s_mid + k * inter_local + j;
@@ -177,7 +194,7 @@ __global__ void __launch_bounds__(128) sm75_tp4_moe_down_reduce_kernel(
 
         float acc = 0.0f;
         #pragma unroll
-        for (int32_t g = 0; g < 3; ++g) {
+        for (int32_t g = 0; g < num_groups; ++g) {
             const uint32_t pd = __ldcs(&W_down[(g << 4) + j]);
             const float sd = __half2float(__ldg(&S_down[g]));
             const half* xg = x_mid + (g << 7);
@@ -707,19 +724,20 @@ void launch_sm75_tp4_latent_moe_int4(
     const uint8_t* vram_slab_base, size_t bytes_per_shard,
     int32_t layer_slot_offset, const int32_t* d_topk_ids, const float* d_topk_weights,
     const half* x_latent, half* mid_local_16x384, float* y_latent_partial,
-    int32_t dim, int32_t inter_local, int32_t topk, float swiglu_limit, cudaStream_t stream) {
+    int32_t dim, int32_t inter_local, int32_t topk, float swiglu_limit, cudaStream_t stream,
+    const uint8_t* const* expert_ptrs) {
     constexpr int kWarpsPerBlock = 4;
     dim3 grid_gu((inter_local + kWarpsPerBlock - 1) / kWarpsPerBlock, topk, 1);
     sm75_tp4_moe_gate_up_swiglu_kernel<<<grid_gu, kWarpsPerBlock * 32, 0, stream>>>(
         vram_slab_base, bytes_per_shard, layer_slot_offset, d_topk_ids,
-        x_latent, mid_local_16x384, inter_local, dim, swiglu_limit);
+        x_latent, mid_local_16x384, inter_local, dim, swiglu_limit, expert_ptrs);
 
     // 16 lanes per row -> 8 rows per 128-thread CTA -> 192 CTAs (2.8 CTAs/SM, 12 KB SMEM each!)
     constexpr int kRowsPerBlock = 8;
     int blocks_dn = (dim + kRowsPerBlock - 1) / kRowsPerBlock;
     sm75_tp4_moe_down_reduce_kernel<<<blocks_dn, kRowsPerBlock * 16, 0, stream>>>(
         vram_slab_base, bytes_per_shard, layer_slot_offset, d_topk_ids, d_topk_weights,
-        mid_local_16x384, y_latent_partial, dim, inter_local, topk);
+        mid_local_16x384, y_latent_partial, dim, inter_local, topk, expert_ptrs);
 }
 
 void launch_sm75_fp8_b128_gemv(

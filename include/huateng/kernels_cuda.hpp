@@ -44,7 +44,8 @@ void launch_sm75_tp4_latent_moe_int4(
     const uint8_t* vram_slab_base, size_t bytes_per_shard,
     int32_t layer_slot_offset, const int32_t* d_topk_ids, const float* d_topk_weights,
     const half* x_latent, half* mid_local_16x384, float* y_latent_partial,
-    int32_t dim, int32_t inter_local, int32_t topk, float swiglu_limit, cudaStream_t stream);
+    int32_t dim, int32_t inter_local, int32_t topk, float swiglu_limit, cudaStream_t stream,
+    const uint8_t* const* expert_ptrs = nullptr);
 
 // 0-ULP Cert-INT8 Per-Row GEMV (2x faster, 50% VRAM, 0-ULP on BF16/FP8 weights!)
 void launch_sm75_cert_int8_gemv(

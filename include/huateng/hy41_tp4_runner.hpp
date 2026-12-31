@@ -163,8 +163,11 @@ struct Tp4LayerShard {
     // Intra-Expert TP=N slab pointer & base slot offset for this layer:
     //   - VRAM-resident layers [1..vram_moe_layers_]: points to GPU VRAM hot slab
     //   - Overflow layers [vram_moe_layers_+1..41]: points to mapped Pinned-Host DDR4 slab (0 extra kernels!)
+    //   - When 41-layer Expert-Level LRU Cache is active: expert_ptrs[512] holds per-expert VRAM/Host pointers!
     const uint8_t* expert_slab_ptr = nullptr;
     int32_t        layer_slot_offset = 0;
+    const uint8_t* const* expert_ptrs = nullptr; // [512] L1-cached per-expert VRAM/Host ptr table (nullptr if 41/41 VRAM)
+    uint8_t*       expert_touched = nullptr;     // [512] rank-0 zero-atomic touch bitmap for LRU promotion
 
     // Official 12-Layer DSA Compressed Indexer weights + 4-token partial group ring
     cuda_ops::DsaIndexerWeights dsa_idx;
@@ -976,6 +979,30 @@ private:
     size_t  expert_bytes_per_shard_ = 0;
     void*   h_host_expert_slab_[kMaxRanks] = {};
     uint8_t* d_host_expert_slab_[kMaxRanks] = {};
+
+    // 100% Lossless 41-Layer Global Expert-Level LRU Hot VRAM Cache (active only when vram_moe_layers_ < 41!)
+    //   Distributes VRAM slots uniformly across ALL 41 layers (e.g. 410/512 on 3x7900XTX, 249/512 on 2x7900XTX)
+    //   and promotes missed hot experts into VRAM via pipelined disjoint swaps at step boundaries (0 graph re-captures!).
+    static constexpr int32_t kSwapBounceSlots = 16;
+    bool     expert_cache_enabled_ = false;
+    bool     expert_shadow_host_ = false;          // True when full immutable host shadow fits in RAM -> 0-cost eviction!
+    int32_t  vram_per_layer_ = 512;
+    int32_t  host_per_layer_ = 0;
+    uint8_t** d_expert_ptrs_[kMaxRanks] = {};      // [41 * 512] GPU ptr table (164 KiB/GPU)
+    uint8_t** h_expert_ptrs_[kMaxRanks] = {};      // [41 * 512] pinned host mirror for 8us async H2D
+    uint8_t*  h_expert_touched_ = nullptr;         // [41 * 512] coherent mapped touch bitmap (20.5 KiB)
+    uint8_t*  d_expert_touched_ = nullptr;
+    void*     h_swap_bounce_[kMaxRanks] = {};      // [kSwapBounceSlots * shard_bytes] pinned swap buffer (non-shadow fallback)
+    std::vector<uint8_t>  exp_in_vram_;            // [41 * 512] 1=VRAM, 0=Host
+    std::vector<int32_t>  exp_slot_;               // [41 * 512] local slot in layer's VRAM or Host partition
+    std::vector<uint64_t> exp_lru_;                // [41 * 512] last-used clock tick
+    std::vector<uint8_t>  exp_miss_cnt_;           // [41 * 512] 2-hit admission counter (blocks 1-hit wonder thrash!)
+    uint64_t exp_lru_clock_ = 0;
+    int32_t  exp_swap_cursor_ = 0;
+    uint64_t exp_cache_hits_ = 0;
+    uint64_t exp_cache_misses_ = 0;
+    uint64_t exp_cache_swaps_ = 0;
+    void promote_hot_experts_lru(int32_t max_swaps, bool immediate_admit = false);
     int32_t vocab_off_[kMaxRanks] = {};
     int32_t vocab_cnt_[kMaxRanks] = {};
     int32_t max_h_loc_ = 16;

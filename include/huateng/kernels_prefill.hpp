@@ -236,7 +236,9 @@ void launch_sm75_w4a8_grouped_moe_prefill(
     const float* x_latent_fp32_M1536, float* y_latent_partial_M1536,
     MoePrefillWorkspace& ws,
     int32_t M, int32_t num_experts, int32_t topk,
-    int32_t dim, int32_t inter_local, float swiglu_limit, cudaStream_t stream);
+    int32_t dim, int32_t inter_local, float swiglu_limit, cudaStream_t stream,
+    const uint8_t* const* expert_ptrs = nullptr,
+    uint8_t* touched_layer = nullptr);
 
 } // namespace cuda_ops
 } // namespace huateng

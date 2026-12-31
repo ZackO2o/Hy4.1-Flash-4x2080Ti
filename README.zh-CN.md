@@ -154,7 +154,7 @@ HuaTeng 旗舰 CUDA 路线针对高性价比双路平台 + 4 张魔改 22GB 图�
 
 ## AMD Radeon RX 7900 XTX（RDNA 3 `gfx1100`）双/三/四卡专版
 
-> **同一套纯血 C++20 引擎 · 双平台原生支持 · CUDA 路线零回归**：HuaTeng 现已完整兼容 **AMD ROCm 7.1（`-DHUATENG_USE_HIP=ON -DAMDGPU_TARGETS=gfx1100`）**，原生集成 **RDNA 3 硬件 WMMA 矩阵核**、**通用 2 / 3 / 4 卡张量并行**、**动态分层 MoE 显存/锁页 DDR4 自动排布**、**1-Barrier PCIe 4.0 一致性自旋 AllReduce** 以及 **Group-128 INT8 2× 压缩 Prefill AllReduce**。与旗舰 `4× RTX 2080 Ti` 明确区分硬件与数据，全部实机实测、零水分！
+> **同一套纯血 C++20 引擎 · 双平台原生支持 · CUDA 路线零回归**：HuaTeng 完整兼容 **AMD ROCm 7.1（`-DHUATENG_USE_HIP=ON -DAMDGPU_TARGETS=gfx1100`）**，原生集成 **RDNA 3 硬件 WMMA + 0-LDS DPP 归约**、**通用 2 / 3 / 4 卡张量并行**、**100% 无损 41 层全局专家级 LRU Hot-VRAM 缓存**、**严格保序 `uint4` 顺序 Posted-Write PCIe 4.0 P2P Prefill AllReduce（`20.2 GB/s/卡`，0 DDR4 流量）** 与 **全卡 `350W` + `COMPUTE` 调优**。与旗舰 `4× RTX 2080 Ti` 明确区分硬件与数据，全部实机实测、零水分！
 
 <div align="center">
   <img src="./docs/images/amd_vs_nvidia_benchmarks.png" alt="HuaTeng 双平台实测对比：AMD RX 7900 XTX vs NVIDIA RTX 2080 Ti" width="100%"/>
@@ -162,30 +162,30 @@ HuaTeng 旗舰 CUDA 路线针对高性价比双路平台 + 4 张魔改 22GB 图�
 
 ### 实机逐项硬核对比：NVIDIA `4× RTX 2080 Ti` vs AMD `2× / 3× / 4× RX 7900 XTX`
 
-| 评测维度（同套 `Hy4.1-flash-INT4` 权重） | NVIDIA `4× RTX 2080 Ti 22GB`（CUDA SM75 · 41/41 显存 · NVLink2） | AMD `3× RX 7900 XTX 24GB`（ROCm 7.1 · **33/41 显存** · PCIe 4.0） | AMD `2× RX 7900 XTX 24GB`（ROCm 7.1 · **20/41 显存** · PCIe 4.0） | AMD `4× RX 7900 XTX 24GB`（ROCm 7.1 · **41/41 显存** · *预计*） |
+| 评测维度（同套 `Hy4.1-flash-INT4` 权重） | NVIDIA `4× RTX 2080 Ti 22GB`（CUDA SM75 · 41/41 显存 · NVLink2） | AMD `3× RX 7900 XTX 24GB`（ROCm 7.1 · **410/512 专家 LRU** · PCIe 4.0） | AMD `2× RX 7900 XTX 24GB`（ROCm 7.1 · **249/512 专家 LRU** · PCIe 4.0） | AMD `4× RX 7900 XTX 24GB`（ROCm 7.1 · **512/512 全显存** · *预计*） |
 | :--- | :---: | :---: | :---: | :---: |
-| **总显存与 41 层 MoE 分配** | `88 GiB` · `41/41` 全显存（0 溢出） | `72 GiB` · **`33/41` 显存 + `8/41` DDR4** | `48 GiB` · **`20/41` 显存 + `21/41` DDR4** | `96 GiB` · **`41/41` 全显存（0 溢出）** |
-| **基线解码（`M=1`，英文 / 中文）** | `~65–72 tok/s`（无投机） | **`49.9 / 50.3 tok/s`**（Graph 峰值 `53.5`） | **`23.1 / 23.8 tok/s`** | *~75–88 tok/s* |
-| **投机散文（中文 / 英文，`TVD=0`）** | **`129.4 / 112.2 tok/s`** | **`52.5 – 59.4 tok/s`**（中） / `48.0`（英） | **`29.8 tok/s`**（中） / **`27.0 tok/s`**（英） | *~105 – 135+ tok/s* |
-| **投机代码生成（`T=0.0`）** | **`169.3 tok/s`** | **`68.8 – 74.4 tok/s`** | **`28.7 tok/s`** | *~140 – 175+ tok/s* |
-| **投机代码重构 / 编辑** | **`305.0 tok/s`** | **`142.1 tok/s`**（`6.54 tok/step`） | **`46.7 – 49.3 tok/s`**（`4.23 tok/step`） | *~260 – 310+ tok/s* |
-| **连续批处理 `C=4` / `C=8` 聚合** | `~220+` / **`355.8 agg tok/s`** | **`93.8`** / **`122.1 agg tok/s`** | **`36.8`** / **`44.4 agg tok/s`** | *~210+ / ~300–360+ tok/s* |
-| **视觉 AnyRes-ViT `256×256`** | `20.6 ms` ViT · `70.7`（32K 多模态） | **`38.7 – 41.4 ms`** ViT · **`49.8 – 53.5 tok/s`** | **`50.9 ms`** ViT · **`25.1 tok/s`** | *~38 ms ViT · ~80+ tok/s* |
-| **冷 Prefill `N=2048` / `N=4096`** | **`4,428 tok/s`**（81K 达 `5,614`） | **`1,309.7`** / **`1,415.1 tok/s`** | **`579.3`** / **`669.0 tok/s`** | *~3,200 – 3,800+ tok/s* |
-| **热 SWA-Bridge `N=2048` / `N=4096`** | 82K L1-UVA `103 ms` | **`10,410 – 10,857`** / **`19,822.5 tok/s`** | **`3,938.1`** / **`7,846.9 tok/s`** | *~25,000+ tok/s* |
-| **线上全栈审计与对齐度** | **100% PASS**（`v1.5.2`） | **12 / 12 HTTP PASS**（18.6K 针 `1,222 tok/s`） | **NextTok `45813`/`54403` 逐位一致** | 插卡即用（`--tp 4`） |
+| **总显存与 41 层 MoE 缓存** | `88 GiB` · `41/41` 全显存（0 溢出） | `72 GiB` · **每层 `410/512` 显存（80.1%）+ LRU** | `48 GiB` · **每层 `249/512` 显存（48.6%）+ LRU** | `96 GiB` · **`512/512` 全显存（0 溢出）** |
+| **基线解码（`M=1`，英文 / 中文）** | `~65–72 tok/s`（无投机） | **`49.3 / 52.1 tok/s`** | **`25.9 / 27.0 tok/s`** | *~80–95 tok/s* |
+| **投机散文（中文 / 英文，`TVD=0`）** | **`129.4 / 112.2 tok/s`** | **`59.7 tok/s`**（中） / **`49.1 tok/s`**（英） | **`33.9 tok/s`**（中） / **`28.5 tok/s`**（英） | *~115 – 150+ tok/s* |
+| **投机代码生成（`T=0.0`）** | **`169.3 tok/s`** | **`68.4 tok/s`** | **`31.9 tok/s`** | *~150 – 190+ tok/s* |
+| **投机代码重构 / 编辑** | **`305.0 tok/s`** | **`163.8 tok/s`**（`6.07 tok/step`） | **`73.2 tok/s`**（`4.94 tok/step`） | *~280 – 340+ tok/s* |
+| **连续批处理 `C=4` / `C=8` 聚合** | `~220+` / **`355.8 agg tok/s`** | **`121.9`** / **`191.1 agg tok/s`** | **`47.3`** / **`59.6 agg tok/s`** | *~240+ / ~350–420+ tok/s* |
+| **视觉 AnyRes-ViT `256×256`** | `20.6 ms` ViT · `70.7`（32K 多模态） | **`40.99 ms`** ViT · **`55.0 tok/s`** | **`40.40 ms`** ViT · **`28.5 tok/s`** | *~38 ms ViT · ~85+ tok/s* |
+| **冷 Prefill `N=2048` / `N=4096`** | **`4,428 tok/s`**（81K 达 `5,614`） | **`2,204.7`** / **`2,468.9 tok/s`**（**`3.1×`**！） | **`761.1`** / **`902.4 tok/s`** | *~4,000 – 4,800+ tok/s* |
+| **热 SWA-Bridge `N=2048` / `N=4096`** | 82K L1-UVA `103 ms` | **`12,490.6`** / **`22,786.1 tok/s`** | **`4,066.8`** / **`8,023.8 tok/s`** | *~28,000+ tok/s* |
+| **线上全栈审计与对齐度** | **100% PASS**（`v1.5.2`） | **12 / 12 HTTP PASS**（18.6K 针 **`2,052 tok/s`**） | **NextTok `45813`/`54403` 逐位一致** | 插卡即用（`--tp 4`） |
 
 ### AMD RDNA 3 专属硬件拓扑与 2 / 3 / 4 卡配方总览
 
 <div align="center">
-  <img src="./docs/images/amd_rdna3_architecture.png" alt="HuaTeng AMD RDNA 3 硬件拓扑与 2/3/4 卡动态 MoE 分层配方" width="100%"/>
+  <img src="./docs/images/amd_rdna3_architecture.png" alt="HuaTeng AMD RDNA 3 硬件拓扑与 2/3/4 卡动态 MoE 专家级 LRU 配方" width="100%"/>
 </div>
 
 | 硬件模块 | AMD RDNA 3 实测平台配置（与 2080 Ti 服务器完全区分） | 在引擎中的关键角色 |
 | :--- | :--- | :--- |
-| **计算显卡** | **3× AMD Radeon RX 7900 XTX 24GB**（总计 `72 GiB VRAM`，`gfx1100`，单卡 `960 GB/s` GDDR6；预留第 4 槽即插即用 `96 GiB`） | 原生 Wave32 + 硬件 WMMA（`735 TOPS INT8` / `369 TFLOPS FP16`），支持 2/3/4 卡动态分层切分 |
-| **PCIe 互联** | **3 条独立 EPYC PCIe 4.0 x16 根复合体**（`16 GT/s`、**32 GiB Resizable BAR**、`GPU0/1` `350W`、`GPU2` `257W`） | 绕过 Zen 2 慢速 P2P（`4.37 GB/s`），直走锁页主机内存 1-Barrier Spin-AR（解码仅 `1.92 ms/步`）+ Prefill G128 INT8 2× 压缩 |
-| **CPU 与内存** | **单路 AMD EPYC 7K62**（48 核 96 线程，单 NUMA 0，`AVX2+FMA`）· **256 GB（可用 `247 GiB`）8 通道 ECC DDR4-2133** | 驻留 `118.2 GiB` Engram + `hipHostMallocMapped` 零拷贝 MoE 层（单卡 `27.96 GB/s`，3 卡聚合 `76–83 GB/s`）+ 1M UVA KV |
+| **计算显卡** | **3× AMD Radeon RX 7900 XTX 24GB**（总计 `72 GiB VRAM`，`gfx1100`，单卡 `960 GB/s` GDDR6；预留第 4 槽即插即用 `96 GiB`） | 原生 Wave32 + 硬件 WMMA + 0-LDS DPP、41 层全局专家级 LRU 缓存（0 溢出、0 Wave64） |
+| **PCIe 互联** | **3 条独立 EPYC PCIe 4.0 x16 根复合体**（`16 GT/s`、**32 GiB Resizable BAR**、**全 3 卡解锁 `350.0W`** + `COMPUTE` + 禁用 RunPM） | Prefill 走严格保序 `uint4` Posted-Write P2P G128-INT8 AR（`20.2 GB/s/卡`，0 DDR4）；解码走 1-Barrier Host Spin-AR（`1.92 ms/步`） |
+| **CPU 与内存** | **单路 AMD EPYC 7K62**（48 核 96 线程，单 NUMA 0，`AVX2+FMA`）· **256 GB（可用 `247 GiB`）8 通道 ECC DDR4-2133** | `118.2 GiB` Engram **100% 驻留 DDR4 Page Cache** + 轻量溢出区（TP=3 仅 `4.74 GiB/卡`）+ 1M UVA KV |
 | **无审查覆盖包** | **[`philbert440/Hy4.1-flash-Unchained-v5`](https://huggingface.co/philbert440/Hy4.1-flash-Unchained-v5)**（`792 MiB`，`L10..L41` 精确 16 路 BF16 Writers） | 加载期直接原地融合进稠密 FP16 权重，**0 额外显存、0 运行时延迟损耗** |
 | **系统与一键脚本** | **Ubuntu 24.04 LTS** · **ROCm `7.1.0`**（`hipcc`）· **CMake + Ninja** | 开箱即用 [`scripts/hw_tune_amd.sh`](./scripts/hw_tune_amd.sh) + [`scripts/start_huateng_amd.sh`](./scripts/start_huateng_amd.sh) |
 
@@ -194,11 +194,11 @@ HuaTeng 旗舰 CUDA 路线针对高性价比双路平台 + 4 张魔改 22GB 图�
 cmake -S . -B build_hip -G Ninja -DCMAKE_BUILD_TYPE=Release -DHUATENG_USE_HIP=ON -DAMDGPU_TARGETS=gfx1100
 cmake --build build_hip -j$(nproc)
 
-# 2. 锁定 AMD DPM=high（FCLK 2301 / MCLK 1249 MHz 满血频率）并按卡数一键启停不同配方：
+# 2. 全卡解锁 350W + COMPUTE 档 + DPM=high，并按卡数一键启停不同配方（Tier-1 8192 显存 KV，Tier-2 UVA 自动扩至 1M）：
 sudo ./scripts/hw_tune_amd.sh
-./scripts/start_huateng_amd.sh 3 /models/Hy4.1-flash-INT4 8080 1048576   # 配方 B：3× RX 7900 XTX（33/41 显存）
-./scripts/start_huateng_amd.sh 2 /models/Hy4.1-flash-INT4 8080 1048576   # 配方 A：2× RX 7900 XTX（20/41 显存）
-./scripts/start_huateng_amd.sh 4 /models/Hy4.1-flash-INT4 8080 1048576   # 配方 C：4× RX 7900 XTX（41/41 全显存）
+./scripts/start_huateng_amd.sh 3 /models/Hy4.1-flash-INT4 8080   # 配方 B：3× RX 7900 XTX（410/512 专家 LRU）
+./scripts/start_huateng_amd.sh 2 /models/Hy4.1-flash-INT4 8080   # 配方 A：2× RX 7900 XTX（249/512 专家 LRU）
+./scripts/start_huateng_amd.sh 4 /models/Hy4.1-flash-INT4 8080   # 配方 C：4× RX 7900 XTX（512/512 全显存）
 ```
 
 > 完整的 AMD RDNA 3 硬件压测微基准、非 2 次幂 TP=3 设计与 2/3/4 卡部署专篇请参见 **[docs/AMD_RDNA3_GUIDE.md](./docs/AMD_RDNA3_GUIDE.md)**。

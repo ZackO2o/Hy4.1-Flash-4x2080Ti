@@ -275,7 +275,9 @@ void launch_sm75_tp4_moe_verify_smallM(
     const half* x_latent_fp16_M1536, float* y_latent_partial_M1536,
     SpecMoeWorkspace& ws,
     int32_t M, int32_t topk, int32_t dim, int32_t inter_local, float swiglu_limit,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const uint8_t* const* expert_ptrs = nullptr,
+    uint8_t* touched_layer = nullptr);
 
 // Zero-Borrow W4A8 __dp4a M=1 Intra-Expert TP=4 LatentMoE (575 GB/s sustained, cos_sim=1.000000!)
 void launch_sm75_tp4_moe_m1_w4a8(
@@ -284,7 +286,9 @@ void launch_sm75_tp4_moe_m1_w4a8(
     const half* x_latent_fp16_1536, float* y_latent_partial_1536,
     SpecMoeWorkspace& ws,
     int32_t topk, int32_t dim, int32_t inter_local, float swiglu_limit,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const uint8_t* const* expert_ptrs = nullptr,
+    uint8_t* touched_layer = nullptr);
 
 // Batched hc_head collapse for M <= 8 tokens -> hidden_M3072 FP32 + normed_M3072 FP16
 void launch_batched_hc_head_and_final_norm(

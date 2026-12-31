@@ -111,7 +111,7 @@
 
 ## AMD Radeon RX 7900 XTX (RDNA 3 `gfx1100`) エディション
 
-> **単一コードベースでデュアルプラットフォーム対応・CUDA 経路への影響ゼロ**：HuaTeng は **AMD ROCm 7.1（`-DHUATENG_USE_HIP=ON -DAMDGPU_TARGETS=gfx1100`）** をネイティブサポートし、**RDNA 3 ハードウェア WMMA**・**2 / 3 / 4 GPU 汎用テンソル並列**・**動的 MoE VRAM / Pinned-DDR4 階層配置**・**PCIe 4.0 コヒーレント AllReduce** を統合しました。NVIDIA `4× RTX 2080 Ti` 構成とは明確に分離した実測値とレシピを提供します。
+> **単一コードベースでデュアルプラットフォーム対応・CUDA 経路への影響ゼロ**：HuaTeng は **AMD ROCm 7.1（`-DHUATENG_USE_HIP=ON -DAMDGPU_TARGETS=gfx1100`）** をネイティブサポートし、**RDNA 3 ハードウェア WMMA + 0-LDS DPP**・**2 / 3 / 4 GPU 汎用テンソル並列**・**100% ロスレス 41 層グローバル Expert-LRU Hot VRAM キャッシュ**・**厳密順序付き `uint4` Posted-Write P2P Prefill AllReduce（`20.2 GB/s/GPU`、DDR4 ゼロ）** を統合しました。NVIDIA `4× RTX 2080 Ti` 構成とは明確に分離した実測値とレシピを提供します。
 
 <div align="center">
   <img src="./docs/images/amd_vs_nvidia_benchmarks.png" alt="HuaTeng AMD RX 7900 XTX vs NVIDIA RTX 2080 Ti 実測比較" width="100%"/>
@@ -119,15 +119,15 @@
 
 ### 実測比較：NVIDIA `4× RTX 2080 Ti` vs AMD `2× / 3× / 4× RX 7900 XTX`
 
-| ベンチマーク項目 | NVIDIA `4× RTX 2080 Ti 22GB` (CUDA · 41/41 VRAM) | AMD `3× RX 7900 XTX 24GB` (ROCm · **33/41 VRAM**) | AMD `2× RX 7900 XTX 24GB` (ROCm · **20/41 VRAM**) | AMD `4× RX 7900 XTX 24GB` (ROCm · **41/41 VRAM** · *予測*) |
+| ベンチマーク項目 | NVIDIA `4× RTX 2080 Ti 22GB` (CUDA · 41/41 VRAM) | AMD `3× RX 7900 XTX 24GB` (ROCm · **410/512 Expert-LRU**) | AMD `2× RX 7900 XTX 24GB` (ROCm · **249/512 Expert-LRU**) | AMD `4× RX 7900 XTX 24GB` (ROCm · **512/512 VRAM** · *予測*) |
 | :--- | :---: | :---: | :---: | :---: |
-| **VRAM / MoE 階層** | `88 GiB` · `41/41` VRAM | `72 GiB` · **`33/41` VRAM + `8/41` DDR4** | `48 GiB` · **`20/41` VRAM + `21/41` DDR4** | `96 GiB` · **`41/41` 100% VRAM** |
-| **ベース / 投機デコード** | **`129.4` ZH / `112.2` EN** | **`50.3` Base · `59.4` ZH · `74.4` Code** | **`23.8` Base · `29.8` ZH · `28.7` Code** | *~105–135+ tok/s* |
-| **コード編集 / リファクタリング** | **`305.0 tok/s`** | **`142.1 tok/s`** (`6.54 tok/step`) | **`46.7 – 49.3 tok/s`** (`4.23 tok/step`) | *~260–310+ tok/s* |
-| **連続バッチ `C=4` / `C=8`** | `~220+` / **`355.8 agg tok/s`** | **`93.8`** / **`122.1 agg tok/s`** | **`36.8`** / **`44.4 agg tok/s`** | *~210+ / ~300–360+ tok/s* |
-| **Cold Prefill `N=2048` / `4096`** | **`4,428 tok/s`** (`5,614` @ 81K) | **`1,309.7`** / **`1,415.1 tok/s`** | **`579.3`** / **`669.0 tok/s`** | *~3,200–3,800+ tok/s* |
-| **Warm SWA-Bridge `N=4096`** | `103 ms` @ 82K L1-UVA | **`19,822.5 tok/s`** (`206.6 ms`) | **`7,846.9 tok/s`** (`522.0 ms`) | *~25,000+ tok/s* |
-| **本番 HTTP 監査・精度一致** | **100% PASS** (`v1.5.2`) | **12 / 12 PASS** (`18.6K` 針 `1,222 tok/s`) | **TP2==TP3 完全ビット一致** (`45813`/`54403`) | プラグ＆プレイ (`--tp 4`) |
+| **VRAM / MoE 階層** | `88 GiB` · `41/41` VRAM | `72 GiB` · **`410/512/L` VRAM (80.1%) + LRU** | `48 GiB` · **`249/512/L` VRAM (48.6%) + LRU** | `96 GiB` · **`512/512/L` 100% VRAM** |
+| **ベース / 投機デコード** | **`129.4` ZH / `112.2` EN** | **`52.1` Base · `59.7` ZH · `68.4` Code** | **`27.0` Base · `33.9` ZH · `31.9` Code** | *~115–150+ tok/s* |
+| **コード編集 / リファクタリング** | **`305.0 tok/s`** | **`163.8 tok/s`** (`6.07 tok/step`) | **`73.2 tok/s`** (`4.94 tok/step`) | *~280–340+ tok/s* |
+| **連続バッチ `C=4` / `C=8`** | `~220+` / **`355.8 agg tok/s`** | **`121.9`** / **`191.1 agg tok/s`** | **`47.3`** / **`59.6 agg tok/s`** | *~240+ / ~350–420+ tok/s* |
+| **Cold Prefill `N=2048` / `4096`** | **`4,428 tok/s`** (`5,614` @ 81K) | **`2,204.7`** / **`2,468.9 tok/s`** (**`3.1×`**) | **`761.1`** / **`902.4 tok/s`** | *~4,000–4,800+ tok/s* |
+| **Warm SWA-Bridge `N=4096`** | `103 ms` @ 82K L1-UVA | **`22,786.1 tok/s`** (`179.8 ms`) | **`8,023.8 tok/s`** (`510.5 ms`) | *~28,000+ tok/s* |
+| **本番 HTTP 監査・精度一致** | **100% PASS** (`v1.5.2`) | **12 / 12 PASS** (`18.6K` 針 **`2,052 tok/s`**) | **TP2==TP3 完全ビット一致** (`45813`/`54403`) | プラグ＆プレイ (`--tp 4`) |
 
 <div align="center">
   <img src="./docs/images/amd_rdna3_architecture.png" alt="HuaTeng AMD RDNA 3 ハードウェアトポロジ＆2/3/4 GPU レシピ" width="100%"/>

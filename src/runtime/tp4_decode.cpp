@@ -231,7 +231,8 @@ void Hy41Tp4Runner::record_decode_layer_on_rank(int32_t r, int32_t l,
                 cuda_ops::launch_sm75_tp4_moe_m1_w4a8(
                     slab_base, bytes_per_shard, w.layer_slot_offset, buf.topk_ids, buf.topk_weights,
                     buf.latent_in, buf.latent_partial, sp.moe_ws,
-                    cfg_.num_experts_per_tok, cfg_.routed_expert_hidden_size, inter_local, cfg_.swiglu_limit, stream);
+                    cfg_.num_experts_per_tok, cfg_.routed_expert_hidden_size, inter_local, cfg_.swiglu_limit, stream,
+                    w.expert_ptrs, w.expert_touched);
 
                 // Fused NVLink Pair-Reduce (or Local-Only on PCIe) + Dual Quant + Linear FFN Rank-2 Uncensor
                 int8_t* a_i8 = sp.x_i8_MK;
@@ -287,7 +288,8 @@ void Hy41Tp4Runner::record_decode_layer_on_rank(int32_t r, int32_t l,
                     slab_base, bytes_per_shard, w.layer_slot_offset, buf.topk_ids, buf.topk_weights,
                     buf.latent_in, buf.mid_batched_16xI, buf.latent_partial,
                     cfg_.routed_expert_hidden_size, inter_local,
-                    cfg_.num_experts_per_tok, cfg_.swiglu_limit, stream);
+                    cfg_.num_experts_per_tok, cfg_.swiglu_limit, stream,
+                    w.expert_ptrs);
                 comm_.nvlink_pair_allreduce_fp32(r, buf.latent_partial, cfg_.routed_expert_hidden_size, stream);
                 cuda_ops::launch_sm75_cert_int8_gate_up_swiglu_smallM(
                     w.shared_gate_i8, w.shared_gate_scales, w.shared_up_i8, w.shared_up_scales,
@@ -502,6 +504,7 @@ int32_t Hy41Tp4Runner::run_single_token_top64(int32_t token_id, int32_t pos,
         }
     }
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    promote_hot_experts_lru(4);
 
     std::pair<float, int32_t> cands[256];
     int n_c = 0;
@@ -566,6 +569,7 @@ int32_t Hy41Tp4Runner::run_single_token_json_fsm(int32_t token_id, int32_t pos,
         }
     }
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    promote_hot_experts_lru(4);
 
     // Tier 1: O(256) CPU FSM legality filter on exact FP16 Top-256 candidates (<3 us!)
     std::pair<float, int32_t> legal[256];
@@ -650,6 +654,7 @@ int32_t Hy41Tp4Runner::run_single_token(int32_t token_id, int32_t pos,
             }
         }
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        promote_hot_experts_lru(4);
         return h_step_->next_token_out;
     }
 
@@ -699,7 +704,179 @@ int32_t Hy41Tp4Runner::run_single_token(int32_t token_id, int32_t pos,
         }
     }
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    promote_hot_experts_lru(4);
     return greedy ? h_step_->next_token_out : 0;
+}
+
+void Hy41Tp4Runner::promote_hot_experts_lru(int32_t max_swaps, bool immediate_admit) {
+    if (!expert_cache_enabled_ || !h_expert_touched_ || max_swaps <= 0) return;
+    const int32_t num_moe_layers = cfg_.num_hidden_layers - cfg_.first_k_dense_replace;
+    const int32_t E = cfg_.n_routed_experts;
+    const size_t total_e = static_cast<size_t>(num_moe_layers) * static_cast<size_t>(E);
+    const size_t shard_bytes = expert_bytes_per_shard_;
+
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    ++exp_lru_clock_;
+
+    struct SwapItem {
+        int32_t moe_idx;
+        int32_t e_in;
+        int32_t e_out;
+        int32_t v_slot;
+        int32_t h_slot;
+    };
+    std::vector<SwapItem> swaps;
+    swaps.reserve(static_cast<size_t>(std::min<int32_t>(max_swaps, 256)));
+
+    // Pass 1: Update LRU clocks & telemetry for all touched experts across all 41 layers.
+    //   2-Hit Admission Filter (when !immediate_admit): blocks 1-hit wonder thrash so warm experts stay hot!
+    const int32_t start_m = exp_swap_cursor_ % num_moe_layers;
+    for (int32_t step = 0; step < num_moe_layers; ++step) {
+        const int32_t m = (start_m + step) % num_moe_layers;
+        const size_t base = static_cast<size_t>(m) * static_cast<size_t>(E);
+        const uint8_t* t_row = h_expert_touched_ + base;
+        for (int32_t e = 0; e < E; ++e) {
+            if (t_row[e] == 0) continue;
+            const size_t idx = base + static_cast<size_t>(e);
+            exp_lru_[idx] = exp_lru_clock_;
+            if (exp_in_vram_[idx]) {
+                ++exp_cache_hits_;
+            } else {
+                ++exp_cache_misses_;
+                if (!immediate_admit && exp_cache_swaps_ >= 800) {
+                    if (exp_miss_cnt_[idx] < 255) ++exp_miss_cnt_[idx];
+                    if (exp_miss_cnt_[idx] < 2) continue; // Steady-state 2-hit admission blocks 1-hit wonder thrash!
+                }
+                if (static_cast<int32_t>(swaps.size()) < max_swaps) {
+                    int32_t victim = -1;
+                    uint64_t min_lru = ~uint64_t(0);
+                    for (int32_t cand = 0; cand < E; ++cand) {
+                        const size_t cidx = base + static_cast<size_t>(cand);
+                        if (exp_in_vram_[cidx] && h_expert_touched_[cidx] == 0 && exp_lru_[cidx] < min_lru) {
+                            min_lru = exp_lru_[cidx];
+                            victim = cand;
+                        }
+                    }
+                    if (victim >= 0) {
+                        h_expert_touched_[base + static_cast<size_t>(victim)] = 2;
+                        exp_miss_cnt_[idx] = 0;
+                        exp_miss_cnt_[base + static_cast<size_t>(victim)] = 0;
+                        swaps.push_back({m, e, victim, exp_slot_[base + static_cast<size_t>(victim)], exp_slot_[idx]});
+                    }
+                }
+            }
+        }
+    }
+    if (!swaps.empty()) {
+        exp_swap_cursor_ = (swaps.back().moe_idx + 1) % num_moe_layers;
+    }
+
+    // Clear touch bitmap BEFORE next GPU step launches!
+    std::memset(h_expert_touched_, 0, total_e);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+
+    if (swaps.empty()) return;
+
+    const int32_t n_swaps = static_cast<int32_t>(swaps.size());
+    if (expert_shadow_host_) {
+        // ZERO-EVICTION IMMUTABLE HOST-SHADOW FAST PATH:
+        //   - Eviction = 0 bytes (e_out is ALREADY permanently in h_host_expert_slab_[r][base + e_out]!)
+        //   - Promotion = single 58us 1-way async H2D on streams_[r] (ZERO D2H, ZERO CPU memcpy, ZERO sync!)
+        for (int r = 0; r < num_ranks_; ++r) {
+            cudaSetDevice(r);
+            uint8_t* v_slab = static_cast<uint8_t*>(mem_->get_slab_base(r));
+            uint8_t* h_slab = static_cast<uint8_t*>(h_host_expert_slab_[r]);
+            uint8_t* d_slab = d_host_expert_slab_[r];
+            for (int32_t i = 0; i < n_swaps; ++i) {
+                const auto& sw = swaps[static_cast<size_t>(i)];
+                const size_t base  = static_cast<size_t>(sw.moe_idx) * static_cast<size_t>(E);
+                const size_t v_off = (static_cast<size_t>(sw.moe_idx) * static_cast<size_t>(vram_per_layer_) + static_cast<size_t>(sw.v_slot)) * shard_bytes;
+                const size_t h_in  = (base + static_cast<size_t>(sw.e_in))  * shard_bytes;
+                const size_t h_out = (base + static_cast<size_t>(sw.e_out)) * shard_bytes;
+                uint8_t* v_ptr = v_slab + v_off;
+                cudaMemcpyAsync(v_ptr, h_slab + h_in, shard_bytes, cudaMemcpyHostToDevice, streams_[r]);
+                h_expert_ptrs_[r][base + static_cast<size_t>(sw.e_in)]  = v_ptr;
+                h_expert_ptrs_[r][base + static_cast<size_t>(sw.e_out)] = d_slab + h_out;
+            }
+            cudaMemcpyAsync(d_expert_ptrs_[r], h_expert_ptrs_[r],
+                            total_e * sizeof(uint8_t*), cudaMemcpyHostToDevice, streams_[r]);
+        }
+        for (int32_t i = 0; i < n_swaps; ++i) {
+            const auto& sw = swaps[static_cast<size_t>(i)];
+            const size_t base = static_cast<size_t>(sw.moe_idx) * static_cast<size_t>(E);
+            exp_in_vram_[base + static_cast<size_t>(sw.e_in)]  = 1;
+            exp_slot_[base + static_cast<size_t>(sw.e_in)]     = sw.v_slot;
+            exp_in_vram_[base + static_cast<size_t>(sw.e_out)] = 0;
+            exp_slot_[base + static_cast<size_t>(sw.e_out)]    = sw.e_out;
+        }
+    } else {
+        // Low-RAM fallback: pipelined disjoint VRAM <-> Host bounce swaps
+        for (int32_t b0 = 0; b0 < n_swaps; b0 += kSwapBounceSlots) {
+            const int32_t cnt = std::min<int32_t>(kSwapBounceSlots, n_swaps - b0);
+            for (int r = 0; r < num_ranks_; ++r) {
+                cudaSetDevice(r);
+                uint8_t* v_slab = static_cast<uint8_t*>(mem_->get_slab_base(r));
+                uint8_t* h_slab = static_cast<uint8_t*>(h_host_expert_slab_[r]);
+                uint8_t* d_slab = d_host_expert_slab_[r];
+                uint8_t* bounce = static_cast<uint8_t*>(h_swap_bounce_[r]);
+                for (int32_t i = 0; i < cnt; ++i) {
+                    const auto& sw = swaps[static_cast<size_t>(b0 + i)];
+                    const size_t v_off = (static_cast<size_t>(sw.moe_idx) * static_cast<size_t>(vram_per_layer_) + static_cast<size_t>(sw.v_slot)) * shard_bytes;
+                    const size_t h_off = (static_cast<size_t>(sw.moe_idx) * static_cast<size_t>(host_per_layer_) + static_cast<size_t>(sw.h_slot)) * shard_bytes;
+                    uint8_t* v_ptr = v_slab + v_off;
+                    uint8_t* h_ptr = h_slab + h_off;
+                    uint8_t* d_ptr = d_slab + h_off;
+                    uint8_t* b_ptr = bounce + static_cast<size_t>(i) * shard_bytes;
+                    cudaMemcpyAsync(b_ptr, v_ptr, shard_bytes, cudaMemcpyDeviceToHost, streams_[r]);
+                    cudaMemcpyAsync(v_ptr, h_ptr, shard_bytes, cudaMemcpyHostToDevice, streams_[r]);
+                    const size_t base = static_cast<size_t>(sw.moe_idx) * static_cast<size_t>(E);
+                    h_expert_ptrs_[r][base + static_cast<size_t>(sw.e_in)]  = v_ptr;
+                    h_expert_ptrs_[r][base + static_cast<size_t>(sw.e_out)] = d_ptr;
+                }
+            }
+            for (int r = 0; r < num_ranks_; ++r) {
+                cudaSetDevice(r);
+                check_cuda_watchdog(cudaStreamSynchronize(streams_[r]), "expert_lru_swap_dma", r);
+            }
+            #pragma omp parallel for schedule(static) num_threads(num_ranks_)
+            for (int r = 0; r < num_ranks_; ++r) {
+                uint8_t* h_slab = static_cast<uint8_t*>(h_host_expert_slab_[r]);
+                uint8_t* bounce = static_cast<uint8_t*>(h_swap_bounce_[r]);
+                for (int32_t i = 0; i < cnt; ++i) {
+                    const auto& sw = swaps[static_cast<size_t>(b0 + i)];
+                    const size_t h_off = (static_cast<size_t>(sw.moe_idx) * static_cast<size_t>(host_per_layer_) + static_cast<size_t>(sw.h_slot)) * shard_bytes;
+                    std::memcpy(h_slab + h_off, bounce + static_cast<size_t>(i) * shard_bytes, shard_bytes);
+                }
+            }
+            for (int32_t i = 0; i < cnt; ++i) {
+                const auto& sw = swaps[static_cast<size_t>(b0 + i)];
+                const size_t base = static_cast<size_t>(sw.moe_idx) * static_cast<size_t>(E);
+                exp_in_vram_[base + static_cast<size_t>(sw.e_in)]  = 1;
+                exp_slot_[base + static_cast<size_t>(sw.e_in)]     = sw.v_slot;
+                exp_in_vram_[base + static_cast<size_t>(sw.e_out)] = 0;
+                exp_slot_[base + static_cast<size_t>(sw.e_out)]    = sw.h_slot;
+            }
+        }
+        for (int r = 0; r < num_ranks_; ++r) {
+            cudaSetDevice(r);
+            cudaMemcpyAsync(d_expert_ptrs_[r], h_expert_ptrs_[r],
+                            total_e * sizeof(uint8_t*), cudaMemcpyHostToDevice, streams_[r]);
+        }
+    }
+    exp_cache_swaps_ += static_cast<uint64_t>(n_swaps);
+
+    static const bool log_lru = (std::getenv("HUATENG_EXPERT_CACHE_LOG") != nullptr &&
+                                 std::atoi(std::getenv("HUATENG_EXPERT_CACHE_LOG")) != 0);
+    if (log_lru && (exp_lru_clock_ % 25 == 0)) {
+        const uint64_t tot = exp_cache_hits_ + exp_cache_misses_;
+        std::printf("[HuaTeng Expert-LRU] tick=%llu hits=%llu/%llu (%.2f%%) total_swaps=%llu (last=%d)\n",
+                    static_cast<unsigned long long>(exp_lru_clock_),
+                    static_cast<unsigned long long>(exp_cache_hits_),
+                    static_cast<unsigned long long>(tot),
+                    tot ? (100.0 * static_cast<double>(exp_cache_hits_) / static_cast<double>(tot)) : 0.0,
+                    static_cast<unsigned long long>(exp_cache_swaps_), n_swaps);
+        std::fflush(stdout);
+    }
 }
 
 

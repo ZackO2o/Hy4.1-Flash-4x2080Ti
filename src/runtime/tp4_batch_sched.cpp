@@ -207,7 +207,8 @@ void Hy41Tp4Runner::record_batch_step_on_rank(int32_t r, int32_t B,
                 slab_base, bytes_per_shard, w.layer_slot_offset,
                 sp.topk_ids, sp.topk_weights, sp.latent_fp16, sp.latent_fp32,
                 sp.moe_ws, B, cfg_.num_experts_per_tok, cfg_.routed_expert_hidden_size,
-                inter_local, cfg_.swiglu_limit, stream);
+                inter_local, cfg_.swiglu_limit, stream,
+                w.expert_ptrs, w.expert_touched);
             bmark(7);
 
             // Fused NVLink Pair-Reduce + Hidden-Latency Dual Quant + Linear FFN Rank-2 Uncensor (-77 kernels!)
@@ -460,6 +461,7 @@ void Hy41Tp4Runner::step_batch_tp4(int32_t B, const int32_t* tok_ids, const int3
         for (auto& th : ths) th.join();
     }
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    promote_hot_experts_lru(6);
 
     if (use_per_slot_top256) {
         static const std::vector<int32_t> kEmptyHist;

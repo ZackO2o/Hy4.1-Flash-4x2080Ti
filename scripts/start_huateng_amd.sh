@@ -5,10 +5,10 @@ set -euo pipefail
 # Usage:
 #   ./scripts/start_huateng_amd.sh [2|3|4|auto] [MODEL_DIR] [PORT] [MAX_SEQ]
 #
-# Recipes (24 GiB/GPU RX 7900 XTX, Dynamic VRAM/Pinned-DDR4 MoE Tiering):
-#   Recipe A (--tp 2, 48 GiB VRAM) : 20/41 MoE layers VRAM + 21/41 Mapped Pinned DDR4
-#   Recipe B (--tp 3, 72 GiB VRAM) : 33/41 MoE layers VRAM +  8/41 Mapped Pinned DDR4
-#   Recipe C (--tp 4, 96 GiB VRAM) : 41/41 MoE layers 100% VRAM (Zero Host MoE Spill)
+# Recipes (24 GiB/GPU RX 7900 XTX, 41-Layer Global Expert-Level LRU Hot VRAM Cache):
+#   Recipe A (--tp 2, 48 GiB VRAM) : 41/41 Expert-LRU (249/512 VRAM = 48.6% + Mapped Pinned DDR4)
+#   Recipe B (--tp 3, 72 GiB VRAM) : 41/41 Expert-LRU (410/512 VRAM = 80.1% + Mapped Pinned DDR4)
+#   Recipe C (--tp 4, 96 GiB VRAM) : 41/41 MoE layers 100% VRAM (512/512, Zero Host MoE Spill)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -17,7 +17,7 @@ BIN="${HUATENG_BIN:-${ROOT_DIR}/build_hip/huateng}"
 RECIPE="${1:-auto}"
 MODEL_DIR="${2:-/models/Hy4.1-flash-INT4}"
 PORT="${3:-8080}"
-MAX_SEQ="${4:-1048576}"
+MAX_SEQ="${4:-8192}" # Tier-1 VRAM KV slots (Tier-2 Pinned UVA automatically scales to 1,048,576 tokens!)
 UNCENSOR_PATH="${HUATENG_UNCENSOR_PATH:-/models/adapters/hy41_uncensor_v5_writers.safetensors}"
 
 if [ ! -x "${BIN}" ]; then
@@ -54,6 +54,11 @@ elif command -v rocm-smi >/dev/null 2>&1; then
   rocm-smi --setperflevel high >/dev/null 2>&1 || true
 fi
 
+# Recommended ROCm / OpenMP runtime defaults for multi-GPU RDNA 3
+export GPU_MAX_HW_QUEUES="${GPU_MAX_HW_QUEUES:-8}"
+export HSA_ENABLE_SDMA="${HSA_ENABLE_SDMA:-1}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-16}"
+
 # On >=235 GiB RAM hosts, keep page cache warm for fast restarts (~25s reload on SATA SSD)
 RAM_GIB=$(awk '/MemTotal:/ {printf "%d", $2/1048576}' /proc/meminfo 2>/dev/null || echo 0)
 if [ -z "${HUATENG_KEEP_PAGE_CACHE:-}" ] && [ "${RAM_GIB}" -ge 235 ]; then
@@ -66,8 +71,8 @@ if [ -n "${UNCENSOR_PATH}" ] && [ -e "${UNCENSOR_PATH}" ]; then
 fi
 
 case "${TP}" in
-  2) RECIPE_DESC="Recipe A (2x RX 7900 XTX 48 GiB | 20/41 VRAM + 21/41 Mapped DDR4 MoE)" ;;
-  3) RECIPE_DESC="Recipe B (3x RX 7900 XTX 72 GiB | 33/41 VRAM +  8/41 Mapped DDR4 MoE)" ;;
+  2) RECIPE_DESC="Recipe A (2x RX 7900 XTX 48 GiB | 41/41 Expert-LRU 249/512 VRAM + Pinned DDR4)" ;;
+  3) RECIPE_DESC="Recipe B (3x RX 7900 XTX 72 GiB | 41/41 Expert-LRU 410/512 VRAM + Pinned DDR4)" ;;
   4) RECIPE_DESC="Recipe C (4x RX 7900 XTX 96 GiB | 41/41 100% VRAM MoE, Zero Host Spill)" ;;
 esac
 
@@ -75,7 +80,7 @@ echo "[HuaTeng AMD RDNA 3] Launching Native C++20/HIP (gfx1100) Inference Server
 echo "  Recipe   : ${RECIPE_DESC}"
 echo "  Model    : ${MODEL_DIR}"
 echo "  Uncensor : ${UNCENSOR_PATH:-default/off}"
-echo "  Max Seq  : ${MAX_SEQ}"
+echo "  Max Seq  : ${MAX_SEQ} VRAM (Tier-2 UVA auto-scales to 1,048,576)"
 echo "  PageCache: HUATENG_KEEP_PAGE_CACHE=${HUATENG_KEEP_PAGE_CACHE:-0} (Host RAM: ${RAM_GIB} GiB)"
 echo "  Listen   : http://0.0.0.0:${PORT}"
 echo "  APIs     : /v1/chat/completions | /v1/responses | /v1/messages | /health | /metrics"

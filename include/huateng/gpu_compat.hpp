@@ -175,6 +175,8 @@ __device__ __forceinline__ void __syncwarp(unsigned /*mask*/ = 0xFFFFFFFFu) {
 
 template <typename T>
 __device__ __forceinline__ T __ldcs(const T* ptr) {
+    // Keep normal cache-allocating loads on RDNA 3 (gfx1100): allows 96MB/GPU Infinity Cache
+    // to cache DFly2.1 (230 MiB), dense weights, and coalesced 32-bit GEMV lines without uncached stalls!
     return *ptr;
 }
 

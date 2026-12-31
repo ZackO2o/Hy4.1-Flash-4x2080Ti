@@ -1074,8 +1074,12 @@ Hy41Tp4Runner::~Hy41Tp4Runner() {
         if (aux_start_ev_[r]){ cudaEventDestroy(aux_start_ev_[r]);    aux_start_ev_[r] = nullptr; }
         if (aux_done_ev_[r]) { cudaEventDestroy(aux_done_ev_[r]);     aux_done_ev_[r] = nullptr; }
         if (h_host_expert_slab_[r]) { cudaFreeHost(h_host_expert_slab_[r]); h_host_expert_slab_[r] = nullptr; d_host_expert_slab_[r] = nullptr; }
+        if (d_expert_ptrs_[r])      { cudaFree(d_expert_ptrs_[r]);          d_expert_ptrs_[r] = nullptr; }
+        if (h_expert_ptrs_[r])      { cudaFreeHost(h_expert_ptrs_[r]);      h_expert_ptrs_[r] = nullptr; }
+        if (h_swap_bounce_[r])      { cudaFreeHost(h_swap_bounce_[r]);      h_swap_bounce_[r] = nullptr; }
     }
     cudaSetDevice(0);
+    if (h_expert_touched_) { cudaFreeHost(h_expert_touched_); h_expert_touched_ = nullptr; d_expert_touched_ = nullptr; }
     if (ev_t0_) cudaEventDestroy(ev_t0_);
     if (ev_t1_) cudaEventDestroy(ev_t1_);
     if (ev_t2_) cudaEventDestroy(ev_t2_);
@@ -1322,8 +1326,90 @@ Status Hy41Tp4Runner::load_layer_experts_tp4(int32_t l, TieredMemoryManager& mem
     }
     for (auto& th : workers) th.join();
 
-    // Direct 1-shot bulk upload into VRAM slab (layers 0..vram_moe_layers_-1) OR Mapped Pinned-Host DDR4 slab!
+    // Direct 1-shot bulk upload into VRAM slab & Mapped Pinned-Host DDR4 slab!
     const int32_t moe_idx = l - cfg_.first_k_dense_replace;
+    if (expert_cache_enabled_) {
+        // 41-Layer Global Expert-Level LRU Hot VRAM Cache:
+        //   Pre-populate top vram_per_layer_ experts per layer sorted by e_score_correction_bias descending!
+        const auto* bias_mt = loader_.find("model.layers." + std::to_string(l) + ".mlp.gate.e_score_correction_bias");
+        std::vector<float> bias(static_cast<size_t>(E), 0.0f);
+        if (bias_mt) {
+            for (int32_t e = 0; e < E; ++e) bias[static_cast<size_t>(e)] = read_scale_val(bias_mt, static_cast<size_t>(e));
+        }
+        std::vector<int32_t> order(static_cast<size_t>(E));
+        for (int32_t e = 0; e < E; ++e) order[static_cast<size_t>(e)] = e;
+        std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+            return bias[static_cast<size_t>(a)] > bias[static_cast<size_t>(b)];
+        });
+
+        const size_t base_e = static_cast<size_t>(moe_idx) * static_cast<size_t>(E);
+        for (int32_t pos = 0; pos < vram_per_layer_; ++pos) {
+            const int32_t e = order[static_cast<size_t>(pos)];
+            exp_in_vram_[base_e + static_cast<size_t>(e)] = 1;
+            exp_slot_[base_e + static_cast<size_t>(e)]    = pos;
+            exp_lru_[base_e + static_cast<size_t>(e)]     = static_cast<uint64_t>(vram_per_layer_ - pos);
+        }
+        for (int32_t pos = 0; pos < host_per_layer_; ++pos) {
+            const int32_t e = order[static_cast<size_t>(vram_per_layer_ + pos)];
+            exp_in_vram_[base_e + static_cast<size_t>(e)] = 0;
+            exp_slot_[base_e + static_cast<size_t>(e)]    = expert_shadow_host_ ? e : pos;
+            exp_lru_[base_e + static_cast<size_t>(e)]     = 0;
+        }
+
+        std::vector<std::thread> up_ths;
+        up_ths.reserve(static_cast<size_t>(num_ranks_));
+        for (int r = 0; r < num_ranks_; ++r) {
+            up_ths.emplace_back([&, r]() {
+                cudaSetDevice(r);
+                const size_t v_layer_off = static_cast<size_t>(moe_idx) * static_cast<size_t>(vram_per_layer_) * shard_bytes;
+                uint8_t* v_base = static_cast<uint8_t*>(mem.get_slab_base(r)) + v_layer_off;
+
+                std::vector<uint8_t> v_stage(static_cast<size_t>(vram_per_layer_) * shard_bytes);
+                for (int32_t pos = 0; pos < vram_per_layer_; ++pos) {
+                    const int32_t e = order[static_cast<size_t>(pos)];
+                    std::memcpy(v_stage.data() + static_cast<size_t>(pos) * shard_bytes,
+                                rank_bufs[r].data() + static_cast<size_t>(e) * shard_bytes, shard_bytes);
+                    h_expert_ptrs_[r][base_e + static_cast<size_t>(e)] = v_base + static_cast<size_t>(pos) * shard_bytes;
+                }
+                if (!v_stage.empty()) {
+                    cudaMemcpy(v_base, v_stage.data(), v_stage.size(), cudaMemcpyHostToDevice);
+                }
+                if (expert_shadow_host_) {
+                    // Immutable full host shadow: ALL 512 experts stay permanently in h_host_expert_slab_[r][base_e + e]
+                    // -> eviction is a 0-byte pointer flip & promotion is a single 58us 1-way async H2D!
+                    const size_t h_layer_off = base_e * shard_bytes;
+                    std::memcpy(static_cast<uint8_t*>(h_host_expert_slab_[r]) + h_layer_off,
+                                rank_bufs[r].data(), rank_bufs[r].size());
+                    uint8_t* h_dev_base = d_host_expert_slab_[r] + h_layer_off;
+                    for (int32_t pos = 0; pos < host_per_layer_; ++pos) {
+                        const int32_t e = order[static_cast<size_t>(vram_per_layer_ + pos)];
+                        h_expert_ptrs_[r][base_e + static_cast<size_t>(e)] = h_dev_base + static_cast<size_t>(e) * shard_bytes;
+                    }
+                } else {
+                    const size_t h_layer_off = static_cast<size_t>(moe_idx) * static_cast<size_t>(host_per_layer_) * shard_bytes;
+                    uint8_t* h_host_base = static_cast<uint8_t*>(h_host_expert_slab_[r]) + h_layer_off;
+                    uint8_t* h_dev_base  = d_host_expert_slab_[r] + h_layer_off;
+                    for (int32_t pos = 0; pos < host_per_layer_; ++pos) {
+                        const int32_t e = order[static_cast<size_t>(vram_per_layer_ + pos)];
+                        std::memcpy(h_host_base + static_cast<size_t>(pos) * shard_bytes,
+                                    rank_bufs[r].data() + static_cast<size_t>(e) * shard_bytes, shard_bytes);
+                        h_expert_ptrs_[r][base_e + static_cast<size_t>(e)] = h_dev_base + static_cast<size_t>(pos) * shard_bytes;
+                    }
+                }
+                cudaMemcpy(d_expert_ptrs_[r] + base_e, h_expert_ptrs_[r] + base_e,
+                           static_cast<size_t>(E) * sizeof(uint8_t*), cudaMemcpyHostToDevice);
+
+                shards_[r][l].expert_slab_ptr   = static_cast<const uint8_t*>(mem.get_slab_base(r));
+                shards_[r][l].layer_slot_offset = 0;
+                shards_[r][l].expert_ptrs       = d_expert_ptrs_[r] + base_e;
+                shards_[r][l].expert_touched    = (r == 0) ? (d_expert_touched_ + base_e) : nullptr;
+                gpu_slots_used_[r] += vram_per_layer_;
+            });
+        }
+        for (auto& th : up_ths) th.join();
+        return Status::OK();
+    }
+
     const bool in_vram = (moe_idx < vram_moe_layers_);
     const int32_t slot_off = (in_vram ? moe_idx : (moe_idx - vram_moe_layers_)) * E;
     std::vector<std::thread> up_ths;
@@ -1563,13 +1649,80 @@ Status Hy41Tp4Runner::load_model(const std::string& model_dir,
         vram_moe_layers_ = std::clamp<int32_t>(std::atoi(env_vl), 0, num_moe_layers);
     }
     const int32_t host_moe_layers = num_moe_layers - vram_moe_layers_;
-    const size_t vram_bytes = static_cast<size_t>(vram_moe_layers_) * layer_bytes;
-    const size_t host_bytes = static_cast<size_t>(host_moe_layers) * layer_bytes;
-    std::printf("[HuaTeng TP=%d Tiering] %d/%d MoE layers in VRAM (%.2f GiB/GPU) + %d/%d in Mapped Pinned DDR4 (%.2f GiB/GPU)\n",
-                num_ranks_, vram_moe_layers_, num_moe_layers,
-                static_cast<double>(vram_bytes) / (1024.0 * 1024.0 * 1024.0),
-                host_moe_layers, num_moe_layers,
-                static_cast<double>(host_bytes) / (1024.0 * 1024.0 * 1024.0));
+    const char* env_ec = std::getenv("HUATENG_EXPERT_CACHE");
+    const bool want_expert_cache = (host_moe_layers > 0) && (!env_ec || std::atoi(env_ec) != 0);
+    size_t vram_bytes = static_cast<size_t>(vram_moe_layers_) * layer_bytes;
+    size_t host_bytes = static_cast<size_t>(host_moe_layers) * layer_bytes;
+
+    if (want_expert_cache) {
+        const int32_t E = cfg_.n_routed_experts; // 512
+        int32_t vpl = (vram_moe_layers_ * E) / num_moe_layers;
+        // On 3-GPU (72 GiB), cap to 410/512 (80.1%) to keep ~700 MiB free on GPU 0 so N=4096 prefill never spills!
+        if (num_ranks_ == 3 && vpl > 410) vpl = 410;
+        if (const char* env_vpl = std::getenv("HUATENG_VRAM_EXPERTS_PER_LAYER"); env_vpl && env_vpl[0] != '\0') {
+            vpl = std::clamp<int32_t>(std::atoi(env_vpl), 0, E);
+        }
+        if (vpl > 0 && vpl < E) {
+            expert_cache_enabled_ = true;
+            vram_per_layer_ = vpl;
+            host_per_layer_ = E - vpl;
+            vram_bytes = static_cast<size_t>(num_moe_layers) * static_cast<size_t>(vram_per_layer_) * shard_bytes;
+            // Only enable full immutable host shadow (71.3 GiB pinned) on >= 384 GiB servers so 118 GiB
+            // Engram mmap never gets evicted from Linux DDR4 page cache onto NVMe!
+            uint64_t total_ram_gib = 0;
+            if (FILE* mf = std::fopen("/proc/meminfo", "r")) {
+                char buf[256];
+                while (std::fgets(buf, sizeof(buf), mf)) {
+                    unsigned long long kb = 0;
+                    if (std::sscanf(buf, "MemTotal: %llu kB", &kb) == 1) {
+                        total_ram_gib = static_cast<uint64_t>(kb / (1024ULL * 1024ULL));
+                        break;
+                    }
+                }
+                std::fclose(mf);
+            }
+            const char* env_sh = std::getenv("HUATENG_EXPERT_SHADOW_HOST");
+            expert_shadow_host_ = env_sh ? (std::atoi(env_sh) != 0) : (total_ram_gib >= 384ULL);
+            host_bytes = expert_shadow_host_
+                ? total_expert_bytes
+                : (static_cast<size_t>(num_moe_layers) * static_cast<size_t>(host_per_layer_) * shard_bytes);
+            exp_in_vram_.assign(static_cast<size_t>(need_slots), 0);
+            exp_slot_.assign(static_cast<size_t>(need_slots), 0);
+            exp_lru_.assign(static_cast<size_t>(need_slots), 0);
+            exp_miss_cnt_.assign(static_cast<size_t>(need_slots), 0);
+            exp_lru_clock_ = static_cast<uint64_t>(vram_per_layer_) + 1;
+            exp_swap_cursor_ = 0;
+            exp_cache_hits_ = 0;
+            exp_cache_misses_ = 0;
+            exp_cache_swaps_ = 0;
+        }
+    }
+
+    if (expert_cache_enabled_) {
+        std::printf("[HuaTeng TP=%d Expert-LRU%s] 41/41 MoE layers cached: %d/%d experts/layer in VRAM (%.1f%%, %.2f GiB/GPU) + %s in Pinned DDR4 (%.2f GiB/GPU)\n",
+                    num_ranks_, expert_shadow_host_ ? "-ZeroEvict" : "",
+                    vram_per_layer_, cfg_.n_routed_experts,
+                    100.0 * static_cast<double>(vram_per_layer_) / static_cast<double>(cfg_.n_routed_experts),
+                    static_cast<double>(vram_bytes) / (1024.0 * 1024.0 * 1024.0),
+                    expert_shadow_host_ ? "512/layer immutable shadow" : (std::to_string(host_per_layer_) + "/layer overflow").c_str(),
+                    static_cast<double>(host_bytes) / (1024.0 * 1024.0 * 1024.0));
+    } else {
+        std::printf("[HuaTeng TP=%d Tiering] %d/%d MoE layers in VRAM (%.2f GiB/GPU) + %d/%d in Mapped Pinned DDR4 (%.2f GiB/GPU)\n",
+                    num_ranks_, vram_moe_layers_, num_moe_layers,
+                    static_cast<double>(vram_bytes) / (1024.0 * 1024.0 * 1024.0),
+                    host_moe_layers, num_moe_layers,
+                    static_cast<double>(host_bytes) / (1024.0 * 1024.0 * 1024.0));
+    }
+
+    if (expert_cache_enabled_) {
+        cudaSetDevice(0);
+        if (cudaHostAlloc(&h_expert_touched_, static_cast<size_t>(need_slots),
+                          cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+            return Status::Error("cudaHostAlloc failed for h_expert_touched_");
+        }
+        std::memset(h_expert_touched_, 0, static_cast<size_t>(need_slots));
+        cudaHostGetDevicePointer(&d_expert_touched_, h_expert_touched_, 0);
+    }
 
     for (int r = 0; r < num_ranks_; ++r) {
         cudaSetDevice(r);
@@ -1584,6 +1737,16 @@ Status Hy41Tp4Runner::load_model(const std::string& model_dir,
                 return Status::Error("cudaHostAlloc failed for pinned MoE overflow slab on GPU " + std::to_string(r));
             }
             cudaHostGetDevicePointer(&d_host_expert_slab_[r], h_host_expert_slab_[r], 0);
+        }
+        if (expert_cache_enabled_) {
+            if (cudaMalloc(&d_expert_ptrs_[r], static_cast<size_t>(need_slots) * sizeof(uint8_t*)) != cudaSuccess ||
+                cudaHostAlloc(&h_expert_ptrs_[r], static_cast<size_t>(need_slots) * sizeof(uint8_t*),
+                              cudaHostAllocPortable) != cudaSuccess ||
+                (!expert_shadow_host_ &&
+                 cudaHostAlloc(&h_swap_bounce_[r], static_cast<size_t>(kSwapBounceSlots) * shard_bytes,
+                               cudaHostAllocPortable) != cudaSuccess)) {
+                return Status::Error("Expert-LRU buffer alloc failed on GPU " + std::to_string(r));
+            }
         }
     }
 

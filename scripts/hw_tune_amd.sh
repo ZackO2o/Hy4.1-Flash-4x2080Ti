@@ -7,10 +7,23 @@ set -euo pipefail
 
 echo "[HuaTeng hw-tune-amd] Optimizing AMD RDNA 3 (RX 7900 XTX) host for peak PCIe 4.0 & MoE throughput..."
 
-# 1. Lock AMD GPU DPM performance level to 'high' (prevents 96 MHz idle MCLK / 1000 MHz FCLK downclocking)
+# 1. Disable PCIe runtime PM sleep + unlock 350W max cap + COMPUTE profile + DPM 'high'
+for d in /sys/class/drm/card*/device; do
+  [ -w "$d/power/control" ] && echo on > "$d/power/control" 2>/dev/null || true
+done
+for d in /sys/class/drm/card*/device/hwmon/hwmon*; do
+  if [ -r "$d/power1_cap_max" ] && [ -w "$d/power1_cap" ]; then
+    pmax=$(cat "$d/power1_cap_max" 2>/dev/null || true)
+    [ -n "$pmax" ] && echo "$pmax" > "$d/power1_cap" 2>/dev/null || true
+  fi
+done
 if command -v rocm-smi >/dev/null 2>&1; then
+  rocm-smi --setprofile 4 >/dev/null 2>&1 || true
   rocm-smi --setperflevel high >/dev/null 2>&1 || true
-  echo "  [GPU DPM] Locked performance level = high across all detected AMD GPUs:"
+  for d in /sys/class/drm/card*/device/power_dpm_force_performance_level; do
+    [ -w "$d" ] && echo high > "$d" 2>/dev/null || true
+  done
+  echo "  [GPU DPM + COMPUTE + 350W Cap + RunPM=off] Locked across all detected AMD GPUs:"
   rocm-smi --showperflevel --showclocks --showmaxpower 2>/dev/null | grep -E "GPU\[|Performance Level|fclk|mclk|sclk|socclk|Max Graphics Package Power" || true
 else
   echo "  [WARN] rocm-smi not found; skipping GPU DPM lock."

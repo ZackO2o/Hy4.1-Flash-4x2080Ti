@@ -144,7 +144,8 @@ void Hy41Tp4Runner::run_prefill_attn_out_and_mlp_on_rank(int32_t r, int32_t l, i
             slab_base, bytes_per_shard, w.layer_slot_offset,
             pf.topk_ids, pf.topk_weights, pf.latent_in_fp32, pf.latent_out_fp32,
             pf.moe_ws, M, cfg_.n_routed_experts, cfg_.num_experts_per_tok,
-            R_DIM, inter_local, cfg_.swiglu_limit, stream);
+            R_DIM, inter_local, cfg_.swiglu_limit, stream,
+            w.expert_ptrs, w.expert_touched);
         cuda_ops::launch_sm75_w8a8_shared_gate_up_swiglu_quant(
             pf.x_i8_MD, pf.x_scales_M,
             w.shared_gate_i8, w.shared_gate_scales,
@@ -836,7 +837,8 @@ int32_t Hy41Tp4Runner::prefill_tokens_batched(const std::vector<int32_t>& tokens
                             slab_base, bytes_per_shard, w.layer_slot_offset,
                             pf.topk_ids, pf.topk_weights, pf.latent_in_fp32, pf.latent_out_fp32,
                             pf.moe_ws, M, cfg_.n_routed_experts, cfg_.num_experts_per_tok,
-                            R_DIM, inter_local, cfg_.swiglu_limit, stream);
+                            R_DIM, inter_local, cfg_.swiglu_limit, stream,
+                            w.expert_ptrs, w.expert_touched);
                         pmark(9);
 
                         const float s_sdn = uncensor_loaded_ ? h_unc_scales_[l][1] : 0.0f;
@@ -1140,6 +1142,7 @@ int32_t Hy41Tp4Runner::prefill_tokens_batched(const std::vector<int32_t>& tokens
             });
         }
         for (auto& th : ths) th.join();
+        promote_hot_experts_lru(16, true);
     }
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     return greedy ? h_step_->next_token_out : 0;
@@ -1444,6 +1447,7 @@ bool Hy41Tp4Runner::prefill_packed_slots(const std::vector<std::vector<int32_t>>
     }
     for (auto& th : ths) th.join();
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    promote_hot_experts_lru(16, true);
 
     static const std::vector<int32_t> kEmptyHistPacked;
     out_first_toks.resize(B);
