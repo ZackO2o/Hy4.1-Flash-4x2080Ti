@@ -573,27 +573,21 @@ Status Hy41Tp4Runner::generate_multimodal(const std::string& prompt,
     const int32_t M = static_cast<int32_t>(mm_ids.size());
     const int32_t vram_max_seq = kv_caches_[0] ? kv_caches_[0]->max_vram_seq_len() : 8192;
     SamplingParams eff_sp = sp;
-    if (M >= kMaxUvaSeqLen - 2) {
+    if (M >= max_uva_seq_len_ - 2) {
         return Status::Error("Multimodal prompt length exceeds maximum context length");
     }
-    const int32_t max_allowed_gen = std::max(1, kMaxUvaSeqLen - M - 2);
+    const int32_t max_allowed_gen = std::max(1, max_uva_seq_len_ - M - 2);
     if (eff_sp.max_new_tokens > max_allowed_gen) eff_sp.max_new_tokens = max_allowed_gen;
 
     const bool need_uva_mm = (M + eff_sp.max_new_tokens > vram_max_seq);
     use_uva_kv_ = false;
     if (need_uva_mm) {
         int32_t target_uva = kInitUvaSeqLen;
-        while (target_uva < M + eff_sp.max_new_tokens && target_uva < kMaxUvaSeqLen) {
-            target_uva = std::min(kMaxUvaSeqLen, target_uva * 2);
+        while (target_uva < M + eff_sp.max_new_tokens && target_uva < max_uva_seq_len_) {
+            target_uva = std::min(max_uva_seq_len_, target_uva * 2);
         }
-        if (kv_caches_[0]->max_uva_seq_len() < target_uva) {
-            evict_batch_graphs(0);
-            evict_verify_graphs(0);
-        }
-        for (int r = 0; r < num_ranks_; ++r) {
-            Status ust = kv_caches_[r]->ensure_uva_pool(cfg_, r, target_uva);
-            if (!ust) return ust;
-        }
+        Status ust = grow_uva_pool_all_ranks(target_uva, 0);
+        if (!ust) return ust;
         use_uva_kv_ = true;
         if (M > 10560 && h_cpu_salience_gate_) {
             last_salience_prof_ = analyze_prompt_salience_cpu(mm_ids, tokenizer_, std::max<int32_t>(1, M >> 2));

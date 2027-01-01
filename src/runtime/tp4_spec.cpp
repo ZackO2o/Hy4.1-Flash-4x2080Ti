@@ -2325,7 +2325,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
     // with large max_tokens (e.g. 8192..200000) stay at full 150+ tok/s VRAM CUDA Graph + DFly2.1
     // and migrate live VRAM->UVA only if generated pos genuinely reaches vram_max_seq - 16!
     const int32_t vram_max_seq = kv_caches_[0] ? kv_caches_[0]->max_vram_seq_len() : 8192;
-    const int32_t hard_max_seq = kMaxUvaSeqLen;
+    const int32_t hard_max_seq = max_uva_seq_len_;
     if (static_cast<int32_t>(ids.size()) >= hard_max_seq - 2) {
         return Status::Error("Prompt length (" + std::to_string(ids.size()) +
                              " tokens) exceeds max context window (" + std::to_string(hard_max_seq) + ")");
@@ -2421,8 +2421,8 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
         // Reserve enough UVA for the prompt + realistic generation headroom (capped at need_total).
         const int32_t init_uva_need = std::min(need_total, static_cast<int32_t>(ids.size()) + std::min(eff_sp.max_new_tokens, 8192));
         int32_t target_uva = kInitUvaSeqLen;
-        while (target_uva < init_uva_need && target_uva < kMaxUvaSeqLen) {
-            target_uva = std::min(kMaxUvaSeqLen, target_uva * 2);
+        while (target_uva < init_uva_need && target_uva < max_uva_seq_len_) {
+            target_uva = std::min(max_uva_seq_len_, target_uva * 2);
         }
         // Check L1 resident UVA LCP so pool growth (e.g. 128K->256K) preserves exact resident FP16 KV AND
         // salience scan skips re-decoding the unchanged 100K+ prefix (~0.5ms vs ~80ms)!
@@ -2485,21 +2485,11 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
             }
             return out;
         };
-        // Overlap CPU salience scan with 4-thread parallel NUMA Pinned UVA allocation (3-4x faster 1M setup!)
+        // Overlap CPU salience scan with hardened atomic UVA pool growth (pre-flight VRAM/RAM/TTM + Elastic release!)
         auto sal_fut = std::async(std::launch::async, build_salience);
-        std::array<Status, kMaxRanks> usts;
-        std::vector<std::thread> u_ths;
-        u_ths.reserve(num_ranks_);
-        for (int r = 0; r < num_ranks_; ++r) {
-            u_ths.emplace_back([&, r]() {
-                usts[r] = kv_caches_[r]->ensure_uva_pool(cfg_, r, target_uva, preserve_uva_toks);
-            });
-        }
-        for (auto& th : u_ths) th.join();
+        Status grow_st = grow_uva_pool_all_ranks(target_uva, preserve_uva_toks);
         last_salience_prof_ = sal_fut.get();
-        for (int r = 0; r < num_ranks_; ++r) {
-            if (!usts[r]) return usts[r];
-        }
+        if (!grow_st) return grow_st;
         if (growing_uva && preserve_uva_toks > 0) {
             l1_uva_pool_cap_ = kv_caches_[0]->max_uva_seq_len();
         }
@@ -2903,17 +2893,13 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
         if (use_uva_kv_) {
             // Live lossless UVA pool growth across 64K->128K->256K->512K->1M boundaries during long decode!
             const int32_t cur_uva_cap = kv_caches_[0] ? kv_caches_[0]->max_uva_seq_len() : 0;
-            if (pos + margin < cur_uva_cap || cur_uva_cap >= kMaxUvaSeqLen) return Status::OK();
-            const int32_t need_more = std::min(kMaxUvaSeqLen, pos + std::min(rem_gen, 16384) + margin + 64);
+            if (pos + margin < cur_uva_cap || cur_uva_cap >= max_uva_seq_len_) return Status::OK();
+            const int32_t need_more = std::min(max_uva_seq_len_, pos + std::min(rem_gen, 16384) + margin + 64);
             int32_t target_uva = std::max(kInitUvaSeqLen, cur_uva_cap);
-            while (target_uva < need_more && target_uva < kMaxUvaSeqLen) target_uva = std::min(kMaxUvaSeqLen, target_uva * 2);
+            while (target_uva < need_more && target_uva < max_uva_seq_len_) target_uva = std::min(max_uva_seq_len_, target_uva * 2);
             if (target_uva > cur_uva_cap) {
-                evict_batch_graphs(0);
-                evict_verify_graphs(0);
-                for (int r = 0; r < num_ranks_; ++r) {
-                    Status ust = kv_caches_[r]->ensure_uva_pool(cfg_, r, target_uva, pos);
-                    if (!ust) return ust;
-                }
+                Status ust = grow_uva_pool_all_ranks(target_uva, pos);
+                if (!ust) return ust;
                 std::printf("[HuaTeng Tier-2 UVA] Lossless live decode growth: %dK -> %dK tokens (preserved %d tokens)\n",
                             cur_uva_cap / 1024, target_uva / 1024, pos);
             }
@@ -2935,15 +2921,9 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
             use_uva_kv_ = true;
             const int32_t need_more = prompt_len + gen_so_far + std::min(rem_gen, 16384) + 64;
             int32_t target_uva = kInitUvaSeqLen;
-            while (target_uva < need_more && target_uva < kMaxUvaSeqLen) target_uva = std::min(kMaxUvaSeqLen, target_uva * 2);
-            if (kv_caches_[0]->max_uva_seq_len() < target_uva) {
-                evict_batch_graphs(0);
-                evict_verify_graphs(0);
-            }
-            for (int r = 0; r < num_ranks_; ++r) {
-                Status ust = kv_caches_[r]->ensure_uva_pool(cfg_, r, target_uva, prompt_len);
-                if (!ust) return ust;
-            }
+            while (target_uva < need_more && target_uva < max_uva_seq_len_) target_uva = std::min(max_uva_seq_len_, target_uva * 2);
+            Status ust = grow_uva_pool_all_ranks(target_uva, prompt_len);
+            if (!ust) return ust;
             // Exact FP16 UVA + 12-Layer DSA Indexer + 30-Layer SWA reconstruction of generated[0..gen_so_far)!
             // Eliminates stale/uninitialized indexer_k_uva_dev keys after >3.8K-token long-context generation!
             if (gen_so_far > 0 && static_cast<size_t>(gen_so_far) <= generated.size()) {

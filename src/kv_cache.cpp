@@ -99,56 +99,79 @@ Status HybridKvCache::ensure_uva_pool(const Hy41Config& cfg, int32_t gpu_id, int
                               static_cast<size_t>(cfg.index_compress_ratio);
     const size_t idx_bytes = idx_groups * static_cast<size_t>(cfg.index_head_dim) * sizeof(uint16_t);
 
+    // Atomic allocation phase: allocate ALL MLA layers into `pending` BEFORE freeing any existing slab!
+    // If any layer fails (host RAM / TTM / GPU MMU page-table OOM), every newly allocated slab is freed
+    // cleanly and the previous valid UVA pool remains 100% intact (no nullptr layers, no leaked slabs).
+    struct PendingUvaSlab {
+        size_t layer_idx = 0;
+        void* kv_host = nullptr;
+        void* kv_dev = nullptr;
+        void* idx_host = nullptr;
+        void* idx_dev = nullptr;
+    };
+    std::vector<PendingUvaSlab> pending;
+    pending.reserve(16);
+
+    auto rollback_pending = [&]() {
+        for (auto& p : pending) {
+            if (p.kv_host)  cudaFreeHost(p.kv_host);
+            if (p.idx_host) cudaFreeHost(p.idx_host);
+        }
+        pending.clear();
+        (void)cudaGetLastError(); // Clear sticky allocation error state cleanly
+    };
+
     for (size_t l = 0; l < layers_.size(); ++l) {
         auto& st = layers_[l];
         if (st.type == LayerAttnType::SLIDING_SWA) continue;
+
+        // Use cudaHostAllocMapped (without Portable) so each GPU only maps its own UVA pages into its MMU
+        // page tables -> cuts GPU page-table VRAM overhead by 4x at 512K-1M context!
+        PendingUvaSlab p;
+        p.layer_idx = l;
+        if (cudaHostAlloc(&p.kv_host, kv_bytes, cudaHostAllocMapped) != cudaSuccess ||
+            cudaHostGetDevicePointer(&p.kv_dev, p.kv_host, 0) != cudaSuccess ||
+            cudaHostAlloc(&p.idx_host, idx_bytes, cudaHostAllocMapped) != cudaSuccess ||
+            cudaHostGetDevicePointer(&p.idx_dev, p.idx_host, 0) != cudaSuccess) {
+            if (p.kv_host)  cudaFreeHost(p.kv_host);
+            if (p.idx_host) cudaFreeHost(p.idx_host);
+            rollback_pending();
+            return Status::Error("Tier-2 UVA cudaHostAlloc failed at layer " + std::to_string(l));
+        }
+#if defined(__linux__)
+        // Prevent kcompactd/fork COW stalls on multi-GB pinned Tier-2 UVA slabs
+        madvise(p.kv_host, kv_bytes, MADV_DONTFORK);
+        madvise(p.idx_host, idx_bytes, MADV_DONTFORK);
+#endif
+        pending.push_back(p);
+    }
+
+    // Commit phase: all layers succeeded -> copy preserved tokens, swap pointers, then free old slabs.
+    for (const auto& p : pending) {
+        auto& st = layers_[p.layer_idx];
         void* old_kv_host  = st.kv_latent_uva_host;
         void* old_idx_host = st.indexer_k_uva_host;
         const int32_t old_max = st.uva_max_tokens;
         const int32_t keep_n = (preserve_tokens > 0 && old_kv_host && old_max > 0)
             ? std::min(preserve_tokens, std::min(old_max, uva_max_seq_len)) : 0;
 
-        if (keep_n == 0) {
-            if (old_kv_host)  { cudaFreeHost(old_kv_host);  old_kv_host = nullptr;  st.kv_latent_uva_host = nullptr;  st.kv_latent_uva_dev = nullptr; }
-            if (old_idx_host) { cudaFreeHost(old_idx_host); old_idx_host = nullptr; st.indexer_k_uva_host = nullptr; st.indexer_k_uva_dev = nullptr; }
-        }
-
-        // Use cudaHostAllocMapped (without Portable) so each GPU only maps its own UVA pages into its MMU
-        // page tables -> cuts GPU page-table VRAM overhead by 4x at 512K-1M context!
-        void* new_kv_host = nullptr;
-        void* new_kv_dev  = nullptr;
-        void* new_idx_host = nullptr;
-        void* new_idx_dev  = nullptr;
-        if (cudaHostAlloc(&new_kv_host, kv_bytes, cudaHostAllocMapped) != cudaSuccess ||
-            cudaHostGetDevicePointer(&new_kv_dev, new_kv_host, 0) != cudaSuccess ||
-            cudaHostAlloc(&new_idx_host, idx_bytes, cudaHostAllocMapped) != cudaSuccess ||
-            cudaHostGetDevicePointer(&new_idx_dev, new_idx_host, 0) != cudaSuccess) {
-            if (new_kv_host)  cudaFreeHost(new_kv_host);
-            if (new_idx_host) cudaFreeHost(new_idx_host);
-            return Status::Error("Tier-2 UVA cudaHostAlloc failed at layer " + std::to_string(l));
-        }
-#if defined(__linux__)
-        // Prevent kcompactd/fork COW stalls on multi-GB pinned Tier-2 UVA slabs
-        madvise(new_kv_host, kv_bytes, MADV_DONTFORK);
-        madvise(new_idx_host, idx_bytes, MADV_DONTFORK);
-#endif
         if (keep_n > 0) {
             const size_t copy_kv = static_cast<size_t>(keep_n) * latent_width * sizeof(uint16_t);
-            std::memcpy(new_kv_host, old_kv_host, copy_kv);
+            std::memcpy(p.kv_host, old_kv_host, copy_kv);
             if (old_idx_host) {
                 const size_t keep_g = (static_cast<size_t>(keep_n) + cfg.index_compress_ratio - 1) /
                                       static_cast<size_t>(cfg.index_compress_ratio);
                 const size_t copy_idx = keep_g * static_cast<size_t>(cfg.index_head_dim) * sizeof(uint16_t);
-                std::memcpy(new_idx_host, old_idx_host, copy_idx);
+                std::memcpy(p.idx_host, old_idx_host, copy_idx);
             }
-            if (old_kv_host)  cudaFreeHost(old_kv_host);
-            if (old_idx_host) cudaFreeHost(old_idx_host);
         }
-        st.kv_latent_uva_host  = new_kv_host;
-        st.kv_latent_uva_dev   = new_kv_dev;
-        st.indexer_k_uva_host  = new_idx_host;
-        st.indexer_k_uva_dev   = new_idx_dev;
-        st.uva_max_tokens      = uva_max_seq_len;
+        st.kv_latent_uva_host = p.kv_host;
+        st.kv_latent_uva_dev  = p.kv_dev;
+        st.indexer_k_uva_host = p.idx_host;
+        st.indexer_k_uva_dev  = p.idx_dev;
+        st.uva_max_tokens     = uva_max_seq_len;
+        if (old_kv_host)  cudaFreeHost(old_kv_host);
+        if (old_idx_host) cudaFreeHost(old_idx_host);
     }
     max_mla_uva_len_ = uva_max_seq_len;
     return Status::OK();
@@ -165,23 +188,40 @@ Status HybridKvCache::trim_uva_pool(const Hy41Config& cfg, int32_t gpu_id, int32
                               static_cast<size_t>(cfg.index_compress_ratio);
     const size_t idx_bytes = idx_groups * static_cast<size_t>(cfg.index_head_dim) * sizeof(uint16_t);
 
+    // Step 1: free ALL oversized slabs first to reclaim host pinned RAM & GPU MMU page tables before re-alloc.
     for (size_t l = 0; l < layers_.size(); ++l) {
         auto& st = layers_[l];
         if (st.type == LayerAttnType::SLIDING_SWA) continue;
         if (st.kv_latent_uva_host) { cudaFreeHost(st.kv_latent_uva_host); st.kv_latent_uva_host = nullptr; st.kv_latent_uva_dev = nullptr; }
         if (st.indexer_k_uva_host) { cudaFreeHost(st.indexer_k_uva_host); st.indexer_k_uva_host = nullptr; st.indexer_k_uva_dev = nullptr; }
         st.uva_max_tokens = 0;
+    }
+    max_mla_uva_len_ = 0;
 
-        if (target_seq_len > 0) {
-            if (cudaHostAlloc(&st.kv_latent_uva_host, kv_bytes, cudaHostAllocMapped) != cudaSuccess ||
-                cudaHostGetDevicePointer(&st.kv_latent_uva_dev, st.kv_latent_uva_host, 0) != cudaSuccess ||
-                cudaHostAlloc(&st.indexer_k_uva_host, idx_bytes, cudaHostAllocMapped) != cudaSuccess ||
-                cudaHostGetDevicePointer(&st.indexer_k_uva_dev, st.indexer_k_uva_host, 0) != cudaSuccess) {
-                max_mla_uva_len_ = 0;
-                return Status::Error("Tier-2 UVA trim re-alloc failed at layer " + std::to_string(l));
+    if (target_seq_len <= 0) return Status::OK();
+
+    // Step 2: allocate trimmed slabs cleanly; roll back all if any layer fails so no half-allocated state remains.
+    for (size_t l = 0; l < layers_.size(); ++l) {
+        auto& st = layers_[l];
+        if (st.type == LayerAttnType::SLIDING_SWA) continue;
+        if (cudaHostAlloc(&st.kv_latent_uva_host, kv_bytes, cudaHostAllocMapped) != cudaSuccess ||
+            cudaHostGetDevicePointer(&st.kv_latent_uva_dev, st.kv_latent_uva_host, 0) != cudaSuccess ||
+            cudaHostAlloc(&st.indexer_k_uva_host, idx_bytes, cudaHostAllocMapped) != cudaSuccess ||
+            cudaHostGetDevicePointer(&st.indexer_k_uva_dev, st.indexer_k_uva_host, 0) != cudaSuccess) {
+            for (size_t k = 0; k <= l; ++k) {
+                auto& s2 = layers_[k];
+                if (s2.kv_latent_uva_host) { cudaFreeHost(s2.kv_latent_uva_host); s2.kv_latent_uva_host = nullptr; s2.kv_latent_uva_dev = nullptr; }
+                if (s2.indexer_k_uva_host) { cudaFreeHost(s2.indexer_k_uva_host); s2.indexer_k_uva_host = nullptr; s2.indexer_k_uva_dev = nullptr; }
+                s2.uva_max_tokens = 0;
             }
-            st.uva_max_tokens = target_seq_len;
+            (void)cudaGetLastError();
+            return Status::Error("Tier-2 UVA trim re-alloc failed at layer " + std::to_string(l));
         }
+#if defined(__linux__)
+        madvise(st.kv_latent_uva_host, kv_bytes, MADV_DONTFORK);
+        madvise(st.indexer_k_uva_host, idx_bytes, MADV_DONTFORK);
+#endif
+        st.uva_max_tokens = target_seq_len;
     }
     max_mla_uva_len_ = target_seq_len;
     return Status::OK();

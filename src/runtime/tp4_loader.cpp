@@ -1901,6 +1901,23 @@ Status Hy41Tp4Runner::load_model(const std::string& model_dir,
         exp_elastic_host_slot_.assign(static_cast<size_t>(num_moe_layers) * static_cast<size_t>(cfg_.n_routed_experts), -1);
         acquire_elastic_expert_slab();
     }
+    // Runtime Tier-2 UVA context ceiling: full 1M on 4-GPU VRAM-resident configs (CUDA 4x2080Ti & 4x7900XTX),
+    // safe 512K default on tight-VRAM HIP expert-cache configs (2/3x 7900XTX) to avoid KFD page-table OOM.
+    // Overridable via HUATENG_MAX_UVA_TOKENS (clamped to [kInitUvaSeqLen, kMaxUvaSeqLen]).
+    max_uva_seq_len_ = kMaxUvaSeqLen;
+#if defined(HUATENG_USE_HIP)
+    if (expert_cache_enabled_) {
+        max_uva_seq_len_ = 524288; // 512K default on tight-VRAM 2/3-GPU ROCm (21.4 GiB pinned on TP=3)
+    }
+#endif
+    if (const char* env_max_uva = std::getenv("HUATENG_MAX_UVA_TOKENS"); env_max_uva && env_max_uva[0]) {
+        const int32_t req_cap = std::atoi(env_max_uva);
+        if (req_cap >= kInitUvaSeqLen) {
+            max_uva_seq_len_ = std::min(kMaxUvaSeqLen, req_cap);
+        }
+    }
+    std::printf("[HuaTeng Tier-2 UVA] Context ceiling: %dK tokens (init=%dK, env HUATENG_MAX_UVA_TOKENS)\n",
+                max_uva_seq_len_ / 1024, kInitUvaSeqLen / 1024);
     loaded_ = true;
     return Status::OK();
 }
@@ -2945,6 +2962,143 @@ bool Hy41Tp4Runner::try_restore_l1_uva_prefix(const std::vector<int32_t>& ids,
     return true;
 }
 
+Status Hy41Tp4Runner::grow_uva_pool_all_ranks(int32_t target_uva, int32_t preserve_tokens) {
+    if (!kv_caches_[0]) return Status::Error("KV cache not initialized");
+    const int32_t prev_cap = kv_caches_[0]->max_uva_seq_len();
+    if (prev_cap >= target_uva) return Status::OK();
+    if (target_uva > max_uva_seq_len_) {
+        return Status::Error("Requested Tier-2 UVA context (" + std::to_string(target_uva / 1024) +
+                             "K tokens) exceeds configured hardware-safe ceiling (" +
+                             std::to_string(max_uva_seq_len_ / 1024) + "K; set HUATENG_MAX_UVA_TOKENS to override)");
+    }
+
+    // Step 1: Reclaim graphs & decode-time Elastic-VRAM (+484 MiB/GPU on 3x 7900 XTX, 0-D2H <0.5ms)
+    // BEFORE asking the GPU driver to map multi-GB Tier-2 UVA page tables!
+    evict_batch_graphs(0);
+    evict_verify_graphs(0);
+    if (d_elastic_slab_[0]) release_elastic_expert_slab();
+    for (int r = 0; r < num_ranks_; ++r) {
+        cudaSetDevice(r);
+        cudaStreamSynchronize(streams_[r]);
+    }
+
+    // Step 2: Pre-flight VRAM + Host RAM + HIP TTM headroom guard BEFORE calling a single host pinned alloc!
+    // Prevents exhausting GPU MMU page-table VRAM (amdgpu_vm_ptes_update BUG) or OOM-killing the host.
+    size_t num_mla_layers = 0;
+    for (int l = 0; l < cfg_.num_hidden_layers; ++l) {
+        if (cfg_.layer_attn_types[l] != LayerAttnType::SLIDING_SWA) ++num_mla_layers;
+    }
+    const size_t latent_width = static_cast<size_t>(cfg_.kv_lora_rank + cfg_.qk_rope_head_dim); // 576
+    const size_t kv_bytes = static_cast<size_t>(target_uva) * latent_width * sizeof(uint16_t);
+    const size_t idx_groups = (static_cast<size_t>(target_uva) + cfg_.index_compress_ratio - 1) /
+                              static_cast<size_t>(cfg_.index_compress_ratio);
+    const size_t idx_bytes = idx_groups * static_cast<size_t>(cfg_.index_head_dim) * sizeof(uint16_t);
+    const size_t per_rank_bytes = num_mla_layers * (kv_bytes + idx_bytes);
+    const size_t total_new_bytes = static_cast<size_t>(num_ranks_) * per_rank_bytes;
+
+    // 2a. Per-GPU free VRAM check on AMD ROCm/HIP: amdgpu KFD allocates GPU VM page-table blocks (PTB)
+    // directly out of visible VRAM; letting free VRAM hit 0 during multi-GB hipHostMalloc can trigger
+    // kernel `amdgpu_vm_ptes_update` BUG. (On NVIDIA CUDA, GPU MMU PTEs live in driver-reserved memory,
+    // so 4x2080Ti safely runs 1M UVA even with <100 MiB visible cudaMemGetInfo free VRAM.)
+#if defined(HUATENG_USE_HIP)
+    constexpr size_t kMinFreeVramBytes = 384ULL * 1024 * 1024;
+    for (int r = 0; r < num_ranks_; ++r) {
+        cudaSetDevice(r);
+        size_t free_v = 0, tot_v = 0;
+        if (cudaMemGetInfo(&free_v, &tot_v) == cudaSuccess && free_v < kMinFreeVramBytes) {
+            return Status::Error("Tier-2 UVA growth to " + std::to_string(target_uva / 1024) +
+                                 "K rejected: GPU " + std::to_string(r) + " free VRAM (" +
+                                 std::to_string(free_v / (1024 * 1024)) + " MiB) below safe " +
+                                 std::to_string(kMinFreeVramBytes / (1024 * 1024)) + " MiB MMU page-table floor");
+        }
+    }
+#endif
+
+    // 2b. Host MemAvailable (+ Linux amdgpu TTM pages_limit on HIP) check
+#if defined(__linux__)
+    size_t mem_total_b = 0, mem_avail_b = 0;
+    if (FILE* fp = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), fp)) {
+            unsigned long long kb = 0;
+            if (std::sscanf(line, "MemTotal: %llu kB", &kb) == 1) mem_total_b = static_cast<size_t>(kb) * 1024ULL;
+            else if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) mem_avail_b = static_cast<size_t>(kb) * 1024ULL;
+        }
+        std::fclose(fp);
+    }
+    (void)mem_total_b;
+    constexpr size_t kHostHeadroomBytes = 8ULL * 1024 * 1024 * 1024; // Keep >= 8 GiB for OS + KFD/CUDA
+    if (mem_avail_b > 0 && mem_avail_b < total_new_bytes + kHostHeadroomBytes) {
+        return Status::Error("Tier-2 UVA growth to " + std::to_string(target_uva / 1024) +
+                             "K rejected: need " + std::to_string(total_new_bytes / (1024 * 1024 * 1024)) +
+                             " GiB (+8 GiB headroom) but MemAvailable is " +
+                             std::to_string(mem_avail_b / (1024 * 1024 * 1024)) + " GiB");
+    }
+#if defined(HUATENG_USE_HIP)
+    size_t ttm_limit_b = mem_total_b / 2; // Linux amdgpu TTM default = 50% of MemTotal
+    if (FILE* tf = std::fopen("/sys/module/ttm/parameters/pages_limit", "r")) {
+        unsigned long long pages = 0;
+        if (std::fscanf(tf, "%llu", &pages) == 1 && pages > 0) {
+            ttm_limit_b = static_cast<size_t>(pages) * 4096ULL;
+        }
+        std::fclose(tf);
+    }
+    const size_t old_uva_bytes = (prev_cap > 0)
+        ? (total_new_bytes * static_cast<size_t>(prev_cap)) / static_cast<size_t>(target_uva)
+        : 0;
+    // Atomic allocation temporarily holds old + new UVA; require <= 75% of TTM limit (leaving room for LRU/ViT/Engram)
+    if (ttm_limit_b > 0 && (total_new_bytes + old_uva_bytes) > (ttm_limit_b * 3) / 4) {
+        return Status::Error("Tier-2 UVA growth to " + std::to_string(target_uva / 1024) +
+                             "K rejected: peak GTT (" +
+                             std::to_string((total_new_bytes + old_uva_bytes) / (1024 * 1024 * 1024)) +
+                             " GiB) exceeds 75% of amdgpu TTM limit (" +
+                             std::to_string(ttm_limit_b / (1024 * 1024 * 1024)) + " GiB)");
+    }
+#endif
+#endif
+
+    // Step 3: Allocate across ranks (serial on HIP to avoid KFD amdgpu_vm_ptes_update races; parallel on CUDA).
+    std::array<Status, kMaxRanks> usts;
+    for (int r = 0; r < num_ranks_; ++r) usts[r] = Status::OK();
+#if defined(HUATENG_USE_HIP)
+    int failed_rank = -1;
+    for (int r = 0; r < num_ranks_; ++r) {
+        usts[r] = kv_caches_[r]->ensure_uva_pool(cfg_, r, target_uva, preserve_tokens);
+        if (!usts[r]) { failed_rank = r; break; }
+    }
+    if (failed_rank >= 0) {
+        for (int r = 0; r < failed_rank; ++r) {
+            (void)kv_caches_[r]->trim_uva_pool(cfg_, r, prev_cap);
+        }
+        return usts[failed_rank];
+    }
+#else
+    {
+        std::vector<std::thread> u_ths;
+        u_ths.reserve(num_ranks_);
+        for (int r = 0; r < num_ranks_; ++r) {
+            u_ths.emplace_back([&, r]() {
+                usts[r] = kv_caches_[r]->ensure_uva_pool(cfg_, r, target_uva, preserve_tokens);
+            });
+        }
+        for (auto& th : u_ths) th.join();
+    }
+    int failed_rank = -1;
+    for (int r = 0; r < num_ranks_; ++r) {
+        if (!usts[r]) { failed_rank = r; break; }
+    }
+    if (failed_rank >= 0) {
+        for (int r = 0; r < num_ranks_; ++r) {
+            if (kv_caches_[r]->max_uva_seq_len() > prev_cap) {
+                (void)kv_caches_[r]->trim_uva_pool(cfg_, r, prev_cap);
+            }
+        }
+        return usts[failed_rank];
+    }
+#endif
+    return Status::OK();
+}
+
 void Hy41Tp4Runner::trim_uva_pool_if_grown() {
     if (!kv_caches_[0] || kv_caches_[0]->max_uva_seq_len() <= kInitUvaSeqLen) return;
     invalidate_l1_uva_cache();
@@ -2957,6 +3111,11 @@ void Hy41Tp4Runner::trim_uva_pool_if_grown() {
     evict_batch_graphs(0);
     evict_verify_graphs(0);
     std::array<Status, kMaxRanks> tsts;
+#if defined(HUATENG_USE_HIP)
+    for (int r = 0; r < num_ranks_; ++r) {
+        tsts[r] = kv_caches_[r]->trim_uva_pool(cfg_, r, kInitUvaSeqLen);
+    }
+#else
     std::vector<std::thread> t_ths;
     t_ths.reserve(num_ranks_);
     for (int r = 0; r < num_ranks_; ++r) {
@@ -2965,6 +3124,7 @@ void Hy41Tp4Runner::trim_uva_pool_if_grown() {
         });
     }
     for (auto& th : t_ths) th.join();
+#endif
     touch_progress();
     for (int r = 0; r < num_ranks_; ++r) {
         if (!tsts[r]) {
@@ -2980,17 +3140,11 @@ Status Hy41Tp4Runner::migrate_solo_vram_to_uva(int32_t cur_len, int32_t target_t
     if (use_uva_kv_) return Status::OK();
     if (!kv_caches_[0] || cur_len < 0) return Status::Error("KV cache not initialized for VRAM->UVA migration");
     int32_t target_uva = kInitUvaSeqLen;
-    while (target_uva < target_total && target_uva < kMaxUvaSeqLen) {
-        target_uva = std::min(kMaxUvaSeqLen, target_uva * 2);
+    while (target_uva < target_total && target_uva < max_uva_seq_len_) {
+        target_uva = std::min(max_uva_seq_len_, target_uva * 2);
     }
-    if (kv_caches_[0]->max_uva_seq_len() < target_uva) {
-        evict_batch_graphs(0);
-        evict_verify_graphs(0);
-    }
-    for (int r = 0; r < num_ranks_; ++r) {
-        Status ust = kv_caches_[r]->ensure_uva_pool(cfg_, r, target_uva);
-        if (!ust) return ust;
-    }
+    Status ust = grow_uva_pool_all_ranks(target_uva, 0);
+    if (!ust) return ust;
     const size_t kv_bytes = static_cast<size_t>(cur_len) * 576 * sizeof(uint16_t);
     const size_t idx_grps = (static_cast<size_t>(cur_len) + 3) / 4;
     const size_t idx_bytes = idx_grps * static_cast<size_t>(cfg_.index_head_dim) * sizeof(uint16_t);

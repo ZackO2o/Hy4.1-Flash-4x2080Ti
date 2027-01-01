@@ -478,7 +478,7 @@ public:
 
     // Thread-safe telemetry for /health & /metrics (Watchdog, Tier-3 Prefix Cache, Tier-2 UVA Pool, Active/Waiting Slots)
     int32_t tier3_cached_count() const { return tier3_count_telemetry_.load(std::memory_order_relaxed); }
-    int32_t max_context_tokens() const { return kMaxUvaSeqLen; }
+    int32_t max_context_tokens() const { return max_uva_seq_len_; }
     int32_t uva_pool_tokens() const { return kv_caches_[0] ? kv_caches_[0]->max_uva_seq_len() : 0; }
     int32_t active_batch_slots() const { return active_slots_telemetry_.load(std::memory_order_relaxed); }
     int32_t waiting_requests() const { return waiting_requests_telemetry_.load(std::memory_order_relaxed); }
@@ -716,6 +716,7 @@ private:
                                   int32_t uva_stride = kBatchUvaStride);
     Status migrate_solo_vram_to_uva(int32_t cur_len, int32_t target_total);
     void sync_hot_vram_tail_to_uva(int32_t gen_len);
+    Status grow_uva_pool_all_ranks(int32_t target_uva, int32_t preserve_tokens = 0);
     void trim_uva_pool_if_grown();
     void schedule_lazy_uva_trim();
     void run_continuous_scheduler();
@@ -842,6 +843,7 @@ private:
     static constexpr int32_t kMaxTier3UvaTokens      = 393216;                     // Hybrid-INT8: up to 384K/slot!
     static constexpr int32_t kInitUvaSeqLen          = 131072;  // 128K startup UVA pool (~7.2 GiB / 384 GiB RAM -> 0 cold 100K realloc stall!)
     static constexpr int32_t kMaxUvaSeqLen           = 1048576; // 1M native context (aligned to config.json!)
+    int32_t max_uva_seq_len_                         = kMaxUvaSeqLen; // Runtime-safe ceiling (HUATENG_MAX_UVA_TOKENS)
     static constexpr int32_t kBatchVramStride        = 1024;    // Slots 0..7 in GDDR6 VRAM (8 * 1024 = 8192)
     static constexpr int32_t kBatchUvaStride         = 4096;    // Slots 0..15 in NUMA UVA (16 * 4096 = 65536)
     static constexpr int32_t kMaxBatchUvaStride      = 8192;    // Slots 0..7 in NUMA UVA (8 * 8192 = 65536, 0 extra RAM!)
