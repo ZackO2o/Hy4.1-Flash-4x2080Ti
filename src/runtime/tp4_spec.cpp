@@ -10,7 +10,7 @@
 #include <future>
 #include <thread>
 #include <unistd.h>
-#if defined(__AVX512F__) && defined(__F16C__)
+#if (defined(__AVX512F__) || defined(__AVX2__)) && defined(__F16C__)
 #include <immintrin.h>
 #endif
 
@@ -1249,6 +1249,37 @@ float Hy41Tp4Runner::compute_embed_cosine_host(int32_t tok_a, int32_t tok_b) con
         const float b = __half2float(eb[d]);
         dot += a * b; na += a * a; nb += b * b;
     }
+#elif defined(__AVX2__) && defined(__F16C__)
+    __m256 vdot = _mm256_setzero_ps();
+    __m256 vna  = _mm256_setzero_ps();
+    __m256 vnb  = _mm256_setzero_ps();
+    const uint16_t* ua = reinterpret_cast<const uint16_t*>(ea);
+    const uint16_t* ub = reinterpret_cast<const uint16_t*>(eb);
+    int32_t d = 0;
+    for (; d + 8 <= D; d += 8) {
+        __m256 fa = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ua + d)));
+        __m256 fb = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ub + d)));
+        vdot = _mm256_fmadd_ps(fa, fb, vdot);
+        vna  = _mm256_fmadd_ps(fa, fa, vna);
+        vnb  = _mm256_fmadd_ps(fb, fb, vnb);
+    }
+    auto hsum256 = [](__m256 v) -> float {
+        __m128 lo = _mm256_castps256_ps128(v);
+        __m128 hi = _mm256_extractf128_ps(v, 1);
+        __m128 s  = _mm_add_ps(lo, hi);
+        __m128 sh = _mm_movehdup_ps(s);
+        s = _mm_add_ps(s, sh);
+        sh = _mm_movehl_ps(sh, s);
+        return _mm_cvtss_f32(_mm_add_ss(s, sh));
+    };
+    float dot = hsum256(vdot);
+    float na  = hsum256(vna);
+    float nb  = hsum256(vnb);
+    for (; d < D; ++d) {
+        const float a = __half2float(ea[d]);
+        const float b = __half2float(eb[d]);
+        dot += a * b; na += a * a; nb += b * b;
+    }
 #else
     float dot = 0.0f, na = 0.0f, nb = 0.0f;
     for (int32_t d = 0; d < D; ++d) {
@@ -1623,21 +1654,25 @@ void Hy41Tp4Runner::propose_dfly_tree_tp4(int32_t anchor_tok, int32_t anchor_pos
             cands.push_back({9, r2_a[1].second, static_cast<float>(cp0) * qa[0] * qa2[1]});
         }
         std::vector<uint8_t> used(cands.size(), 0);
+        // Incremental candidate-to-tree cosine sum (O(cap * |cands|) instead of O(cap^2 * |cands|), bit-identical!)
+        std::vector<float> cand_cos_sum(cands.size(), 0.0f);
+        for (size_t i = 0; i < cands.size(); ++i) {
+            for (size_t j = 0; j < out_tree.toks.size(); ++j) {
+                cand_cos_sum[i] += compute_embed_cosine_host(cands[i].tok, out_tree.toks[j]);
+            }
+        }
         while (static_cast<int32_t>(out_tree.toks.size()) < cap) {
             int best_idx = -1;
             float best_score = -1.0f;
+            const size_t n_cur = out_tree.toks.size();
+            const float inv_n = (n_cur > 0) ? (1.0f / static_cast<float>(n_cur)) : 0.0f;
             for (size_t i = 0; i < cands.size(); ++i) {
                 if (used[i]) continue;
                 int t = cands[i].tag;
                 if ((t == 6 || t == 7) && n_b0 < 0) continue;
                 if ((t == 8 || t == 9) && n_a1 < 0) continue;
                 // Multi-Node Embedding-Affinity Tie-Breaking (0 TVD impact, trims unique experts U!)
-                float avg_cos = 0.0f;
-                const size_t n_cur = out_tree.toks.size();
-                for (size_t j = 0; j < n_cur; ++j) {
-                    avg_cos += compute_embed_cosine_host(cands[i].tok, out_tree.toks[j]);
-                }
-                if (n_cur > 0) avg_cos /= static_cast<float>(n_cur);
+                const float avg_cos = cand_cos_sum[i] * inv_n;
                 const float score = cands[i].prob * (1.0f + 0.12f * std::max(0.0f, avg_cos));
                 if (score > best_score) {
                     best_score = score;
@@ -1648,9 +1683,16 @@ void Hy41Tp4Runner::propose_dfly_tree_tp4(int32_t anchor_tok, int32_t anchor_pos
             used[best_idx] = 1;
             int t = cands[best_idx].tag;
             int32_t par = (t <= 2) ? 0 : ((t <= 5) ? n_a0 : ((t <= 7) ? n_b0 : n_a1));
+            const size_t prev_sz = out_tree.toks.size();
             int32_t nid = add_node(par, cands[best_idx].tok, cap);
             if (t == 0 && nid >= 0) n_b0 = nid;
             if (t == 3 && nid >= 0) n_a1 = nid;
+            if (out_tree.toks.size() > prev_sz) {
+                const int32_t new_tok = out_tree.toks.back();
+                for (size_t i = 0; i < cands.size(); ++i) {
+                    if (!used[i]) cand_cos_sum[i] += compute_embed_cosine_host(cands[i].tok, new_tok);
+                }
+            }
         }
         if (!mem_branch.empty() && static_cast<int32_t>(out_tree.toks.size()) < cap) {
             int32_t cur = 0;

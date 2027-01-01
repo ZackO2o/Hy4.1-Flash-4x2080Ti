@@ -2255,7 +2255,7 @@ void Tp4Communicator::allreduce_batched_fp16(int32_t rank, float* d_buf_fp32, in
                 (n_elems <= 3072 || ((n_elems % 3072) == 0 && (n_elems / 3072) <= 32))) {
                 const int32_t n_rows = (n_elems > 3072) ? (n_elems / 3072) : 1;
                 const int32_t row_d  = (n_elems > 3072) ? 3072 : n_elems;
-                if (num_gpus_ == 4 && row_d <= 4096 && (row_d & 15) == 0) {
+                if (num_gpus_ == 4 && n_rows >= 3 && row_d <= 4096 && (row_d & 15) == 0) {
                     const int p1 = rank ^ 1;
                     const int p2 = rank ^ 2;
                     pcie_p2p_allreduce_4gpu_rsag_fp16_kernel<<<n_rows, 512, 0, stream>>>(
@@ -3270,7 +3270,7 @@ void Tp4Communicator::allreduce_smallM_fp16_resadd(
     if (pcie_only_) {
         if (has_p2p_ && d_nvlink_buf_[rank] != nullptr && d_nvlink_flag_[rank] != nullptr &&
             M >= 1 && M <= 32 && D <= 4096 && (D & 7) == 0 && (M * D) <= HT_AR_MAX_ELEMS) {
-            if (num_gpus_ == 4 && (D & 15) == 0) {
+            if (num_gpus_ == 4 && M >= 3 && (D & 15) == 0) {
                 const int p1 = rank ^ 1;
                 const int p2 = rank ^ 2;
                 pcie_p2p_allreduce_4gpu_rsag_resadd_kernel<<<M, 512, 0, stream>>>(
@@ -3325,7 +3325,7 @@ void Tp4Communicator::allreduce_fp16_fused_rmsnorm_ihc(
         const bool can_p2p = (has_p2p_ && d_nvlink_buf_[rank] != nullptr && d_nvlink_flag_[rank] != nullptr && (M * D) <= HT_AR_MAX_ELEMS);
         if (can_p2p) {
             const bool fuse_ihc = (M >= 1 && M <= 32 && D == 3072 && u_u == nullptr);
-            if (num_gpus_ == 4 && M >= 1 && M <= 32 && D <= 4096 && (D & 15) == 0) {
+            if (num_gpus_ == 4 && M >= 3 && M <= 32 && D <= 4096 && (D & 15) == 0) {
                 const int p1 = rank ^ 1;
                 const int p2 = rank ^ 2;
                 pcie_p2p_allreduce_4gpu_rsag_fp16_kernel<<<M, 512, 0, stream>>>(
