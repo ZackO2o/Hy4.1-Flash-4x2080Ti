@@ -2015,7 +2015,9 @@ Status Hy41Tp4Runner::load_dfly_tp4(TieredMemoryManager& mem) {
             auto& df = dfly_[r];
             df.num_layers = 5;
             df.inter_local  = 9216 / num_ranks_; // 4608 (TP=2), 3072 (TP=3), 2304 (TP=4)
-            df.lc_inter_loc = 3072 / num_ranks_; // 1536 (TP=2), 1024 (TP=3),  768 (TP=4)
+            // On PCIe-only GPUs (e.g. 4x 7900 XTX with 2.5 GiB free/GPU), replicate tiny 14.4 MB LC MLP
+            // (lc_inter_loc = 3072) to eliminate 100% of cross-GPU PCIe AllReduces in DFly2.1 Stage-2!
+            df.lc_inter_loc = pcie_only_ ? 3072 : (3072 / num_ranks_);
             df.mask_token_id = 120009;
             df.rms_eps = 1e-5f;
 
@@ -2088,7 +2090,7 @@ Status Hy41Tp4Runner::load_dfly_tp4(TieredMemoryManager& mem) {
             if (loader_.find(lcp + "gate_proj.weight_packed")) {
                 df.lc_embed_norm  = upload_fp32_full(loader_.find(lcp + "embed_norm.weight"), r, mem);
                 df.lc_hidden_norm = upload_fp32_full(loader_.find(lcp + "hidden_norm.weight"), r, mem);
-                const size_t lc_off = static_cast<size_t>(r) * df.lc_inter_loc;
+                const size_t lc_off = pcie_only_ ? 0ULL : (static_cast<size_t>(r) * df.lc_inter_loc);
                 build_w4a8_lane_strided_from_int4_rows(
                     loader_.find(lcp + "gate_proj.weight_packed"),
                     loader_.find(lcp + "gate_proj.weight_scale"),

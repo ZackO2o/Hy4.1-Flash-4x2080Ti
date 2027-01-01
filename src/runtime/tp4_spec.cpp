@@ -200,7 +200,9 @@ Status Hy41Tp4Runner::capture_dfly_lc_graphs(bool swap_lc, bool normed_h_lc, boo
         cuda_ops::launch_sm75_w4a8_gemm_smallM(
             df.lc_down_i4, df.lc_down_i4_s, sp.mlp_mid, sp.lc_down_fp32, sp.moe_ws,
             1, df.lc_rank, df.lc_inter_loc, stream);
-        comm_.allreduce_fp32(r, sp.lc_down_fp32, df.lc_rank, stream);
+        if (!pcie_only_) {
+            comm_.allreduce_fp32(r, sp.lc_down_fp32, df.lc_rank, stream);
+        }
         if (r == 0 && use_conf) {
             cuda_ops::launch_dfly_confidence_head_indirect(
                 sp.h_MD, sp.normed_MD, &ds->lc_slot, sp.lc_down_fp32,
@@ -230,7 +232,9 @@ Status Hy41Tp4Runner::capture_dfly_lc_graphs(bool swap_lc, bool normed_h_lc, boo
         cuda_ops::launch_sm75_w4a8_gemm_smallM(
             df.lc_down_i4, df.lc_down_i4_s, sp.mlp_mid, sp.lc_down_fp32, sp.moe_ws,
             2, df.lc_rank, df.lc_inter_loc, stream);
-        comm_.allreduce_fp32(r, sp.lc_down_fp32, 2 * df.lc_rank, stream);
+        if (!pcie_only_) {
+            comm_.allreduce_fp32(r, sp.lc_down_fp32, 2 * df.lc_rank, stream);
+        }
         if (r == 0 && use_conf) {
             cuda_ops::launch_dfly_confidence_head_indirect(
                 sp.h_MD, sp.normed_MD, &ds->lc_slot, sp.lc_down_fp32,
@@ -1493,7 +1497,7 @@ void Hy41Tp4Runner::propose_dfly_tree_tp4(int32_t anchor_tok, int32_t anchor_pos
     const double v4 = dfly_gate_.estimate_verify_ms(4);
     const double v7 = dfly_gate_.estimate_verify_ms(7);
     const double d0_ms  = std::clamp(dfly_gate_.draft_ms_ema * 0.78, 0.45, 8.0);
-    const double lc1_ms = pcie_only_ ? 0.34 : 0.14; // Graphed TP=N Native INT4 LC (P2P VRAM on PCIe, NVLink on SM75)
+    const double lc1_ms = pcie_only_ ? 0.16 : 0.14; // Local replicated LC on PCIe (0 AR), NVLink on SM75
 
     if (cp0 < 0.56 || M_stage1 <= 3 || cap <= 4) {
         const float cos_ab = compute_embed_cosine_host(r0[0].second, r0[1].second);

@@ -175,9 +175,31 @@ __device__ __forceinline__ void __syncwarp(unsigned /*mask*/ = 0xFFFFFFFFu) {
 
 template <typename T>
 __device__ __forceinline__ T __ldcs(const T* ptr) {
-    // Keep normal cache-allocating loads on RDNA 3 (gfx1100): allows 96MB/GPU Infinity Cache
-    // to cache DFly2.1 (230 MiB), dense weights, and coalesced 32-bit GEMV lines without uncached stalls!
     return *ptr;
+}
+
+template <>
+__device__ __forceinline__ uint32_t __ldcs<uint32_t>(const uint32_t* ptr) {
+    return __builtin_nontemporal_load(ptr);
+}
+
+template <>
+__device__ __forceinline__ int32_t __ldcs<int32_t>(const int32_t* ptr) {
+    return __builtin_nontemporal_load(ptr);
+}
+
+template <>
+__device__ __forceinline__ uint4 __ldcs<uint4>(const uint4* ptr) {
+    using v4u32 = uint32_t __attribute__((ext_vector_type(4)));
+    v4u32 v = __builtin_nontemporal_load(reinterpret_cast<const v4u32*>(ptr));
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
+
+template <>
+__device__ __forceinline__ int4 __ldcs<int4>(const int4* ptr) {
+    using v4i32 = int32_t __attribute__((ext_vector_type(4)));
+    v4i32 v = __builtin_nontemporal_load(reinterpret_cast<const v4i32*>(ptr));
+    return make_int4(v[0], v[1], v[2], v[3]);
 }
 
 __device__ __forceinline__ int32_t __dp4a(int32_t a, int32_t b, int32_t c) {
