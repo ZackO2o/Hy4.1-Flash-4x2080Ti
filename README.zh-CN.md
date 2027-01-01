@@ -6,18 +6,18 @@
   <a href="./README.ja.md">日本語</a>
 </p>
 
-<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.6.1 — 4× RTX 2080 Ti 22GB 与 4× RX 7900 XTX 24GB 双平台满血运行 Hy4.1-Flash" width="100%"/>
+<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.6.2 — 4× RTX 2080 Ti PK 4× RX 7900 XTX 双平台满血运行 Hy4.1-Flash" width="100%"/>
 
 <br/><br/>
 
-# HuaTeng (`v1.6.1`)
+# HuaTeng (`v1.6.2`)
 
 ### **4× RTX 2080 Ti 22GB + 2/3/4× RX 7900 XTX 双平台统一引擎：24K/64K 扩容 Tier-1 显存 KV · 全局 Nucleus `TVD=0` · 460.1 / 433.1 C=16 并发 · 4,963 (7900 XTX) / 5,614 (2080 Ti) Prefill · 双平台 1M 实测通关 · 0 警告 0 溢出 · 18/18 生产门禁全绿！**
 
 *100% 原创纯血 C++20 / CUDA SM75 / AMD ROCm RDNA 3 HIP 推理引擎，专为 `Tencent-Hunyuan/Hy4.1-flash-INT4` 从零打造。零 Python、零 PyTorch、零寄存器溢出、无损精度（TVD = 0）、Token 级零标签泄漏。*
 
 <p>
-  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti-PK-4x7900XTX/releases/tag/v1.6.1"><img src="https://img.shields.io/badge/正式发行-v1.6.1-00e5ff?style=for-the-badge" alt="Release v1.6.1"/></a>
+  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti-PK-4x7900XTX/releases/tag/v1.6.2"><img src="https://img.shields.io/badge/正式发行-v1.6.2-00e5ff?style=for-the-badge" alt="Release v1.6.2"/></a>
   <img src="https://img.shields.io/badge/NVIDIA_CUDA-4x_RTX_2080_Ti_SM75-10d994?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA SM75"/>
   <a href="#amd-radeon-rx-7900-xtxrdna-3-gfx1100双三四卡专版"><img src="https://img.shields.io/badge/AMD_ROCm_7.1-2%2F3%2F4x_RX_7900_XTX_gfx1100-ff3b5c?style=for-the-badge&logo=amd&logoColor=white" alt="AMD ROCm RDNA 3"/></a>
   <img src="https://img.shields.io/badge/内核审计-0_Spills_|_0_警告-3898ff?style=for-the-badge" alt="0 Spills"/>
@@ -57,7 +57,7 @@
 ## 实测性能与质量全景看板
 
 <div align="center">
-  <img src="./docs/images/benchmarks.png" alt="HuaTeng v1.5.2 实测性能与质量看板" width="100%"/>
+  <img src="./docs/images/benchmarks.png" alt="HuaTeng v1.6.2 实测性能与质量看板" width="100%"/>
 </div>
 
 ### `v1.3.2 → v1.5.2` 同硬件线上实测跃升对照表（`huateng.service`）
@@ -122,7 +122,7 @@ HuaTeng 旗舰 CUDA 路线针对高性价比双路平台 + 4 张魔改 22GB 图�
 ## 系统架构与 6 阶段运行逻辑详解
 
 <div align="center">
-  <img src="./docs/images/architecture.png" alt="HuaTeng v1.5.2 硬件拓扑与 6 阶段运行架构图" width="100%"/>
+  <img src="./docs/images/architecture.png" alt="HuaTeng v1.6.2 硬件拓扑与 6 阶段运行架构图" width="100%"/>
 </div>
 
 一条请求从进入 HTTP 网关到输出最后一个 Token，在 HuaTeng `v1.5.2` 内部按以下 **6 个严密协同的阶段**运转：
@@ -185,8 +185,8 @@ HuaTeng 旗舰 CUDA 路线针对高性价比双路平台 + 4 张魔改 22GB 图�
 
 | 硬件模块 | AMD RDNA 3 实测平台配置（与 2080 Ti 服务器完全区分） | 在引擎中的关键角色 |
 | :--- | :--- | :--- |
-| **计算显卡** | **3× AMD Radeon RX 7900 XTX 24GB**（总计 `72 GiB VRAM`，`gfx1100`，单卡 `960 GB/s` GDDR6；预留第 4 槽即插即用 `96 GiB`） | 原生 Wave32 + 硬件 WMMA + 0-LDS DPP、41 层全局专家级 LRU 缓存（0 溢出、0 Wave64） |
-| **PCIe 互联** | **3 条独立 EPYC PCIe 4.0 x16 根复合体**（`16 GT/s`、**32 GiB Resizable BAR**、**全 3 卡解锁 `350.0W`** + `COMPUTE` + 禁用 RunPM） | Prefill 走严格保序 `uint4` Posted-Write P2P G128-INT8 AR（`20.2 GB/s/卡`，0 DDR4）；解码走 1-Barrier Host Spin-AR（`1.92 ms/步`） |
+| **计算显卡** | **4× AMD Radeon RX 7900 XTX 24GB**（总计 `96 GiB VRAM`，`gfx1100`，单卡 `960 GB/s` GDDR6；通用 2/3/4 卡配方） | 原生 Wave32 + 硬件 WMMA + 49 处 `ht_lds_sync()` + **`64K` Tier-1 显存 KV**（每卡余 `1.73 GiB`，0 溢出） |
+| **PCIe 互联** | **4 条独立 EPYC PCIe 4.0 x16 根复合体**（`16 GT/s`、**32 GiB Resizable BAR**、**全 4 卡解锁 `350.0W`** + `COMPUTE` + 禁用 RunPM） | 2-Stage RS+AG P2P AR（Decode B=8 `1.89 ms`，Prefill `24.8 GB/s/卡`，0 DDR4）+ HBM 原生单遍 `8K–64K` DSA |
 | **CPU 与内存** | **单路 AMD EPYC 7K62**（48 核 96 线程，单 NUMA 0，`AVX2+FMA`）· **256 GB（可用 `247 GiB`）8 通道 ECC DDR4-2133** | `118.2 GiB` Engram **100% 驻留 DDR4 Page Cache** + 轻量溢出区（TP=3 仅 `4.74 GiB/卡`）+ 1M UVA KV |
 | **无审查覆盖包** | **[`philbert440/Hy4.1-flash-Unchained-v5`](https://huggingface.co/philbert440/Hy4.1-flash-Unchained-v5)**（`792 MiB`，`L10..L41` 精确 16 路 BF16 Writers） | 加载期直接原地融合进稠密 FP16 权重，**0 额外显存、0 运行时延迟损耗** |
 | **系统与一键脚本** | **Ubuntu 24.04 LTS** · **ROCm `7.1.0`**（`hipcc`）· **CMake + Ninja** | 开箱即用 [`scripts/hw_tune_amd.sh`](./scripts/hw_tune_amd.sh) + [`scripts/start_huateng_amd.sh`](./scripts/start_huateng_amd.sh) |
@@ -261,7 +261,7 @@ HUATENG_UNCENSOR_PATH=/data/adapters/hy41_uncensor_r2_magnus.safetensors \
 
 ### 5. 健康检查与 API 调用
 ```bash
-# 1. 健康检查（返回 version: "1.6.1"、缓存命中与看门狗全量遥测）
+# 1. 健康检查（返回 version: "1.6.2"、缓存命中与看门狗全量遥测）
 curl -s http://127.0.0.1:8080/health | jq .
 
 # 2. 查看模型列表（仅开放单一默认无审查模型 Hy4.1-flash-INT4）

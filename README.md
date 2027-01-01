@@ -6,18 +6,18 @@
   <a href="./README.ja.md">日本語</a>
 </p>
 
-<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.6.1 — Hy4.1-Flash on 4x RTX 2080 Ti 22GB & 4x RX 7900 XTX 24GB" width="100%"/>
+<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.6.2 — 4x RTX 2080 Ti PK 4x RX 7900 XTX" width="100%"/>
 
 <br/><br/>
 
-# HuaTeng (`v1.6.1`)
+# HuaTeng (`v1.6.2`)
 
 ### **63.5B MoE + 118 GiB DDR4 Engram · 1M Context · 24K/64K Expanded Tier-1 VRAM · Global Nucleus `TVD=0` · 460.1 / 433.1 C=16 Burst · 4,963 tok/s 7900 XTX & 5,614 tok/s 2080 Ti Prefill · 0 Warns / 0 Spills · 18/18 Dual-Server Production Gates**
 
 *100% Clean-Room Native C++20, CUDA SM75 & AMD ROCm RDNA 3 HIP Inference Engine for `Tencent-Hunyuan/Hy4.1-flash-INT4`. Zero Python. Zero PyTorch. Zero Register Spills.*
 
 <p>
-  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti-PK-4x7900XTX/releases/tag/v1.6.1"><img src="https://img.shields.io/badge/Release-v1.6.1-00e5ff?style=for-the-badge" alt="Release v1.6.1"/></a>
+  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti-PK-4x7900XTX/releases/tag/v1.6.2"><img src="https://img.shields.io/badge/Release-v1.6.2-00e5ff?style=for-the-badge" alt="Release v1.6.2"/></a>
   <img src="https://img.shields.io/badge/NVIDIA_CUDA-4x_RTX_2080_Ti_SM75-10d994?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA SM75"/>
   <a href="#amd-radeon-rx-7900-xtx-rdna-3-gfx1100-edition"><img src="https://img.shields.io/badge/AMD_ROCm_7.1-2%2F3%2F4x_RX_7900_XTX_gfx1100-ff3b5c?style=for-the-badge&logo=amd&logoColor=white" alt="AMD ROCm RDNA 3"/></a>
   <img src="https://img.shields.io/badge/Kernel_Audit-0_Spills_|_0_Warns-3898ff?style=for-the-badge" alt="0 Spills"/>
@@ -55,7 +55,7 @@ Everyone told you **2018 Turing GPUs are obsolete** for frontier MoE models with
 ## Live Performance & Quality Dashboard
 
 <div align="center">
-  <img src="./docs/images/benchmarks.png" alt="HuaTeng v1.5.2 Measured Performance & Quality Dashboard" width="100%"/>
+  <img src="./docs/images/benchmarks.png" alt="HuaTeng v1.6.2 Measured Performance & Quality Dashboard" width="100%"/>
 </div>
 
 ### `v1.3.2 → v1.5.2` Verified Progression (Same 4× RTX 2080 Ti 22GB Hardware, Live `huateng.service`)
@@ -120,7 +120,7 @@ HuaTeng's flagship CUDA track is co-designed for commodity dual-socket servers e
 ## System Architecture & Execution Logic
 
 <div align="center">
-  <img src="./docs/images/architecture.png" alt="HuaTeng v1.5.2 Hardware Topology and Execution Pipeline" width="100%"/>
+  <img src="./docs/images/architecture.png" alt="HuaTeng v1.6.2 Hardware Topology and Execution Pipeline" width="100%"/>
 </div>
 
 ### How Every Request Flows (6-Stage `v1.5.2` Execution Logic)
@@ -183,8 +183,8 @@ HuaTeng's flagship CUDA track is co-designed for commodity dual-socket servers e
 
 | Component | AMD RDNA 3 Testbed Specification (Distinct from 2080 Ti Server) | Engineering Role |
 | :--- | :--- | :--- |
-| **GPUs** | **3× AMD Radeon RX 7900 XTX 24GB** (`72 GiB VRAM`, `gfx1100`, `960 GB/s` GDDR6; Slot 4 ready for `4×` / `96 GiB`) | Native Wave32 + Hardware WMMA + 0-LDS DPP, 41-Layer Global Expert-LRU VRAM Cache (`0` spills, `0` Wave64) |
-| **PCIe Interconnect** | **3× Independent EPYC PCIe 4.0 x16 Root Complexes** (`16 GT/s`, **32 GiB Resizable BAR**, **All 3× `350.0W`** + `COMPUTE` + RunPM=`on`) | Prefill: Strict-Ordered Sequential `uint4` Posted-Write P2P G128-INT8 AR (`20.2 GB/s/GPU`, `0` DDR4!) · Decode: 1-Barrier Host Spin-AR (`1.92 ms/step`) |
+| **GPUs** | **4× AMD Radeon RX 7900 XTX 24GB** (`96 GiB VRAM`, `gfx1100`, `960 GB/s` GDDR6; 2/3/4-GPU universal recipes) | Native Wave32 + Hardware WMMA + 49× `ht_lds_sync()` + `64K` Tier-1 VRAM KV (`1.73 GiB` free/GPU, `0` spills) |
+| **PCIe Interconnect** | **4× Independent EPYC PCIe 4.0 x16 Root Complexes** (`16 GT/s`, **32 GiB Resizable BAR**, **All 4× `350.0W`** + `COMPUTE` + RunPM=`on`) | 2-Stage RS+AG P2P AR (`1.89 ms` B=8 Decode, `24.8 GB/s/GPU` Prefill, `0` DDR4!) + HBM-Native 1-Pass `8K–64K` DSA |
 | **CPU & RAM** | **1× AMD EPYC 7K62** (`48C / 96T`, Single NUMA 0, `AVX2+FMA`) · **256 GB (`247 GiB`) 8-Ch ECC DDR4-2133** | `118.2 GiB` DDR4 Engram (**100.0% resident**) + Mapped Pinned DDR4 Expert-LRU overflow (`4.74 GiB/GPU` on TP=3) + 1M UVA KV |
 | **Uncensor Overlay** | **[`philbert440/Hy4.1-flash-Unchained-v5`](https://huggingface.co/philbert440/Hy4.1-flash-Unchained-v5)** (`792 MiB`, 16 exact BF16 writers `L10..L41`) | Folded into dense FP16 weights at load time (`0` extra VRAM, `0 ms` runtime overhead) |
 | **Software Stack** | **Ubuntu 24.04 LTS** · **ROCm `7.1.0`** (`hipcc`) · **CMake + Ninja** | Turnkey [`scripts/hw_tune_amd.sh`](./scripts/hw_tune_amd.sh) + [`scripts/start_huateng_amd.sh`](./scripts/start_huateng_amd.sh) |
@@ -259,7 +259,7 @@ In production (`--serve`), HuaTeng exposes **one single default uncensored model
 
 ### 5. Verify Health & Query APIs
 ```bash
-# 1. Health check (returns version "1.6.1", cache/watchdog telemetry & capabilities)
+# 1. Health check (returns version "1.6.2", cache/watchdog telemetry & capabilities)
 curl -s http://127.0.0.1:8080/health | jq .
 
 # 2. List exposed model (single default uncensored model: Hy4.1-flash-INT4)
