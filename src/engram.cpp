@@ -228,11 +228,23 @@ Status EngramStore::fetch_embedding(const EngramLookupRequest& req, float* out_1
 
     if (pending > 0) {
         io_uring_submit(ring);
+        __kernel_timespec ts{};
+        ts.tv_sec = 45; // Bounded reap deadline prevents indefinite hang on NVMe stalls
+        ts.tv_nsec = 0;
         for (int i = 0; i < pending; ++i) {
             io_uring_cqe* cqe = nullptr;
-            io_uring_wait_cqe(ring, &cqe);
+            int rc = io_uring_wait_cqe_timeout(ring, &cqe, &ts);
+            if (rc < 0 || !cqe) {
+                std::memset(out_1536, 0, 1536 * sizeof(float));
+                return Status::Error("io_uring_wait_cqe_timeout failed/timed out");
+            }
             int slot = static_cast<int>(io_uring_cqe_get_data64(cqe));
+            const int res = cqe->res;
             io_uring_cqe_seen(ring, cqe);
+            if (res < 0 || slot < 0 || slot >= pending) {
+                std::memset(out_1536, 0, 1536 * sizeof(float));
+                return Status::Error("io_uring read CQE failed");
+            }
 
             const auto& op = ops[slot];
             const uint8_t* page = static_cast<const uint8_t*>(bounce_buf_) + slot * 4096;

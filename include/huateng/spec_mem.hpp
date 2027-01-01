@@ -146,9 +146,16 @@ private:
     std::vector<SkelBucket> skel_buckets_;
     std::array<std::vector<std::array<TageWay, 2>>, kTageTables> tage_;
 
-    // Online adaptive gate for parameterized skeleton matches
+    // Online adaptive gate for parameterized skeleton matches + persistent session rename table (0278/0306)
     uint32_t skel_attempts_ = 0;
     uint32_t skel_accepts_  = 0;
+    static constexpr int32_t kMaxSessionRenames = 16;
+    mutable int32_t rename_src_[kMaxSessionRenames] = {};
+    mutable int32_t rename_dst_[kMaxSessionRenames] = {};
+    mutable uint8_t rename_hits_[kMaxSessionRenames] = {};
+    mutable int32_t rename_n_ = 0;
+
+    int32_t query_record_template(int32_t max_draft, std::vector<int32_t>& out) const;
 };
 
 } // namespace huateng

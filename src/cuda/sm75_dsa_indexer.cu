@@ -746,16 +746,21 @@ __global__ void __launch_bounds__(128, 2) dsa_indexer_score_probes_1pass_tc_kern
     int32_t hist_groups) {
     const int g0   = blockIdx.x * 32;  // 32 key groups per CTA (4 warps x 8 groups = 32!)
     const int tid  = threadIdx.x;      // 0..127
-    const int warp = tid >> 5;         // 0..3 -> handles 8 keys: g_base = g0 + warp * 8
+    const int warp = tid >> 5;         // 0..3
     const int lane = tid & 31;
+#if !defined(HUATENG_RDNA3_WMMA)
     const int groupID = lane >> 2;     // 0..7 -> Q heads (groupID, groupID+8)
     const int tig     = lane & 3;      // 0..3 -> K groups (tig*2, tig*2+1)
+#endif
 
     constexpr int LD = 136; // +8 half padding -> 0-conflict ldmatrix for row-major 128-dim FP16!
     __shared__ alignas(16) half  sK[32][LD];  //  8,704 B
     __shared__ alignas(16) half  sQ[16][LD];  //  4,352 B
     __shared__ float             sHW[16];     //     64 B
-    __shared__ float             sBest[32];   //    128 B (Total = 13,248 B -> 4 CTAs/SM!)
+    __shared__ float             sBest[32];   //    128 B
+#if defined(HUATENG_RDNA3_WMMA)
+    __shared__ float             sPart[2][16][16]; // 2,048 B (K-half reduction for 4-warp WMMA, Total=15.3 KB!)
+#endif
 
     // 1. Load K[32][128] ONCE over PCIe via streaming __ldcs (4 uint4/thread = 512 uint4 = 8,192 B!)
     #pragma unroll
@@ -774,8 +779,15 @@ __global__ void __launch_bounds__(128, 2) dsa_indexer_score_probes_1pass_tc_kern
     if (tid < 32) sBest[tid] = -1e30f;
     __syncthreads();
 
+#if defined(HUATENG_RDNA3_WMMA)
+    const int k_tile = warp & 1;   // 0 -> K[0..15], 1 -> K[16..31]
+    const int k_half = warp >> 1;  // 0 -> kk=0..63, 1 -> kk=64..127
+    const int idx16  = lane & 15;
+    const int half_w = lane >> 4;
+#else
     const int q_r = lane & 15;
     const int k_r = warp * 8 + (lane & 7);
+#endif
 
     // 2. Sweep all P probes against resident sK[32][128] in SMEM (0 extra PCIe traffic!)
     for (int p = 0; p < num_probes; ++p) {
@@ -791,6 +803,43 @@ __global__ void __launch_bounds__(128, 2) dsa_indexer_score_probes_1pass_tc_kern
         if (tid < 16) sHW[tid] = __ldg(&hw_probes_P16[p * 16 + tid]);
         __syncthreads();
 
+#if defined(HUATENG_RDNA3_WMMA)
+        // Native RDNA 3 Hardware FP16->FP32 WMMA (4 warps x 4 WMMAs = 100% CU utilization, 0 emulated mma!)
+        ht_f32x8 acc_w = {};
+        const half* q_row = &sQ[idx16][k_half * 64];
+        const half* k_row = &sK[k_tile * 16 + idx16][k_half * 64];
+        #pragma unroll
+        for (int kk = 0; kk < 64; kk += 16) {
+            ht_f16x16 qa, kb;
+            *reinterpret_cast<uint4*>(&qa) = *reinterpret_cast<const uint4*>(q_row + kk);
+            *(reinterpret_cast<uint4*>(&qa) + 1) = *reinterpret_cast<const uint4*>(q_row + kk + 8);
+            *reinterpret_cast<uint4*>(&kb) = *reinterpret_cast<const uint4*>(k_row + kk);
+            *(reinterpret_cast<uint4*>(&kb) + 1) = *reinterpret_cast<const uint4*>(k_row + kk + 8);
+            acc_w = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa, kb, acc_w);
+        }
+        if (k_half == 1) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                sPart[k_tile][i * 2 + half_w][idx16] = acc_w[i];
+            }
+        }
+        __syncthreads();
+        if (k_half == 0) {
+            float sk = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int h = i * 2 + half_w;
+                const float dot = acc_w[i] + sPart[k_tile][h][idx16];
+                sk = fmaf(sHW[h], fmaxf(dot, 0.0f), sk);
+            }
+            sk += __shfl_xor_sync(0xFFFFFFFFu, sk, 16);
+            if (half_w == 0) {
+                const int lk = k_tile * 16 + idx16;
+                if (sk > sBest[lk]) sBest[lk] = sk;
+            }
+        }
+        __syncthreads();
+#else
         // Exact FP32-accum m16n8k8: 16 heads (M=16) x 8 keys (N=8) over K=128 (16 steps of 8!)
         float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
         #pragma unroll 4
@@ -820,6 +869,7 @@ __global__ void __launch_bounds__(128, 2) dsa_indexer_score_probes_1pass_tc_kern
             if (s_k1 > sBest[lk1]) sBest[lk1] = s_k1;
         }
         __syncthreads();
+#endif
     }
 
     if (tid < 32) {

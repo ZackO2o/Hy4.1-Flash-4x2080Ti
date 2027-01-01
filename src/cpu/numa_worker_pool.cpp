@@ -4,6 +4,7 @@
 #include <cstring>
 #include <pthread.h>
 #include <sched.h>
+#include <thread>
 
 #ifdef HUATENG_HAS_NUMA
 #include <numa.h>
@@ -100,8 +101,12 @@ void NumaWorkerPool::worker_loop(int32_t tid, int32_t cpu_core) {
                 if (req > last_seen_epoch) break;
                 if (++spin < 4096) {
                     __builtin_ia32_pause();
-                } else {
+                } else if (spin < 16384) {
                     std::this_thread::yield();
+                } else if (spin < 32768) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(200));
+                } else {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 }
             }
             if (stop_flag_.load(std::memory_order_acquire) ||
@@ -122,8 +127,12 @@ void NumaWorkerPool::worker_loop(int32_t tid, int32_t cpu_core) {
                 if (req > last_seen_epoch) break;
                 if (++spin < 4096) {
                     __builtin_ia32_pause();
-                } else {
+                } else if (spin < 16384) {
                     std::this_thread::yield();
+                } else if (spin < 32768) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(200));
+                } else {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 }
             }
         }

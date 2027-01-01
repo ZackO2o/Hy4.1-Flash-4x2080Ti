@@ -2437,6 +2437,7 @@ void parse_anthropic_request(const std::string& body,
                 size_t bs = p;
                 skip_json_val(body, p);
                 std::string tobj = body.substr(bs, std::min(p, te) - bs);
+                std::string ttype = top_json_str(tobj, "type", "");
                 std::string tname = top_json_str(tobj, "name", "");
                 std::string tdesc = top_json_str(tobj, "description", "");
                 std::string params = "{}";
@@ -2445,6 +2446,17 @@ void parse_anthropic_request(const std::string& body,
                     params = tobj.substr(is, ie - is);
                 } else if (find_top_level_json_val(tobj, "parameters", is, ie) && is < ie) {
                     params = tobj.substr(is, ie - is);
+                } else if (!ttype.empty() && ttype != "custom" && ttype != "function") {
+                    // Hosted/built-in Anthropic tool descriptor (e.g. bash_20250124, text_editor_*, web_search_*)
+                    if (tname.empty()) tname = ttype;
+                    if (tdesc.empty()) tdesc = "Built-in tool (" + ttype + ")";
+                    if (ttype.rfind("bash_", 0) == 0) {
+                        params = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}";
+                    } else if (ttype.rfind("web_search_", 0) == 0) {
+                        params = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}";
+                    } else {
+                        params = "{\"type\":\"object\",\"properties\":{}}";
+                    }
                 }
                 if (!tname.empty()) {
                     out_tool_defs.push_back("{\"name\":\"" + json_escape(tname) +
@@ -2625,6 +2637,14 @@ void resolve_thinking_params(const std::string& body,
     };
 
     std::string effort = get_str("reasoning_effort");
+    int32_t effort_num = 0;
+    if (effort.empty()) {
+        const int32_t iv = get_i32("reasoning_effort");
+        if (iv >= 1 && iv <= 100) effort_num = iv;
+    } else if (std::all_of(effort.begin(), effort.end(), [](unsigned char c) { return std::isdigit(c); })) {
+        const int32_t iv = std::atoi(effort.c_str());
+        if (iv >= 1 && iv <= 100) effort_num = iv;
+    }
     {
         size_t rs = 0, re = 0;
         if (find_k("reasoning", rs, re) && rs < re && body[rs] == '{') {
@@ -2663,14 +2683,18 @@ void resolve_thinking_params(const std::string& body,
             }
         }
     }
-    bool en = (effort == "xhigh" || effort == "high" || effort == "medium" || effort == "low" || ethink == 1);
+    bool en = (effort == "xhigh" || effort == "high" || effort == "medium" || effort == "low" ||
+               effort_num > 0 || ethink == 1);
     if (effort == "no_think" || effort == "none" || effort == "off" || ethink == 0) en = false;
 
     int32_t budget = std::max(0, get_i32("max_thinking_tokens"));
     if (budget <= 0) budget = std::max(0, get_i32("thinking_budget"));
     if (budget <= 0) budget = think_obj_budget;
     if (budget <= 0 && en) {
-        if (effort == "low")         budget = 512;
+        if (effort_num > 0) {
+            const int32_t ref_cap = (max_new_tokens > 0) ? std::min(max_new_tokens, 16384) : 4096;
+            budget = std::max(128, (ref_cap * effort_num) / 100);
+        } else if (effort == "low")         budget = 512;
         else if (effort == "medium") budget = 1280;
         else if (effort == "xhigh")  budget = 8192;
     }

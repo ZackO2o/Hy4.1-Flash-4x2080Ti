@@ -10,11 +10,22 @@ namespace cuda_ops {
 namespace {
 
 __device__ __forceinline__ float warp_sum_f32(float v) {
+#if defined(__HIP_PLATFORM_AMD__)
+    // Single-cycle RDNA3 Wave32 DPP butterfly sum (0 LDS, 0 ds_bpermute)
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0xB1, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x4E, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x141, 0xF, 0xF, true));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x140, 0xF, 0xF, true));
+    float lo = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v), 0));
+    float hi = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(v), 16));
+    return lo + hi;
+#else
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         v += __shfl_down_sync(0xFFFFFFFFu, v, off);
     }
     return v;
+#endif
 }
 
 __global__ void mla_store_latent_kv_kernel(

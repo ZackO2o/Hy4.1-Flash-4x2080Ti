@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cstring>
 #include <cuda_runtime.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 namespace huateng {
 
@@ -50,7 +53,7 @@ Status HybridKvCache::init_layers(const Hy41Config& cfg, int32_t layer_begin, in
             if (cudaMalloc(&st.kv_latent_vram, kv_bytes) != cudaSuccess) {
                 return Status::Error("cudaMalloc SWA KV failed at layer " + std::to_string(l));
             }
-            cudaMemset(st.kv_latent_vram, 0, kv_bytes);
+            cudaMemsetAsync(st.kv_latent_vram, 0, kv_bytes, 0);
             total_bytes_ += kv_bytes;
         } else {
             // DSA MLA compressed latent pool (shared: full max_tokens at B=1, partitioned at B>1!)
@@ -68,12 +71,13 @@ Status HybridKvCache::init_layers(const Hy41Config& cfg, int32_t layer_begin, in
                 cudaMalloc(&st.d_num_sparse, sizeof(int32_t)) != cudaSuccess) {
                 return Status::Error("cudaMalloc MLA KV failed at layer " + std::to_string(l));
             }
-            cudaMemset(st.kv_latent_vram, 0, kv_bytes);
-            cudaMemset(st.indexer_k_vram, 0, idx_bytes);
-            cudaMemset(st.d_num_sparse, 0, sizeof(int32_t));
+            cudaMemsetAsync(st.kv_latent_vram, 0, kv_bytes, 0);
+            cudaMemsetAsync(st.indexer_k_vram, 0, idx_bytes, 0);
+            cudaMemsetAsync(st.d_num_sparse, 0, sizeof(int32_t), 0);
             total_bytes_ += kv_bytes + idx_bytes + topk_bytes + sizeof(int32_t);
         }
     }
+    cudaStreamSynchronize(0);
     return Status::OK();
 }
 
@@ -123,6 +127,11 @@ Status HybridKvCache::ensure_uva_pool(const Hy41Config& cfg, int32_t gpu_id, int
             if (new_idx_host) cudaFreeHost(new_idx_host);
             return Status::Error("Tier-2 UVA cudaHostAlloc failed at layer " + std::to_string(l));
         }
+#if defined(__linux__)
+        // Prevent kcompactd/fork COW stalls on multi-GB pinned Tier-2 UVA slabs
+        madvise(new_kv_host, kv_bytes, MADV_DONTFORK);
+        madvise(new_idx_host, idx_bytes, MADV_DONTFORK);
+#endif
         if (keep_n > 0) {
             const size_t copy_kv = static_cast<size_t>(keep_n) * latent_width * sizeof(uint16_t);
             std::memcpy(new_kv_host, old_kv_host, copy_kv);

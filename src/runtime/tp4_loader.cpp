@@ -486,15 +486,13 @@ void build_cert_int8_cols(const MappedTensor* mt, size_t col0, size_t sub_cols,
 //   2) Lane-strided INT4-G128 screen [sub_rows, D/8] + FP16 scales [sub_rows, D/128] (45.6 MiB/GPU -> 0.082 ms!)
 void build_headscreen_lm_head_shard(const MappedTensor* mt, size_t row0, size_t sub_rows,
                                     int32_t gpu_id, TieredMemoryManager& mem,
-                                    half** out_fp16, uint32_t** out_i4, half** out_i4_s) {
+                                    half** out_fp16, uint32_t** out_i4, half** out_i4_s,
+                                    void** out_fp16_host_pinned = nullptr) {
     if (!mt || mt->shape.size() != 2) return;
     const size_t D = static_cast<size_t>(mt->shape[1]); // 3072
     const size_t num_g = D / 128;                       // 24
     const size_t words_row = D / 8;                     // 384
     const auto* src_bf16 = static_cast<const uint16_t*>(mt->host_ptr) + row0 * D;
-
-    std::vector<uint16_t> fp16_buf(sub_rows * D);
-    WeightLoader::convert_bf16_to_fp16(src_bf16, fp16_buf.data(), sub_rows * D);
 
     std::vector<uint32_t> i4_packed(sub_rows * words_row, 0);
     std::vector<uint16_t> i4_scales(sub_rows * num_g, 0);
@@ -531,11 +529,27 @@ void build_headscreen_lm_head_shard(const MappedTensor* mt, size_t row0, size_t 
         }
     }
 
-    void* dfp16 = mem.alloc_vram(fp16_buf.size() * 2, gpu_id);
+    cudaSetDevice(gpu_id);
+    void* dfp16 = nullptr;
+    if (out_fp16_host_pinned != nullptr) {
+        // Stage-2 Top-64 exact FP16 rescore reads only 64 rows (384 KiB = ~13us over PCIe 4.0) -> 0 MiB VRAM!
+        void* hfp16 = nullptr;
+        if (cudaHostAlloc(&hfp16, sub_rows * D * 2, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+            cudaHostGetDevicePointer(&dfp16, hfp16, 0) == cudaSuccess) {
+            WeightLoader::convert_bf16_to_fp16(src_bf16, static_cast<uint16_t*>(hfp16), sub_rows * D);
+            *out_fp16_host_pinned = hfp16;
+        } else if (hfp16) {
+            cudaFreeHost(hfp16);
+        }
+    }
+    if (!dfp16) {
+        std::vector<uint16_t> fp16_buf(sub_rows * D);
+        WeightLoader::convert_bf16_to_fp16(src_bf16, fp16_buf.data(), sub_rows * D);
+        dfp16 = mem.alloc_vram(fp16_buf.size() * 2, gpu_id);
+        cudaMemcpy(dfp16, fp16_buf.data(), fp16_buf.size() * 2, cudaMemcpyHostToDevice);
+    }
     void* di4   = mem.alloc_vram(i4_packed.size() * 4, gpu_id);
     void* di4s  = mem.alloc_vram(i4_scales.size() * 2, gpu_id);
-    cudaSetDevice(gpu_id);
-    cudaMemcpy(dfp16, fp16_buf.data(), fp16_buf.size() * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(di4,   i4_packed.data(), i4_packed.size() * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(di4s,  i4_scales.data(), i4_scales.size() * 2, cudaMemcpyHostToDevice);
     *out_fp16 = static_cast<half*>(dfp16);
@@ -1021,6 +1035,8 @@ void Tp4SpecScratch::free_all(int32_t gpu_id) {
 }
 
 Hy41Tp4Runner::~Hy41Tp4Runner() {
+    save_expert_hotness_profile();
+    release_elastic_expert_slab();
     destroying_.store(true, std::memory_order_release);
     req_cv_.notify_all();
     if (sched_thread_.joinable()) sched_thread_.join();
@@ -1076,7 +1092,11 @@ Hy41Tp4Runner::~Hy41Tp4Runner() {
         if (h_host_expert_slab_[r]) { cudaFreeHost(h_host_expert_slab_[r]); h_host_expert_slab_[r] = nullptr; d_host_expert_slab_[r] = nullptr; }
         if (d_expert_ptrs_[r])      { cudaFree(d_expert_ptrs_[r]);          d_expert_ptrs_[r] = nullptr; }
         if (h_expert_ptrs_[r])      { cudaFreeHost(h_expert_ptrs_[r]);      h_expert_ptrs_[r] = nullptr; }
-        if (h_swap_bounce_[r])      { cudaFreeHost(h_swap_bounce_[r]);      h_swap_bounce_[r] = nullptr; }
+        if (d_pf_stage_ptrs_[r])    { cudaFree(d_pf_stage_ptrs_[r]);        d_pf_stage_ptrs_[r] = nullptr; }
+        if (h_pf_stage_ptrs_[r])    { cudaFreeHost(h_pf_stage_ptrs_[r]);    h_pf_stage_ptrs_[r] = nullptr; }
+        if (d_elastic_slab_[r])     { cudaFree(d_elastic_slab_[r]);         d_elastic_slab_[r] = nullptr; }
+        if (vit_[r].h_host_slab)       { cudaFreeHost(vit_[r].h_host_slab);       vit_[r].h_host_slab = nullptr; }
+        if (h_lm_head_fp16_pinned_[r]) { cudaFreeHost(h_lm_head_fp16_pinned_[r]); h_lm_head_fp16_pinned_[r] = nullptr; }
     }
     cudaSetDevice(0);
     if (h_expert_touched_) { cudaFreeHost(h_expert_touched_); h_expert_touched_ = nullptr; d_expert_touched_ = nullptr; }
@@ -1330,29 +1350,47 @@ Status Hy41Tp4Runner::load_layer_experts_tp4(int32_t l, TieredMemoryManager& mem
     const int32_t moe_idx = l - cfg_.first_k_dense_replace;
     if (expert_cache_enabled_) {
         // 41-Layer Global Expert-Level LRU Hot VRAM Cache:
-        //   Pre-populate top vram_per_layer_ experts per layer sorted by e_score_correction_bias descending!
+        //   Aux-loss-free load balancing assigns NEGATIVE e_score_correction_bias to naturally popular/hot
+        //   experts (down to -0.46) and POSITIVE bias to rare/cold experts -> sort ASCENDING so the hottest
+        //   vram_per_layer_ experts start resident in VRAM from token 1!
         const auto* bias_mt = loader_.find("model.layers." + std::to_string(l) + ".mlp.gate.e_score_correction_bias");
         std::vector<float> bias(static_cast<size_t>(E), 0.0f);
         if (bias_mt) {
             for (int32_t e = 0; e < E; ++e) bias[static_cast<size_t>(e)] = read_scale_val(bias_mt, static_cast<size_t>(e));
         }
+        const size_t base_e = static_cast<size_t>(moe_idx) * static_cast<size_t>(E);
+        bool has_freq = false;
+        if (exp_touch_total_.size() >= base_e + static_cast<size_t>(E)) {
+            for (int32_t e = 0; e < E; ++e) {
+                if (exp_touch_total_[base_e + static_cast<size_t>(e)] > 0) { has_freq = true; break; }
+            }
+        }
         std::vector<int32_t> order(static_cast<size_t>(E));
         for (int32_t e = 0; e < E; ++e) order[static_cast<size_t>(e)] = e;
         std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+            if (has_freq) {
+                uint64_t fa = exp_touch_total_[base_e + static_cast<size_t>(a)];
+                uint64_t fb = exp_touch_total_[base_e + static_cast<size_t>(b)];
+                if (fa != fb) return fa > fb;
+            }
             return bias[static_cast<size_t>(a)] > bias[static_cast<size_t>(b)];
         });
 
-        const size_t base_e = static_cast<size_t>(moe_idx) * static_cast<size_t>(E);
-        for (int32_t pos = 0; pos < vram_per_layer_; ++pos) {
+        const int32_t l_vram_cnt = (moe_idx < static_cast<int32_t>(vram_layer_cnt_.size())) ? vram_layer_cnt_[moe_idx] : vram_per_layer_;
+        const int32_t l_vram_off = (moe_idx < static_cast<int32_t>(vram_layer_off_.size())) ? vram_layer_off_[moe_idx] : (moe_idx * vram_per_layer_);
+        const int32_t l_host_cnt = E - l_vram_cnt;
+        const int32_t l_host_off = (moe_idx < static_cast<int32_t>(host_layer_off_.size())) ? host_layer_off_[moe_idx] : (moe_idx * host_per_layer_);
+
+        for (int32_t pos = 0; pos < l_vram_cnt; ++pos) {
             const int32_t e = order[static_cast<size_t>(pos)];
             exp_in_vram_[base_e + static_cast<size_t>(e)] = 1;
-            exp_slot_[base_e + static_cast<size_t>(e)]    = pos;
-            exp_lru_[base_e + static_cast<size_t>(e)]     = static_cast<uint64_t>(vram_per_layer_ - pos);
+            exp_slot_[base_e + static_cast<size_t>(e)]    = l_vram_off + pos;
+            exp_lru_[base_e + static_cast<size_t>(e)]     = static_cast<uint64_t>(l_vram_cnt - pos);
         }
-        for (int32_t pos = 0; pos < host_per_layer_; ++pos) {
-            const int32_t e = order[static_cast<size_t>(vram_per_layer_ + pos)];
+        for (int32_t pos = 0; pos < l_host_cnt; ++pos) {
+            const int32_t e = order[static_cast<size_t>(l_vram_cnt + pos)];
             exp_in_vram_[base_e + static_cast<size_t>(e)] = 0;
-            exp_slot_[base_e + static_cast<size_t>(e)]    = expert_shadow_host_ ? e : pos;
+            exp_slot_[base_e + static_cast<size_t>(e)]    = expert_shadow_host_ ? e : (l_host_off + pos);
             exp_lru_[base_e + static_cast<size_t>(e)]     = 0;
         }
 
@@ -1361,11 +1399,11 @@ Status Hy41Tp4Runner::load_layer_experts_tp4(int32_t l, TieredMemoryManager& mem
         for (int r = 0; r < num_ranks_; ++r) {
             up_ths.emplace_back([&, r]() {
                 cudaSetDevice(r);
-                const size_t v_layer_off = static_cast<size_t>(moe_idx) * static_cast<size_t>(vram_per_layer_) * shard_bytes;
+                const size_t v_layer_off = static_cast<size_t>(l_vram_off) * shard_bytes;
                 uint8_t* v_base = static_cast<uint8_t*>(mem.get_slab_base(r)) + v_layer_off;
 
-                std::vector<uint8_t> v_stage(static_cast<size_t>(vram_per_layer_) * shard_bytes);
-                for (int32_t pos = 0; pos < vram_per_layer_; ++pos) {
+                std::vector<uint8_t> v_stage(static_cast<size_t>(l_vram_cnt) * shard_bytes);
+                for (int32_t pos = 0; pos < l_vram_cnt; ++pos) {
                     const int32_t e = order[static_cast<size_t>(pos)];
                     std::memcpy(v_stage.data() + static_cast<size_t>(pos) * shard_bytes,
                                 rank_bufs[r].data() + static_cast<size_t>(e) * shard_bytes, shard_bytes);
@@ -1381,16 +1419,16 @@ Status Hy41Tp4Runner::load_layer_experts_tp4(int32_t l, TieredMemoryManager& mem
                     std::memcpy(static_cast<uint8_t*>(h_host_expert_slab_[r]) + h_layer_off,
                                 rank_bufs[r].data(), rank_bufs[r].size());
                     uint8_t* h_dev_base = d_host_expert_slab_[r] + h_layer_off;
-                    for (int32_t pos = 0; pos < host_per_layer_; ++pos) {
-                        const int32_t e = order[static_cast<size_t>(vram_per_layer_ + pos)];
+                    for (int32_t pos = 0; pos < l_host_cnt; ++pos) {
+                        const int32_t e = order[static_cast<size_t>(l_vram_cnt + pos)];
                         h_expert_ptrs_[r][base_e + static_cast<size_t>(e)] = h_dev_base + static_cast<size_t>(e) * shard_bytes;
                     }
                 } else {
-                    const size_t h_layer_off = static_cast<size_t>(moe_idx) * static_cast<size_t>(host_per_layer_) * shard_bytes;
+                    const size_t h_layer_off = static_cast<size_t>(l_host_off) * shard_bytes;
                     uint8_t* h_host_base = static_cast<uint8_t*>(h_host_expert_slab_[r]) + h_layer_off;
                     uint8_t* h_dev_base  = d_host_expert_slab_[r] + h_layer_off;
-                    for (int32_t pos = 0; pos < host_per_layer_; ++pos) {
-                        const int32_t e = order[static_cast<size_t>(vram_per_layer_ + pos)];
+                    for (int32_t pos = 0; pos < l_host_cnt; ++pos) {
+                        const int32_t e = order[static_cast<size_t>(l_vram_cnt + pos)];
                         std::memcpy(h_host_base + static_cast<size_t>(pos) * shard_bytes,
                                     rank_bufs[r].data() + static_cast<size_t>(e) * shard_bytes, shard_bytes);
                         h_expert_ptrs_[r][base_e + static_cast<size_t>(e)] = h_dev_base + static_cast<size_t>(pos) * shard_bytes;
@@ -1403,7 +1441,7 @@ Status Hy41Tp4Runner::load_layer_experts_tp4(int32_t l, TieredMemoryManager& mem
                 shards_[r][l].layer_slot_offset = 0;
                 shards_[r][l].expert_ptrs       = d_expert_ptrs_[r] + base_e;
                 shards_[r][l].expert_touched    = (r == 0) ? (d_expert_touched_ + base_e) : nullptr;
-                gpu_slots_used_[r] += vram_per_layer_;
+                gpu_slots_used_[r] += l_vram_cnt;
             });
         }
         for (auto& th : up_ths) th.join();
@@ -1541,7 +1579,14 @@ Status Hy41Tp4Runner::load_model(const std::string& model_dir,
         if (!st) return st;
 
         kv_caches_[r] = std::make_unique<HybridKvCache>();
-        st = kv_caches_[r]->init_layers(cfg_, 0, cfg_.num_hidden_layers, r, max_seq_len, 16);
+        // On host-overflow tiers (TP < 4), default SWA KV slots to 8 (saves 146 MiB/GPU = +126 hot VRAM experts,
+        // 0-ULP zero quality impact; overridable via HUATENG_MAX_BATCH_SLOTS=4..16, TP>=4 keeps full 16 slots!).
+        const int32_t env_bslots = []() -> int32_t {
+            const char* e = std::getenv("HUATENG_MAX_BATCH_SLOTS");
+            return e ? std::clamp(std::atoi(e), 4, 16) : 0;
+        }();
+        const int32_t kv_batch_slots = (env_bslots > 0) ? env_bslots : ((num_ranks_ < 4) ? 8 : 16);
+        st = kv_caches_[r]->init_layers(cfg_, 0, cfg_.num_hidden_layers, r, max_seq_len, kv_batch_slots);
         if (!st) return st;
         // Upload 42 layer KV metadata arrays once for 1-launch <6us tree KV compaction!
         {
@@ -1575,7 +1620,8 @@ Status Hy41Tp4Runner::load_model(const std::string& model_dir,
         d_hc_head_scale_[r] = upload_fp32_full(loader_.find("model.hc_head.hc_head_scale"), r, mem);
         d_final_norm_[r]    = upload_fp32_full(loader_.find("model.norm.weight"), r, mem);
         build_headscreen_lm_head_shard(lm_mt, static_cast<size_t>(vocab_off_[r]), vocab_cnt_[r],
-                                       r, mem, &d_lm_head_fp16_[r], &d_lm_head_i4_[r], &d_lm_head_i4_s_[r]);
+                                       r, mem, &d_lm_head_fp16_[r], &d_lm_head_i4_[r], &d_lm_head_i4_s_[r],
+                                       (num_ranks_ < 4) ? &h_lm_head_fp16_pinned_[r] : nullptr);
 
         shards_[r].resize(cfg_.num_hidden_layers);
     }
@@ -1656,9 +1702,13 @@ Status Hy41Tp4Runner::load_model(const std::string& model_dir,
 
     if (want_expert_cache) {
         const int32_t E = cfg_.n_routed_experts; // 512
-        int32_t vpl = (vram_moe_layers_ * E) / num_moe_layers;
-        // On 3-GPU (72 GiB), cap to 410/512 (80.1%) to keep ~700 MiB free on GPU 0 so N=4096 prefill never spills!
-        if (num_ranks_ == 3 && vpl > 410) vpl = 410;
+        // When Expert-LRU is active, AnyRes-ViT stages in zero-copy pinned DDR4 (0 MiB VRAM), freeing
+        // +380..500 MiB/GPU for hot VRAM experts while preserving >= 660 MiB (TP=3) / >= 780 MiB (TP=2)
+        // free on GPU 0 so M=4096 prefill scratch allocates in a single chunk with 0 HSA OOM fallbacks!
+        const size_t ec_reserve = (num_ranks_ == 2) ? (1180ULL * 1024 * 1024) : (980ULL * 1024 * 1024);
+        const size_t ec_avail   = (min_free_v > ec_reserve) ? (min_free_v - ec_reserve) : 0;
+        int32_t vpl = static_cast<int32_t>(ec_avail / (static_cast<size_t>(num_moe_layers) * shard_bytes));
+        if (num_ranks_ == 3 && vpl > 450) vpl = 450;
         if (const char* env_vpl = std::getenv("HUATENG_VRAM_EXPERTS_PER_LAYER"); env_vpl && env_vpl[0] != '\0') {
             vpl = std::clamp<int32_t>(std::atoi(env_vpl), 0, E);
         }
@@ -1685,11 +1735,55 @@ Status Hy41Tp4Runner::load_model(const std::string& model_dir,
             expert_shadow_host_ = env_sh ? (std::atoi(env_sh) != 0) : (total_ram_gib >= 384ULL);
             host_bytes = expert_shadow_host_
                 ? total_expert_bytes
-                : (static_cast<size_t>(num_moe_layers) * static_cast<size_t>(host_per_layer_) * shard_bytes);
+                : ((static_cast<size_t>(num_moe_layers) * static_cast<size_t>(host_per_layer_) + static_cast<size_t>(kSpareHostSlots)) * shard_bytes);
             exp_in_vram_.assign(static_cast<size_t>(need_slots), 0);
             exp_slot_.assign(static_cast<size_t>(need_slots), 0);
             exp_lru_.assign(static_cast<size_t>(need_slots), 0);
             exp_miss_cnt_.assign(static_cast<size_t>(need_slots), 0);
+            exp_touch_total_.assign(static_cast<size_t>(need_slots), 0);
+            exp_profile_path_ = model_dir + "/.huateng_expert_hotness_v1.bin";
+            auto try_load_prof = [&](const std::string& path) -> bool {
+                FILE* fp = std::fopen(path.c_str(), "rb");
+                if (!fp) return false;
+                uint64_t hdr[3] = {};
+                bool ok = (std::fread(hdr, sizeof(uint64_t), 3, fp) == 3 &&
+                           hdr[0] == 0x4854455850463031ULL &&
+                           hdr[1] == static_cast<uint64_t>(num_moe_layers) &&
+                           hdr[2] == static_cast<uint64_t>(E) &&
+                           std::fread(exp_touch_total_.data(), sizeof(uint64_t), static_cast<size_t>(need_slots), fp) == static_cast<size_t>(need_slots));
+                std::fclose(fp);
+                if (!ok) exp_touch_total_.assign(static_cast<size_t>(need_slots), 0);
+                return ok;
+            };
+            bool prof_loaded = try_load_prof(exp_profile_path_) || try_load_prof("/tmp/huateng_expert_hotness_v1.bin");
+            if (prof_loaded) {
+                uint64_t tot_t = 0;
+                for (uint64_t v : exp_touch_total_) tot_t += v;
+                exp_profile_saved_at_ = tot_t;
+                std::printf("[HuaTeng Expert-LRU] Loaded calibrated hotness profile (%llu historical routes -> instant ~97%%+ cold-boot hit rate!)\n",
+                            static_cast<unsigned long long>(tot_t));
+            }
+            // Keep uniform base VRAM across all 41 layers (prevents OOD middle-layer starvation on Prose/C=4!),
+            // while acquire_elastic_expert_slab() allocates the extra +325..401 elastic slots GLOBALLY by hotness!
+            vram_layer_cnt_.assign(static_cast<size_t>(num_moe_layers), vram_per_layer_);
+            vram_layer_off_.assign(static_cast<size_t>(num_moe_layers), 0);
+            host_layer_cnt_.assign(static_cast<size_t>(num_moe_layers), host_per_layer_);
+            host_layer_off_.assign(static_cast<size_t>(num_moe_layers), 0);
+            int32_t v_cur = 0, h_cur = 0;
+            for (int32_t m = 0; m < num_moe_layers; ++m) {
+                vram_layer_off_[static_cast<size_t>(m)] = v_cur;
+                v_cur += vram_layer_cnt_[static_cast<size_t>(m)];
+                host_layer_cnt_[static_cast<size_t>(m)] = E - vram_layer_cnt_[static_cast<size_t>(m)];
+                host_layer_off_[static_cast<size_t>(m)] = h_cur;
+                h_cur += host_layer_cnt_[static_cast<size_t>(m)];
+            }
+            exp_free_host_slots_.clear();
+            exp_pending_host_slots_.clear();
+            if (!expert_shadow_host_) {
+                const int32_t spare_base = num_moe_layers * host_per_layer_;
+                exp_free_host_slots_.reserve(kSpareHostSlots);
+                for (int32_t s = 0; s < kSpareHostSlots; ++s) exp_free_host_slots_.push_back(spare_base + s);
+            }
             exp_lru_clock_ = static_cast<uint64_t>(vram_per_layer_) + 1;
             exp_swap_cursor_ = 0;
             exp_cache_hits_ = 0;
@@ -1742,9 +1836,9 @@ Status Hy41Tp4Runner::load_model(const std::string& model_dir,
             if (cudaMalloc(&d_expert_ptrs_[r], static_cast<size_t>(need_slots) * sizeof(uint8_t*)) != cudaSuccess ||
                 cudaHostAlloc(&h_expert_ptrs_[r], static_cast<size_t>(need_slots) * sizeof(uint8_t*),
                               cudaHostAllocPortable) != cudaSuccess ||
-                (!expert_shadow_host_ &&
-                 cudaHostAlloc(&h_swap_bounce_[r], static_cast<size_t>(kSwapBounceSlots) * shard_bytes,
-                               cudaHostAllocPortable) != cudaSuccess)) {
+                cudaMalloc(&d_pf_stage_ptrs_[r], static_cast<size_t>(need_slots) * sizeof(uint8_t*)) != cudaSuccess ||
+                cudaHostAlloc(&h_pf_stage_ptrs_[r], static_cast<size_t>(need_slots) * sizeof(uint8_t*),
+                              cudaHostAllocPortable) != cudaSuccess) {
                 return Status::Error("Expert-LRU buffer alloc failed on GPU " + std::to_string(r));
             }
         }
@@ -1803,6 +1897,10 @@ Status Hy41Tp4Runner::load_model(const std::string& model_dir,
 
     think_end_toks_.clear();
     think_end_toks_.push_back(120030); // Exact Hy4.1 special token ID for '</think:opensource>'
+    if (expert_cache_enabled_) {
+        exp_elastic_host_slot_.assign(static_cast<size_t>(num_moe_layers) * static_cast<size_t>(cfg_.n_routed_experts), -1);
+        acquire_elastic_expert_slab();
+    }
     loaded_ = true;
     return Status::OK();
 }

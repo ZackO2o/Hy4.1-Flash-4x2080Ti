@@ -318,13 +318,15 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
             }
 
             // Support Anthropic tool_choice: {"type":"auto"|"any"|"none"|"tool", "name":"..."}
+            // Keep tool_defs in rendered prompt when type=="none" to preserve 100% Prefix Cache hits!
+            bool anthropic_tools_disabled = false;
             {
                 size_t tcs = 0, tce = 0;
                 if (find_top_level_json_val(body, "tool_choice", tcs, tce) && tcs < tce && body[tcs] == '{') {
                     std::string tc_obj = body.substr(tcs, tce - tcs);
                     std::string tc_type = top_json_str(tc_obj, "type", "auto");
                     if (tc_type == "none") {
-                        tool_defs.clear();
+                        anthropic_tools_disabled = true;
                     } else if (tc_type == "any" && !tool_defs.empty()) {
                         msgs.insert(msgs.begin(), {"system", "You MUST call at least one of the provided functions in your response.", "", "", {}});
                     } else if (tc_type == "tool" && !tool_defs.empty()) {
@@ -335,7 +337,8 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
                     }
                 }
             }
-            const ToolParamTypes tool_param_types = extract_tool_param_types(tool_defs);
+            const bool allow_tools_exec = (!anthropic_tools_disabled && !tool_defs.empty());
+            const ToolParamTypes tool_param_types = allow_tools_exec ? extract_tool_param_types(tool_defs) : ToolParamTypes{};
 
             std::string req_model = top_json_str(body, "model", "Hy4.1-flash-INT4");
             SamplingParams rsp = default_sp;
@@ -348,7 +351,7 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
             resolve_thinking_params(body, rsp.max_new_tokens, enable_think, think_budget);
             rsp.enable_thinking = enable_think;
             rsp.max_thinking_tokens = think_budget;
-            rsp.suppress_tool_tags = tool_defs.empty();
+            rsp.suppress_tool_tags = !allow_tools_exec;
             rsp.priority = parse_priority_str(top_json_str(body, "priority", "interactive"));
             rsp.cancel_check = make_cancel_probe();
             // Anthropic stop_sequences
@@ -421,7 +424,7 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
             bool stopped = false;
             const bool has_calls = finalize_assistant_reply(
                 reply, enable_think, rsp.stop_sequences,
-                !tool_defs.empty(), tool_defs.empty(), &tool_param_types,
+                allow_tools_exec, !allow_tools_exec, &tool_param_types,
                 reasoning_str, content_str, parsed_calls, stopped);
 
             const std::string msg_id = "msg_ht_" + std::to_string(req_id_seq.fetch_add(1, std::memory_order_relaxed));

@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace huateng {
@@ -15,9 +16,11 @@ namespace {
 
 inline bool is_media_pseudo_tok(int32_t t) { return t >= 120118 && t <= 120123; }
 
-// Shared read-only vocabulary syntax bitset built once from loaded Tokenizer pieces.
+// Shared read-only vocabulary syntax bitset + dot-prefixed member projection table (built ONCE at load).
 std::once_flag g_vocab_syntax_once;
 std::vector<uint8_t> g_vocab_is_lit;
+std::vector<int32_t> g_vocab_dot_tok;      // id("foo") -> id(".foo") for O(1) member rename projection
+std::vector<uint8_t> g_vocab_is_rec_sep;   // 1 if token ends a line/JSON record ('\n' or '},')
 
 inline std::string trim_leading_space_marker(const std::string& s) {
     size_t i = 0;
@@ -71,6 +74,19 @@ void SpecMemDrafter::init_vocab_syntax(const std::vector<std::string>& id_to_pie
             "len", "range", "print", "super", "init", "__init__", "ttl", "key", "row", "items",
         };
         g_vocab_is_lit.assign(id_to_piece.size(), 0);
+        g_vocab_dot_tok.assign(id_to_piece.size(), -1);
+        g_vocab_is_rec_sep.assign(id_to_piece.size(), 0);
+        std::unordered_map<std::string, int32_t> dot_piece_to_id;
+        dot_piece_to_id.reserve(id_to_piece.size() / 8);
+        for (size_t id = 0; id < id_to_piece.size(); ++id) {
+            const std::string& p = id_to_piece[id];
+            if (p.size() >= 2 && p[0] == '.' && (std::isalpha(static_cast<unsigned char>(p[1])) || p[1] == '_')) {
+                dot_piece_to_id.emplace(p.substr(1), static_cast<int32_t>(id));
+            }
+            if (!p.empty() && (p.back() == '\n' || (p.size() >= 2 && p[p.size() - 2] == '}' && p.back() == ','))) {
+                g_vocab_is_rec_sep[id] = 1;
+            }
+        }
         for (size_t id = 0; id < id_to_piece.size(); ++id) {
             const std::string& p = id_to_piece[id];
             if (p.empty()) { g_vocab_is_lit[id] = 1; continue; }
@@ -85,6 +101,12 @@ void SpecMemDrafter::init_vocab_syntax(const std::vector<std::string>& id_to_pie
                 g_vocab_is_lit[id] = 1;
                 continue;
             }
+            // JSON-escaped control tokens (\\n, \\t, \\", \\\\) act as skeleton literals for Agent tool-call edits!
+            if (core == "\\n" || core == "\\t" || core == "\\\"" || core == "\\\\" ||
+                core == "\\n\\n" || core == "\":" || core == "\"," || core == "\\\",") {
+                g_vocab_is_lit[id] = 1;
+                continue;
+            }
             // Pure ASCII punctuation / operators / brackets / quotes / digits
             bool all_punct_or_space = true;
             for (unsigned char c : core) {
@@ -96,6 +118,11 @@ void SpecMemDrafter::init_vocab_syntax(const std::vector<std::string>& id_to_pie
             if (all_punct_or_space) {
                 g_vocab_is_lit[id] = 1;
                 continue;
+            }
+            // Map plain identifier token -> its ".ident" sibling for O(1) member rename projection
+            auto dit = dot_piece_to_id.find(core);
+            if (dit != dot_piece_to_id.end()) {
+                g_vocab_dot_tok[id] = dit->second;
             }
             // Strip trailing simple punctuation for keyword check (e.g. "return:" or "self.")
             std::string kw = core;
@@ -286,6 +313,7 @@ void SpecMemDrafter::reset_sequence(const std::vector<int32_t>& prompt_tokens,
     pld_indexed_count_ = 0;
     skel_attempts_ = 0;
     skel_accepts_  = 0;
+    rename_n_      = 0;
 
     // O(1) generation bump resets ring_buckets_, skel_buckets_, and tage_ with ZERO memset!
     if (++seq_gen_ == 0) {
@@ -578,7 +606,40 @@ int32_t SpecMemDrafter::query_skeleton_virtual(const int32_t* suffix, int32_t su
 
         if (require_sub && !has_renamed_var) continue;
 
-        // Roll forward from pos + win translating mapped variables and copying literals
+        // Record learned rename pairs + project ".member" spellings into the session rename table
+        auto record_session_rename = [&](int32_t s_tok, int32_t d_tok) {
+            if (s_tok == d_tok || s_tok < 0 || d_tok < 0) return;
+            for (int32_t ri = 0; ri < rename_n_; ++ri) {
+                if (rename_src_[ri] == s_tok) {
+                    if (rename_dst_[ri] == d_tok) {
+                        if (rename_hits_[ri] < 255) ++rename_hits_[ri];
+                    } else if (rename_hits_[ri] <= 1) {
+                        rename_dst_[ri] = d_tok;
+                        rename_hits_[ri] = 1;
+                    }
+                    return;
+                }
+            }
+            if (rename_n_ < kMaxSessionRenames) {
+                rename_src_[rename_n_]  = s_tok;
+                rename_dst_[rename_n_]  = d_tok;
+                rename_hits_[rename_n_] = 1;
+                ++rename_n_;
+            }
+        };
+        for (int32_t m = 0; m < map_n; ++m) {
+            if (map_src[m] != map_dst[m]) {
+                record_session_rename(map_src[m], map_dst[m]);
+                if (static_cast<size_t>(map_src[m]) < g_vocab_dot_tok.size() &&
+                    static_cast<size_t>(map_dst[m]) < g_vocab_dot_tok.size()) {
+                    const int32_t ds = g_vocab_dot_tok[static_cast<size_t>(map_src[m])];
+                    const int32_t dd = g_vocab_dot_tok[static_cast<size_t>(map_dst[m])];
+                    if (ds >= 0 && dd >= 0 && ds != dd) record_session_rename(ds, dd);
+                }
+            }
+        }
+
+        // Roll forward from pos + win translating local + session-learned variables and copying literals
         const size_t avail = std::min<size_t>(static_cast<size_t>(max_draft), n - (pos + static_cast<size_t>(win)));
         out.reserve(avail);
         for (size_t k = 0; k < avail; ++k) {
@@ -590,6 +651,11 @@ int32_t SpecMemDrafter::query_skeleton_virtual(const int32_t* suffix, int32_t su
                 int32_t mapped = -1;
                 for (int32_t m = 0; m < map_n; ++m) {
                     if (map_src[m] == st) { mapped = map_dst[m]; break; }
+                }
+                if (mapped < 0) {
+                    for (int32_t ri = 0; ri < rename_n_; ++ri) {
+                        if (rename_src_[ri] == st) { mapped = rename_dst_[ri]; break; }
+                    }
                 }
                 if (mapped < 0) break; // Strict unmapped-variable stop!
                 out.push_back(mapped);
@@ -748,6 +814,15 @@ SpecMemDrafter::ProposeHit SpecMemDrafter::propose(
         out_draft.clear();
     }
 
+    // 3B. 3-Record Repeating Structural Prefix Predictor (JSON arrays, bullet/numbered lists, zero extra RAM!)
+    if (n >= 16) {
+        const int32_t tmpl_n = query_record_template(std::min<int32_t>(max_draft, 8), out_draft);
+        if (tmpl_n >= 2) {
+            return {tmpl_n, -1, 0, false};
+        }
+        out_draft.clear();
+    }
+
     // 4. High-Confidence Geometric TAGE Rollout (catches repeated prose phrases & JSON key sequences)
     if (min_order <= 3) {
         static const std::vector<int32_t> kEmptyExtra;
@@ -796,6 +871,42 @@ int32_t SpecMemDrafter::propose_tail_chain(const std::vector<int32_t>& extra_tok
     }
     out_ext.clear();
     return 0;
+}
+
+int32_t SpecMemDrafter::query_record_template(int32_t max_draft, std::vector<int32_t>& out) const {
+    out.clear();
+    const size_t n = history_.size();
+    if (n < 16 || max_draft < 2 || g_vocab_is_rec_sep.empty()) return 0;
+    const int32_t last_tok = history_[n - 1];
+    if (last_tok < 0 || static_cast<size_t>(last_tok) >= g_vocab_is_rec_sep.size() ||
+        g_vocab_is_rec_sep[static_cast<size_t>(last_tok)] == 0) {
+        return 0;
+    }
+    // Locate the previous 2 identical record boundaries within the last 512 tokens
+    size_t seps[2] = {};
+    int found = 0;
+    const size_t floor = (n > 512) ? (n - 512) : 0;
+    for (size_t i = n - 2; i > floor && found < 2; --i) {
+        if (history_[i] == last_tok) {
+            seps[found++] = i;
+        }
+    }
+    if (found < 2) return 0;
+    const size_t r1 = seps[0] + 1;
+    const size_t r0 = seps[1] + 1;
+    const size_t len1 = (n - 1) - r1;
+    const size_t len0 = seps[0] - r0;
+    const size_t lim = std::min<size_t>(static_cast<size_t>(max_draft), std::min(len0, len1));
+    if (lim < 2) return 0;
+    size_t match = 0;
+    while (match < lim && history_[r0 + match] == history_[r1 + match] &&
+           !is_media_pseudo_tok(history_[r1 + match])) {
+        ++match;
+    }
+    if (match < 2) return 0;
+    out.assign(history_.begin() + static_cast<ptrdiff_t>(r1),
+               history_.begin() + static_cast<ptrdiff_t>(r1 + match));
+    return static_cast<int32_t>(match);
 }
 
 void SpecMemDrafter::observe_feedback(const ProposeHit& hit, bool accepted_any) {

@@ -19,11 +19,12 @@ for d in /sys/class/drm/card*/device/hwmon/hwmon*; do
 done
 if command -v rocm-smi >/dev/null 2>&1; then
   rocm-smi --setprofile 4 >/dev/null 2>&1 || true
+  # Keep DPM 'high' across all GPUs so sclk boosts freely to ~2.9 GHz (manual mode caps sclk at 2070 MHz!)
   rocm-smi --setperflevel high >/dev/null 2>&1 || true
   for d in /sys/class/drm/card*/device/power_dpm_force_performance_level; do
     [ -w "$d" ] && echo high > "$d" 2>/dev/null || true
   done
-  echo "  [GPU DPM + COMPUTE + 350W Cap + RunPM=off] Locked across all detected AMD GPUs:"
+  echo "  [GPU DPM=high + COMPUTE + 350W Cap + RunPM=off] Locked across all detected AMD GPUs:"
   rocm-smi --showperflevel --showclocks --showmaxpower 2>/dev/null | grep -E "GPU\[|Performance Level|fclk|mclk|sclk|socclk|Max Graphics Package Power" || true
 else
   echo "  [WARN] rocm-smi not found; skipping GPU DPM lock."
@@ -37,10 +38,23 @@ for st in /sys/devices/system/cpu/cpu*/cpuidle/state[2-9]/disable; do
   [ -w "$st" ] && echo 1 > "$st" 2>/dev/null || true
 done
 
-# 3. Kernel VM / Transparent Huge Pages / Scheduler tuning for 118 GiB DDR4 Engram & Mapped Pinned MoE
-sysctl -w vm.swappiness=1 >/dev/null 2>&1 || true
+# 3. Kernel VM / Memlock / Transparent Huge Pages / Scheduler / Storage tuning for 118 GiB DDR4 Engram & Mapped Pinned MoE
+sysctl -w vm.swappiness=0 >/dev/null 2>&1 || true
+sysctl -w vm.watermark_boost_factor=0 >/dev/null 2>&1 || true
 sysctl -w kernel.sched_autogroup_enabled=0 >/dev/null 2>&1 || true
+if [ -d /etc/security/limits.d ] && [ ! -f /etc/security/limits.d/99-huateng-memlock.conf ]; then
+  printf '* soft memlock unlimited\n* hard memlock unlimited\n' > /etc/security/limits.d/99-huateng-memlock.conf 2>/dev/null || true
+fi
+ulimit -l unlimited 2>/dev/null || true
 [ -w /sys/kernel/mm/transparent_hugepage/enabled ] && echo always > /sys/kernel/mm/transparent_hugepage/enabled || true
+for q in /sys/block/nvme*/queue/iostats /sys/block/sd*/queue/iostats; do
+  [ -w "$q" ] && echo 0 > "$q" 2>/dev/null || true
+done
+if command -v nvme >/dev/null 2>&1; then
+  for dev in /dev/nvme[0-9]; do
+    [ -c "$dev" ] && nvme set-feature "$dev" -f 0x0c -v 0 >/dev/null 2>&1 || true
+  done
+fi
 
 # 4. Report PCIe Link Speed/Width, MaxReadReq & Resizable BAR across AMD GPUs
 if command -v lspci >/dev/null 2>&1; then

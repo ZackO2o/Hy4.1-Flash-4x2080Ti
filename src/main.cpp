@@ -635,17 +635,17 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                if (tool_choice != "none") {
-                    parse_tools_array(req_body, tool_defs, &jidx);
-                    if (!forced_tool_name.empty() && !tool_defs.empty()) {
-                        std::vector<std::string> filtered;
-                        for (const auto& td : tool_defs) {
-                            if (top_json_str(td, "name", "") == forced_tool_name) filtered.push_back(td);
-                        }
-                        if (!filtered.empty()) tool_defs = std::move(filtered);
+                // Keep rendered tools in prompt even when tool_choice=="none" to preserve 100% Prefix Cache hits
+                // across multi-turn agent summaries, while strictly disabling tool execution & suppressing DSML!
+                parse_tools_array(req_body, tool_defs, &jidx);
+                if (tool_choice != "none" && !forced_tool_name.empty() && !tool_defs.empty()) {
+                    std::vector<std::string> filtered;
+                    for (const auto& td : tool_defs) {
+                        if (top_json_str(td, "name", "") == forced_tool_name) filtered.push_back(td);
                     }
+                    if (!filtered.empty()) tool_defs = std::move(filtered);
                 }
-                pr.has_tools = !tool_defs.empty();
+                pr.has_tools = (tool_choice != "none" && !tool_defs.empty());
                 if (pr.has_tools) {
                     pr.tool_param_types = extract_tool_param_types(tool_defs);
                 }
@@ -804,6 +804,7 @@ int main(int argc, char** argv) {
                     (void)emit("__HT_HTTP_ERR__:400:" + make_openai_error_json(pr.err_msg, "invalid_request_error", pr.err_code));
                     return;
                 }
+                const auto req_t0 = std::chrono::steady_clock::now();
                 const int64_t created_ts = static_cast<int64_t>(
                     std::chrono::duration_cast<std::chrono::seconds>(
                         std::chrono::system_clock::now().time_since_epoch()).count());
@@ -1155,7 +1156,11 @@ int main(int argc, char** argv) {
                 total_completion_tokens.fetch_add(static_cast<uint64_t>(std::max(0, exact_comp)), std::memory_order_relaxed);
                 const char* fin_reason = has_parsed_calls ? "tool_calls"
                                        : ((outcome.hit_loop || (outcome.hit_length && !hit_stop_seq)) ? "length" : "stop");
-                {
+                static const bool s_log_req = []() {
+                    const char* e = std::getenv("HUATENG_LOG_REQUESTS");
+                    return !e || std::atoi(e) != 0;
+                }();
+                if (s_log_req) {
                     std::string tc_names;
                     for (size_t k = 0; k < parsed_calls.size() && k < 4; ++k) {
                         if (k > 0) tc_names += ",";
@@ -1164,10 +1169,14 @@ int main(int argc, char** argv) {
                     const char* lg_stage =
                         (pr.loop_guard_act.stage == huateng::TokenSampler::LoopGuardAction::BREAK) ? "break"
                       : ((pr.loop_guard_act.stage == huateng::TokenSampler::LoopGuardAction::PIVOT) ? "pivot" : "none");
-                    std::printf("[HuaTeng Req] stream=1 fin=%s out_ch=%zu rsn_ch=%zu tc=%zu(%s) lg=%s%s%s\n",
-                                fin_reason,
-                                has_parsed_calls ? clean_content.size() : content_str.size(),
-                                reasoning_str.size(), parsed_calls.size(), tc_names.c_str(),
+                    const double e2e_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - req_t0).count();
+                    const double hit_pct = (exact_prompt > 0)
+                        ? (100.0 * static_cast<double>(outcome.cached_tokens) / static_cast<double>(exact_prompt)) : 0.0;
+                    std::printf("[HuaTeng Req] stream=1 fin=%s ptok=%d ctok=%d(%.0f%%) rtok=%d otok=%d tps=%.1f e2e=%.0fms tc=%zu(%s) lg=%s%s%s\n",
+                                fin_reason, exact_prompt, outcome.cached_tokens, hit_pct,
+                                outcome.reasoning_tokens, exact_comp, tps, e2e_ms,
+                                parsed_calls.size(), tc_names.c_str(),
                                 lg_stage,
                                 pr.loop_guard_act.reason[0] ? ":" : "",
                                 pr.loop_guard_act.reason);
@@ -1261,6 +1270,7 @@ int main(int argc, char** argv) {
                         return eo.str();
                     }
 
+                    const auto req_t0 = std::chrono::steady_clock::now();
                     std::string reply;
                     double tps = 0.0;
                     huateng::Hy41Tp4Runner::GenerateOutcome outcome{};
@@ -1302,7 +1312,12 @@ int main(int argc, char** argv) {
                         reasoning_str, content_str, parsed_calls, stopped);
                     const char* fin_reason = has_parsed_calls ? "tool_calls"
                                            : ((outcome.hit_loop || (outcome.hit_length && !stopped)) ? "length" : "stop");
-                    {
+                    static const bool s_log_req_ns = []() {
+                        const char* e = std::getenv("HUATENG_LOG_REQUESTS");
+                        return !e || std::atoi(e) != 0;
+                    }();
+                    const int32_t exact_prompt = (outcome.prompt_tokens > 0) ? outcome.prompt_tokens : pr.prompt_toks;
+                    if (s_log_req_ns) {
                         std::string tc_names;
                         for (size_t k = 0; k < parsed_calls.size() && k < 4; ++k) {
                             if (k > 0) tc_names += ",";
@@ -1311,8 +1326,13 @@ int main(int argc, char** argv) {
                         const char* lg_stage =
                             (pr.loop_guard_act.stage == huateng::TokenSampler::LoopGuardAction::BREAK) ? "break"
                           : ((pr.loop_guard_act.stage == huateng::TokenSampler::LoopGuardAction::PIVOT) ? "pivot" : "none");
-                        std::printf("[HuaTeng Req] stream=0 fin=%s out_ch=%zu rsn_ch=%zu tc=%zu(%s) lg=%s%s%s\n",
-                                    fin_reason, content_str.size(), reasoning_str.size(),
+                        const double e2e_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - req_t0).count();
+                        const double hit_pct = (exact_prompt > 0)
+                            ? (100.0 * static_cast<double>(outcome.cached_tokens) / static_cast<double>(exact_prompt)) : 0.0;
+                        std::printf("[HuaTeng Req] stream=0 fin=%s ptok=%d ctok=%d(%.0f%%) rtok=%d otok=%d tps=%.1f e2e=%.0fms tc=%zu(%s) lg=%s%s%s\n",
+                                    fin_reason, exact_prompt, outcome.cached_tokens, hit_pct,
+                                    outcome.reasoning_tokens, comp_toks, tps, e2e_ms,
                                     parsed_calls.size(), tc_names.c_str(), lg_stage,
                                     pr.loop_guard_act.reason[0] ? ":" : "",
                                     pr.loop_guard_act.reason);
@@ -1324,7 +1344,6 @@ int main(int argc, char** argv) {
                     const std::string req_id = (pr.is_legacy_completion ? "cmpl-ht-" : "chatcmpl-ht-") +
                         std::to_string(created_ts) + "-" +
                         std::to_string(req_id_seq.fetch_add(1, std::memory_order_relaxed));
-                    const int32_t exact_prompt = (outcome.prompt_tokens > 0) ? outcome.prompt_tokens : pr.prompt_toks;
                     total_requests.fetch_add(1, std::memory_order_relaxed);
                     total_prompt_tokens.fetch_add(static_cast<uint64_t>(std::max(0, exact_prompt)), std::memory_order_relaxed);
                     total_completion_tokens.fetch_add(static_cast<uint64_t>(std::max(0, comp_toks)), std::memory_order_relaxed);

@@ -660,6 +660,7 @@ private:
         std::vector<int32_t>  depth;
         std::vector<uint16_t> mask;
         float                 root_p0 = 0.0f;
+        float                 root_p1 = 0.0f;
     };
     void prepare_engram_root_slot0(int32_t tok_curr, int32_t pos);
     void prepare_engram_tree(const SpecTree& tree, int32_t start_pos,
@@ -927,6 +928,8 @@ private:
         double depth_bias[6] = {};     // Per-depth online logistic offset (auto-calibrates T>0 & Uncensor shift!)
         double p0_ema = 0.72;          // Strict primary Top-1 acceptance EMA (never poisoned by sibling matches!)
         double any_root_ema = 0.72;    // Any root-child match EMA
+        double sib_bias = 0.0;         // Online logistic calibration for 2nd-candidate sibling at 0 < T < 0.95
+        int32_t greedy_streak = 0;     // Consecutive steps with >=4 accepted drafts (unlocks longer greedy drafts!)
         int32_t seq_steps = 0;
         double draft_ms_ema = 1.2;
         double verify_ms_ema[17] = {};
@@ -939,7 +942,19 @@ private:
             for (int i = 0; i < 6; ++i) depth_bias[i] = 0.0;
             p0_ema = 0.65;
             any_root_ema = 0.65;
+            sib_bias = 0.0;
+            greedy_streak = 0;
             seq_steps = 0;
+        }
+        double calibrate_sib(double raw_p1) const {
+            const double rp = std::clamp(raw_p1, 1e-4, 1.0 - 1e-4);
+            const double lp = std::log(rp / (1.0 - rp)) + sib_bias;
+            return 1.0 / (1.0 + std::exp(-lp));
+        }
+        void update_sib_bias(double raw_p1, bool sib_hit) {
+            const double q = calibrate_sib(raw_p1);
+            const double y = sib_hit ? 1.0 : 0.0;
+            sib_bias = std::clamp(sib_bias + 0.08 * (y - q), -2.0, 1.0);
         }
         double calibrate_prob(double raw_p, int32_t depth) const {
             const double rp = std::clamp(raw_p, 1e-4, 1.0 - 1e-4);
@@ -983,26 +998,49 @@ private:
     // 100% Lossless 41-Layer Global Expert-Level LRU Hot VRAM Cache (active only when vram_moe_layers_ < 41!)
     //   Distributes VRAM slots uniformly across ALL 41 layers (e.g. 410/512 on 3x7900XTX, 249/512 on 2x7900XTX)
     //   and promotes missed hot experts into VRAM via pipelined disjoint swaps at step boundaries (0 graph re-captures!).
-    static constexpr int32_t kSwapBounceSlots = 16;
+    static constexpr int32_t kSpareHostSlots = 64;
     bool     expert_cache_enabled_ = false;
     bool     expert_shadow_host_ = false;          // True when full immutable host shadow fits in RAM -> 0-cost eviction!
     int32_t  vram_per_layer_ = 512;
     int32_t  host_per_layer_ = 0;
+    std::vector<int32_t> vram_layer_cnt_;          // [41] non-uniform global-hotness VRAM expert quota per layer
+    std::vector<int32_t> vram_layer_off_;          // [41] global VRAM slab start slot per layer
+    std::vector<int32_t> host_layer_cnt_;          // [41] E - vram_layer_cnt_[m]
+    std::vector<int32_t> host_layer_off_;          // [41] global host slab start slot per layer (non-shadow mode)
     uint8_t** d_expert_ptrs_[kMaxRanks] = {};      // [41 * 512] GPU ptr table (164 KiB/GPU)
     uint8_t** h_expert_ptrs_[kMaxRanks] = {};      // [41 * 512] pinned host mirror for 8us async H2D
+    uint8_t** d_pf_stage_ptrs_[kMaxRanks] = {};    // [41 * 512] SDMA-staged prefill pointer table (164 KiB/GPU)
+    uint8_t** h_pf_stage_ptrs_[kMaxRanks] = {};    // [41 * 512] pinned host mirror of d_pf_stage_ptrs_
+    void*     d_elastic_slab_[kMaxRanks] = {};     // Decode-time elastic VRAM slab borrowed from idle prefill headroom
+    int32_t   elastic_per_layer_ = 0;              // Avg extra hot experts/layer in d_elastic_slab_ (0 when released)
+    int32_t   elastic_total_slots_ = 0;            // Exact total global elastic slots allocated across all 41 layers
+    int32_t   decode_since_large_pf_ = 0;          // Steps since last M>256 prefill (re-acquires elastic slab after 16)
+    std::vector<int32_t> exp_elastic_host_slot_;   // [41 * 512] intact host slot for 0-D2H <0.5ms instant elastic release
+    void acquire_elastic_expert_slab();
+    void release_elastic_expert_slab();
     uint8_t*  h_expert_touched_ = nullptr;         // [41 * 512] coherent mapped touch bitmap (20.5 KiB)
     uint8_t*  d_expert_touched_ = nullptr;
-    void*     h_swap_bounce_[kMaxRanks] = {};      // [kSwapBounceSlots * shard_bytes] pinned swap buffer (non-shadow fallback)
-    std::vector<uint8_t>  exp_in_vram_;            // [41 * 512] 1=VRAM, 0=Host
-    std::vector<int32_t>  exp_slot_;               // [41 * 512] local slot in layer's VRAM or Host partition
+    std::vector<int32_t>  exp_free_host_slots_;    // Free spare mapped host slots (0-sync, 0-memcpy async ring swaps!)
+    std::vector<int32_t>  exp_pending_host_slots_; // 1-step delayed recycle of promoted host slots
+    std::vector<uint8_t>  exp_in_vram_;            // [41 * 512] 2=Elastic VRAM, 1=Base VRAM, 0=Host
+    std::vector<int32_t>  exp_slot_;               // [41 * 512] global VRAM slot OR global Host slot index
     std::vector<uint64_t> exp_lru_;                // [41 * 512] last-used clock tick
     std::vector<uint8_t>  exp_miss_cnt_;           // [41 * 512] 2-hit admission counter (blocks 1-hit wonder thrash!)
+    std::vector<uint64_t> exp_touch_total_;        // [41 * 512] persistent auto-calibrated expert frequency profile
+    std::string           exp_profile_path_;       // Auto-saved/loaded 164 KiB hotness profile for ~96%+ cold-boot hit rate!
+    uint64_t              exp_profile_saved_at_ = 0;
+    void save_expert_hotness_profile();
     uint64_t exp_lru_clock_ = 0;
     int32_t  exp_swap_cursor_ = 0;
     uint64_t exp_cache_hits_ = 0;
     uint64_t exp_cache_misses_ = 0;
     uint64_t exp_cache_swaps_ = 0;
-    void promote_hot_experts_lru(int32_t max_swaps, bool immediate_admit = false);
+    double   exp_hr_fast_ = 0.95;
+    double   exp_hr_slow_ = 0.95;
+    int32_t  exp_burst_steps_ = 0;
+    bool     aux_lru_pending_ = false;
+    void wait_aux_lru_on_compute(bool host_sync = false);
+    void promote_hot_experts_lru(int32_t max_swaps, bool immediate_admit = false, bool has_draft_window = true);
     int32_t vocab_off_[kMaxRanks] = {};
     int32_t vocab_cnt_[kMaxRanks] = {};
     int32_t max_h_loc_ = 16;
@@ -1047,7 +1085,8 @@ private:
     float*    d_hc_head_base_[kMaxRanks] = {};
     float*    d_hc_head_scale_[kMaxRanks] = {};
     float*    d_final_norm_[kMaxRanks] = {};
-    half*     d_lm_head_fp16_[kMaxRanks] = {};     // [vocab_cnt_[r], 3072] exact FP16
+    half*     d_lm_head_fp16_[kMaxRanks] = {};     // [vocab_cnt_[r], 3072] exact FP16 (VRAM or zero-copy mapped host)
+    void*     h_lm_head_fp16_pinned_[kMaxRanks] = {}; // Non-null when Stage-2 FP16 LM-Head is zero-copy mapped in DDR4
     uint32_t* d_lm_head_i4_[kMaxRanks] = {};       // [vocab_cnt_[r], 384]  INT4-G128 lane-strided screen
     half*     d_lm_head_i4_s_[kMaxRanks] = {};     // [vocab_cnt_[r], 24]   FP16 scales
     int32_t   local_vocab_ = 0;
@@ -1067,6 +1106,7 @@ private:
         const half*  perceive_p2_w = nullptr;   // [3072, 4608]
         const float* perceive_p2_b = nullptr;   // [3072]
         const half*  image_newline = nullptr;   // [3072]
+        void*        h_host_slab = nullptr;     // Optional zero-copy mapped host arena (0 B VRAM when Expert-LRU active!)
     };
     VitTp4Shard vit_[kMaxRanks];
 

@@ -426,6 +426,7 @@ void Hy41Tp4Runner::step_batch_tp4(int32_t B, const int32_t* tok_ids, const int3
         auto st = capture_batch_graphs(B);
         if (!st) std::fprintf(stderr, "[HuaTeng] Batch graph capture B=%d warn: %s\n", B, st.message.c_str());
     }
+    wait_aux_lru_on_compute();
     if (!force_eager_bprof && batch_graphs_captured_[B]) {
         // 2-Segment Async CPU-Engram Overlap (100% race-free via CUDA stream order, hides 75% CPU Engram!):
         //   1. Compute ONLY ei=0 (Layer 1) before launching SegA (Layers 0..10).
@@ -461,7 +462,7 @@ void Hy41Tp4Runner::step_batch_tp4(int32_t B, const int32_t* tok_ids, const int3
         for (auto& th : ths) th.join();
     }
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    promote_hot_experts_lru(6);
+    promote_hot_experts_lru(2, false, false);
 
     if (use_per_slot_top256) {
         static const std::vector<int32_t> kEmptyHist;
@@ -591,8 +592,9 @@ Status Hy41Tp4Runner::generate_batch_hetero(const std::vector<std::string>& prom
     auto t_dec_start = std::chrono::steady_clock::now();
     bool started_dec = false;
 
-    for (int32_t base = 0; base < B_tot; base += 16) {
-        const int32_t B = std::min(16, B_tot - base);
+    const int32_t kv_cap = kv_caches_[0] ? std::clamp<int32_t>(kv_caches_[0]->layer(0).max_slots, 4, 16) : 16;
+    for (int32_t base = 0; base < B_tot; base += kv_cap) {
+        const int32_t B = std::min(kv_cap, B_tot - base);
         std::vector<std::vector<int32_t>> gen(B);
         std::vector<std::vector<int32_t>> hist(B);
         std::vector<int32_t> cur_tok(B, cfg_.eos_token_id);
@@ -1088,21 +1090,22 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                 continue;
             }
             // Fresh burst with 0 active slots: select optimal collision-free VRAM + UVA FTL partition!
-            if (want_8k_uva) {
+            const int32_t kv_slot_cap = kv_caches_[0] ? std::clamp<int32_t>(kv_caches_[0]->layer(0).max_slots, 4, 16) : 16;
+            if (want_8k_uva || kv_slot_cap <= 8) {
                 cur_vram_stride = kBatchVramStride;  // 1024
-                max_vram_slots  = 8;
-                cur_uva_stride  = kMaxBatchUvaStride; // 8192 (8 * 8192 = 64K UVA, 0 extra RAM!)
-                max_batch_slots = 8;
+                max_vram_slots  = std::min<int32_t>(8, kv_slot_cap);
+                cur_uva_stride  = want_8k_uva ? kMaxBatchUvaStride : kBatchUvaStride;
+                max_batch_slots = kv_slot_cap;
             } else if (burst_sz > 8) {
                 cur_vram_stride = 512;
-                max_vram_slots  = 16;
+                max_vram_slots  = kv_slot_cap;
                 cur_uva_stride  = kBatchUvaStride;   // 4096 (16 * 4096 = 64K UVA)
-                max_batch_slots = 16;
+                max_batch_slots = kv_slot_cap;
             } else {
                 cur_vram_stride = kBatchVramStride;  // 1024
                 max_vram_slots  = 8;
                 cur_uva_stride  = kBatchUvaStride;   // 4096
-                max_batch_slots = 16;
+                max_batch_slots = kv_slot_cap;
             }
         }
 
@@ -1210,7 +1213,9 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
             sl.in_thinking = cand->sp.enable_thinking;
             sl.think_toks = 0;
             sl.phase_tok_start = 0;
-            sl.think_budget = tp4_detail::compute_think_budget(cand->sp.max_new_tokens, cand->sp.max_thinking_tokens, &cand->prompt);
+            sl.think_budget = tp4_detail::compute_think_budget(
+                cand->sp.max_new_tokens, cand->sp.max_thinking_tokens, &cand->prompt,
+                static_cast<int32_t>(sl.prompt_ids.size()));
             if (!cand->on_token && !cand->sp.stop_sequences.empty()) {
                 for (const auto& ss : cand->sp.stop_sequences) {
                     if (ss.size() > sl.max_stop_len) sl.max_stop_len = ss.size();
@@ -1494,6 +1499,16 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
             static thread_local double nospec_ms_ema[17] = {0, 0, 14, 15.5, 17, 19, 21, 23, 25, 27, 28, 29, 30, 31, 32, 33.5, 35};
             static thread_local bool   bspec_seen[17]    = {};
             static thread_local bool   nospec_seen[17]   = {};
+            static thread_local bool   bspec_pcie_init   = false;
+            if (pcie_only_ && !bspec_pcie_init) {
+                bspec_pcie_init = true;
+                static constexpr double kPcieSpec[17]   = {0, 0, 22, 25, 29, 32, 35, 38, 41, 44, 46, 48, 50, 52, 54, 56, 58};
+                static constexpr double kPcieNoSpec[17] = {0, 0, 17, 19, 21, 23, 25, 27, 29, 31, 32, 33, 34, 35, 36, 37, 38};
+                for (int i = 2; i <= 16; ++i) {
+                    if (!bspec_seen[i])  bspec_ms_ema[i]  = kPcieSpec[i];
+                    if (!nospec_seen[i]) nospec_ms_ema[i] = kPcieNoSpec[i];
+                }
+            }
             static thread_local int32_t bspec_burst_steps = 0;
             static thread_local int32_t bspec_prev_B = 0;
             // Only reset EMA when entering a larger/fresh burst (NEVER reset cooldown during drain B=16->15->...->2!)
@@ -1506,11 +1521,13 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
             const char* bspec_env = std::getenv("HUATENG_BATCH_SPEC");
             const bool bspec_allowed = (!bspec_env || std::atoi(bspec_env) != 0);
 
-            // Hardware-calibrated concurrency spec policy (from live HT_BPROF on 4x RTX 2080 Ti):
-            //   - B <= dfly_max_b (default 6, M_tot <= 12): Batched DFly2.1 K=1 + SpecMem has positive ROI.
-            //   - B = 7..16: 0 ms CPU SpecMem K=1 when all slots hit (exact M_tot=2*B <= 32 bucket, 0 graph thrash!), else pure graphed B!
+            // Hardware-calibrated concurrency spec policy:
+            //   - 100%-VRAM (4-GPU): B <= 6 Batched DFly2.1 K=1 + SpecMem has positive ROI.
+            //   - Host-overflow (2/3-GPU Expert-LRU): cap DFly to B <= 3 so M_tot=8 doesn't trigger PCIe cold-expert
+            //     storms & 90ms graph captures on C=4 (while keeping 0ms SpecMem ON for ALL C=2..16!).
             const char* dfly_b_env = std::getenv("HUATENG_BATCH_DFLY_MAX_B");
-            const int32_t dfly_max_b = dfly_b_env ? std::clamp(std::atoi(dfly_b_env), 0, 8) : 6;
+            const int32_t def_dfly_max_b = expert_cache_enabled_ ? 3 : 6;
+            const int32_t dfly_max_b = dfly_b_env ? std::clamp(std::atoi(dfly_b_env), 0, 8) : def_dfly_max_b;
             bool dfly_allowed_now = dfly_[0].loaded && spec_[0].batch_anchor_h &&
                                     bspec_allowed && active_B >= 2 && active_B <= dfly_max_b;
             if (dfly_allowed_now && bspec_cooldown > 0) {
@@ -1787,7 +1804,7 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                     const double meas_ratio = (bspec_ms_ema[active_B] / std::max(nospec_ms_ema[active_B], 5.0)) - 1.0;
                     const double break_even = std::min(0.72, std::max(0.24, meas_ratio));
                     if (bspec_burst_steps >= 3 && bspec_acc_ema < break_even && step_acc < break_even) {
-                        bspec_cooldown = (active_B >= 12) ? 16 : 8;
+                        bspec_cooldown = (active_B >= 12 || (pcie_only_ && active_B >= 4)) ? 16 : 8;
                     }
                 }
             } else {

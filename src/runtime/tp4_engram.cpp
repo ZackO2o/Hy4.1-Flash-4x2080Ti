@@ -518,16 +518,19 @@ void Hy41Tp4Runner::fill_engram_small_cpu(const int32_t* tok_curr, const int32_t
     const bool do_fp8_rt = engram_fp8_rt_;
     constexpr float kEps = 1.1920929e-7f;
     const int32_t total_jobs = n_act * n_ei;
-    if (total_jobs == 1) {
-        const int32_t m = active_m[0];
-        const auto& eh = engram_host_[ei_begin];
-        lookup_one_token_raw(eh.emb_bf16, eh.lut, eh.head_norm_w, eh.head_primes, eh.head_offsets, eh.mult,
-                             tok_curr[m], tok_prev1[m], tok_prev2[m],
-                             do_fp8_rt, kEps, h_engram_small_->emb[ei_begin][m]);
+    if (total_jobs <= 8) {
+        for (int32_t job = 0; job < total_jobs; ++job) {
+            const int32_t am_idx = job / n_ei;
+            const int32_t ei     = ei_begin + (job - am_idx * n_ei);
+            const int32_t m      = active_m[am_idx];
+            const auto& eh       = engram_host_[ei];
+            lookup_one_token_raw(eh.emb_bf16, eh.lut, eh.head_norm_w, eh.head_primes, eh.head_offsets, eh.mult,
+                                 tok_curr[m], tok_prev1[m], tok_prev2[m],
+                                 do_fp8_rt, kEps, h_engram_small_->emb[ei][m]);
+        }
         return;
     }
-    const int32_t n_thr = std::min<int32_t>(total_jobs, 16);
-    #pragma omp parallel for schedule(static) num_threads(n_thr)
+    #pragma omp parallel for schedule(static) num_threads(std::min<int32_t>(total_jobs, 16))
     for (int32_t job = 0; job < total_jobs; ++job) {
         const int32_t am_idx = job / n_ei;
         const int32_t ei     = ei_begin + (job - am_idx * n_ei);
@@ -578,7 +581,7 @@ void Hy41Tp4Runner::prepare_engram_root_slot0(int32_t tok_curr, int32_t pos) {
         const int32_t p2 = get_solo_token(lpos - 2);
         const bool do_fp8_rt = engram_fp8_rt_;
         constexpr float kEps = 1.1920929e-7f;
-        #pragma omp parallel for schedule(static) num_threads(4)
+        // Single-threaded 4-layer lookup (~2 us) avoids OpenMP barrier wakeup jitter on root Slot 0!
         for (int32_t ei = 0; ei < 4; ++ei) {
             const auto& eh = engram_host_[ei];
             lookup_one_token_raw(eh.emb_bf16, eh.lut, eh.head_norm_w, eh.head_primes, eh.head_offsets, eh.mult,
@@ -640,16 +643,19 @@ void Hy41Tp4Runner::prepare_engram_tree(const SpecTree& tree, int32_t start_pos,
     const bool do_fp8_rt = engram_fp8_rt_;
     constexpr float kEps = 1.1920929e-7f;
     const int32_t total_jobs = n_act * n_ei;
-    if (total_jobs == 1) {
-        const int32_t m = active_m[0];
-        const auto& eh = engram_host_[ei_begin];
-        lookup_one_token_raw(eh.emb_bf16, eh.lut, eh.head_norm_w, eh.head_primes, eh.head_offsets, eh.mult,
-                             tc[m], p1[m], p2[m],
-                             do_fp8_rt, kEps, h_engram_small_->emb[ei_begin][m]);
+    if (total_jobs <= 8) {
+        for (int32_t job = 0; job < total_jobs; ++job) {
+            const int32_t am_idx = job / n_ei;
+            const int32_t ei     = ei_begin + (job - am_idx * n_ei);
+            const int32_t m      = active_m[am_idx];
+            const auto& eh       = engram_host_[ei];
+            lookup_one_token_raw(eh.emb_bf16, eh.lut, eh.head_norm_w, eh.head_primes, eh.head_offsets, eh.mult,
+                                 tc[m], p1[m], p2[m],
+                                 do_fp8_rt, kEps, h_engram_small_->emb[ei][m]);
+        }
         return;
     }
-    const int32_t n_thr = std::min<int32_t>(total_jobs, 16);
-    #pragma omp parallel for schedule(static) num_threads(n_thr)
+    #pragma omp parallel for schedule(static) num_threads(std::min<int32_t>(total_jobs, 16))
     for (int32_t job = 0; job < total_jobs; ++job) {
         const int32_t am_idx = job / n_ei;
         const int32_t ei     = ei_begin + (job - am_idx * n_ei);

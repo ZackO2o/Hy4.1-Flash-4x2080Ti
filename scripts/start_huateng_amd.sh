@@ -5,9 +5,9 @@ set -euo pipefail
 # Usage:
 #   ./scripts/start_huateng_amd.sh [2|3|4|auto] [MODEL_DIR] [PORT] [MAX_SEQ]
 #
-# Recipes (24 GiB/GPU RX 7900 XTX, 41-Layer Global Expert-Level LRU Hot VRAM Cache):
-#   Recipe A (--tp 2, 48 GiB VRAM) : 41/41 Expert-LRU (249/512 VRAM = 48.6% + Mapped Pinned DDR4)
-#   Recipe B (--tp 3, 72 GiB VRAM) : 41/41 Expert-LRU (410/512 VRAM = 80.1% + Mapped Pinned DDR4)
+# Recipes (24 GiB/GPU RX 7900 XTX, 41-Layer Global Elastic Expert-LRU Hot VRAM Cache):
+#   Recipe A (--tp 2, 48 GiB VRAM) : 41/41 Elastic Expert-LRU (264->272/512 VRAM = 53.1% + Pinned DDR4 + SDMA Prefill)
+#   Recipe B (--tp 3, 72 GiB VRAM) : 41/41 Elastic Expert-LRU (424->433/512 VRAM = 84.6% + Pinned DDR4 + SDMA Prefill)
 #   Recipe C (--tp 4, 96 GiB VRAM) : 41/41 MoE layers 100% VRAM (512/512, Zero Host MoE Spill)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -71,8 +71,8 @@ if [ -n "${UNCENSOR_PATH}" ] && [ -e "${UNCENSOR_PATH}" ]; then
 fi
 
 case "${TP}" in
-  2) RECIPE_DESC="Recipe A (2x RX 7900 XTX 48 GiB | 41/41 Expert-LRU 249/512 VRAM + Pinned DDR4)" ;;
-  3) RECIPE_DESC="Recipe B (3x RX 7900 XTX 72 GiB | 41/41 Expert-LRU 410/512 VRAM + Pinned DDR4)" ;;
+  2) RECIPE_DESC="Recipe A (2x RX 7900 XTX 48 GiB | 41/41 Elastic Expert-LRU 264->272/512 VRAM + SDMA Prefill)" ;;
+  3) RECIPE_DESC="Recipe B (3x RX 7900 XTX 72 GiB | 41/41 Elastic Expert-LRU 424->433/512 VRAM + SDMA Prefill)" ;;
   4) RECIPE_DESC="Recipe C (4x RX 7900 XTX 96 GiB | 41/41 100% VRAM MoE, Zero Host Spill)" ;;
 esac
 

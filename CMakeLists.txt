@@ -24,7 +24,7 @@ if(HUATENG_ENABLE_AVX512)
     list(APPEND HUATENG_CXX_FLAGS -mavx512f -mavx512bw -mavx512vl -mavx512dq -mfma -mf16c)
     add_compile_definitions(HUATENG_HAS_AVX512=1)
 elseif(HUATENG_ENABLE_AVX2)
-    list(APPEND HUATENG_CXX_FLAGS -mavx2 -mfma -mf16c)
+    list(APPEND HUATENG_CXX_FLAGS -mavx2 -mfma -mf16c -mbmi2 -mpopcnt -mlzcnt)
 endif()
 
 set(HUATENG_EXTRA_LIBS "")

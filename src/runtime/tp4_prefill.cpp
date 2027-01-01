@@ -15,17 +15,27 @@
 namespace huateng {
 
 Status Hy41Tp4Runner::ensure_prefill_allocated(int32_t max_chunk) {
+    wait_aux_lru_on_compute();
+    if (max_chunk > 256) {
+        decode_since_large_pf_ = 0;
+        if (d_elastic_slab_[0]) release_elastic_expert_slab();
+    }
     if (pf_allocated_ && pf_[0].max_m >= max_chunk) return Status::OK();
     if (pf_allocated_) {
         for (int r = 0; r < num_ranks_; ++r) pf_[r].free_all(r);
         pf_allocated_ = false;
     }
-    // Reclaim idle batch & verify graphs only when VRAM headroom requires it (keeps hot verify_graphs_[7] resident!)
+    // Reclaim idle batch & verify graphs only when VRAM headroom requires it (keeps hot verify_graphs resident!)
     evict_batch_graphs(0);
     {
         size_t free_b = 0, tot_b = 0;
         cudaSetDevice(0);
-        if (max_chunk > 2048 || (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b < (360ULL * 1024 * 1024))) {
+        const size_t need_headroom = (max_chunk > 2048) ? (520ULL * 1024 * 1024)
+                                   : ((max_chunk > 1024) ? (360ULL * 1024 * 1024)
+                                   : ((max_chunk > 256)  ? (240ULL * 1024 * 1024)
+                                                         : (100ULL * 1024 * 1024)));
+        if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b < need_headroom) {
+            if (d_elastic_slab_[0]) release_elastic_expert_slab();
             evict_verify_graphs(0);
         }
     }
@@ -33,6 +43,18 @@ Status Hy41Tp4Runner::ensure_prefill_allocated(int32_t max_chunk) {
     if (!st) return st;
     for (int r = 0; r < num_ranks_; ++r) {
         st = pf_[r].allocate(r, max_chunk, max_h_loc_, dense_inter_loc_, moe_inter_loc_);
+        if (!st && d_elastic_slab_[0]) {
+            for (int j = 0; j <= r; ++j) pf_[j].free_all(j);
+            release_elastic_expert_slab();
+            for (int j = 0; j <= r; ++j) {
+                st = pf_[j].allocate(j, max_chunk, max_h_loc_, dense_inter_loc_, moe_inter_loc_);
+                if (!st) {
+                    for (int k = 0; k <= j; ++k) pf_[k].free_all(k);
+                    return st;
+                }
+            }
+            continue;
+        }
         if (!st) {
             // Roll back partial allocations cleanly so zero VRAM ever leaks!
             for (int j = 0; j <= r; ++j) pf_[j].free_all(j);
@@ -62,35 +84,219 @@ void Hy41Tp4Runner::run_prefill_attn_out_and_mlp_on_rank(int32_t r, int32_t l, i
     const int32_t rup_rows = pcie_only_ ? D : (D / 2);
     const float* mlp_post_norm = w.is_moe ? w.combine_output_norm : w.post_fc2_norm;
 
+    const size_t tmp_stride = std::max<size_t>({4096ULL, static_cast<size_t>(max_h_loc_) * 256ULL, static_cast<size_t>(dense_inter_loc_)});
+    int8_t* tmp_i8 = reinterpret_cast<int8_t*>(pf.q_lat);
+    float*  tmp_sc = reinterpret_cast<float*>(tmp_i8 + static_cast<size_t>(std::min<int32_t>(M, 2048)) * tmp_stride);
+    const bool overlap_pcie_ar = (pcie_only_ && M > 2048 && M <= 4096 && pf.comm_stream != nullptr && pf.mlp_gate != nullptr);
+    // 0-Extra-VRAM Hardware SDMA Cold-Expert Prefill Staging (reuses 100%-dead pf.mlp_gate + pf.attn_out!):
+    //   Phase-0 starts IMMEDIATELY behind linear_gate + O_proj(s0) into mlp_gate[br1..],
+    //   Phase-1 stages into attn_out after O_proj, Phase-2 stages into mlp_gate[0..br1) after Post1(s1)!
+    const bool stage_cold = (pcie_only_ && expert_cache_enabled_ && w.is_moe && M >= 1024 &&
+                             pf.comm_stream != nullptr && pf.mlp_gate != nullptr && pf.attn_out != nullptr &&
+                             d_pf_stage_ptrs_[r] != nullptr && h_pf_stage_ptrs_[r] != nullptr &&
+                             h_host_expert_slab_[r] != nullptr);
+    const int32_t moe_idx = w.is_moe ? (l - cfg_.first_k_dense_replace) : -1;
+    const size_t base_e = (moe_idx >= 0) ? (static_cast<size_t>(moe_idx) * static_cast<size_t>(cfg_.n_routed_experts)) : 0ULL;
+    std::vector<int32_t> cold_eids;
+    size_t staged_phase0 = 0;
+    size_t staged_phase1 = 0;
+    uint8_t* stage_z1a = nullptr; size_t cap_z1a = 0;
+    uint8_t* stage_z1b = nullptr; size_t cap_z1b = 0;
+    uint8_t* stage_z2  = nullptr; size_t cap_z2  = 0;
+    auto sdma_stage_range = [&](size_t beg, size_t end, uint8_t* dst_base, size_t dst_slot0) {
+        uint8_t* h_slab = static_cast<uint8_t*>(h_host_expert_slab_[r]);
+        uint8_t** h_ptrs = h_pf_stage_ptrs_[r] + base_e;
+        size_t i = beg;
+        while (i < end) {
+            const int32_t e0 = cold_eids[i];
+            const int32_t h0 = exp_slot_[base_e + static_cast<size_t>(e0)];
+            size_t run = 1;
+            while (i + run < end) {
+                const int32_t en = cold_eids[i + run];
+                if (exp_slot_[base_e + static_cast<size_t>(en)] != h0 + static_cast<int32_t>(run)) break;
+                ++run;
+            }
+            uint8_t* dst = dst_base + (dst_slot0 + (i - beg)) * bytes_per_shard;
+            cudaMemcpyAsync(dst, h_slab + static_cast<size_t>(h0) * bytes_per_shard,
+                            run * bytes_per_shard, cudaMemcpyHostToDevice, pf.comm_stream);
+            for (size_t k = 0; k < run; ++k) {
+                h_ptrs[cold_eids[i + k]] = dst + k * bytes_per_shard;
+            }
+            i += run;
+        }
+    };
+    if (stage_cold) {
+        const int32_t E = cfg_.n_routed_experts;
+        std::memcpy(h_pf_stage_ptrs_[r] + base_e, h_expert_ptrs_[r] + base_e, static_cast<size_t>(E) * sizeof(uint8_t*));
+        cold_eids.reserve(static_cast<size_t>(E));
+        for (int32_t e = 0; e < E; ++e) {
+            if (exp_in_vram_[base_e + static_cast<size_t>(e)] == 0) cold_eids.push_back(e);
+        }
+        const size_t gate_bytes = static_cast<size_t>(std::min<int32_t>(pf.max_m, 2048)) *
+                                  static_cast<size_t>(std::max(3456, dense_inter_loc_)) * 2ULL * sizeof(float);
+        const size_t br1_bytes  = overlap_pcie_ar ? (static_cast<size_t>(M - 2048) * static_cast<size_t>(D) * sizeof(float)) : 0ULL;
+        const size_t attn_bytes = static_cast<size_t>(pf.max_m) * static_cast<size_t>(std::max(16, max_h_loc_)) * 256ULL * sizeof(half);
+        stage_z1a = reinterpret_cast<uint8_t*>(pf.mlp_gate) + br1_bytes;
+        cap_z1a   = (gate_bytes > br1_bytes) ? ((gate_bytes - br1_bytes) / bytes_per_shard) : 0;
+        stage_z1b = reinterpret_cast<uint8_t*>(pf.attn_out);
+        cap_z1b   = attn_bytes / bytes_per_shard;
+        stage_z2  = reinterpret_cast<uint8_t*>(pf.mlp_gate);
+        cap_z2    = br1_bytes / bytes_per_shard;
+        // Phase-0: immediately overlap mlp_gate[br1..] SDMA H2D behind linear_gate + O_proj(s0) (0 PCIe contention)!
+        if (!cold_eids.empty() && cap_z1a > 0) {
+            staged_phase0 = std::min(cold_eids.size(), cap_z1a);
+            staged_phase1 = staged_phase0;
+            cudaEventRecord(pf.ev_dsa_done, stream);
+            cudaStreamWaitEvent(pf.comm_stream, pf.ev_dsa_done, 0);
+            sdma_stage_range(0, staged_phase0, stage_z1a, 0);
+            if (staged_phase0 >= cold_eids.size()) {
+                cudaMemcpyAsync(d_pf_stage_ptrs_[r] + base_e, h_pf_stage_ptrs_[r] + base_e,
+                                static_cast<size_t>(E) * sizeof(uint8_t*),
+                                cudaMemcpyHostToDevice, pf.comm_stream);
+                cudaEventRecord(pf.ev_dsa_rdy, pf.comm_stream);
+            }
+        }
+    }
+
     if (w.linear_gate_i8) {
         cuda_ops::launch_sm75_w8a8_imma_gemm_fp16(
             pf.x_i8_MD, pf.x_scales_M, w.linear_gate_i8, w.linear_gate_scales,
             pf.attn_out, M, H256, D, true, stream);
     }
-    // Sub-chunk unsplit O_proj + Layer 0 Dense MLP at <= 2048 using dead pf.q_lat as temp INT8 scratch!
-    const size_t tmp_stride = std::max<size_t>({4096ULL, static_cast<size_t>(max_h_loc_) * 256ULL, static_cast<size_t>(dense_inter_loc_)});
-    int8_t* tmp_i8 = reinterpret_cast<int8_t*>(pf.q_lat);
-    float*  tmp_sc = reinterpret_cast<float*>(tmp_i8 + static_cast<size_t>(2048) * tmp_stride);
-    for (int32_t s0 = 0; s0 < M; s0 += 2048) {
-        const int32_t sm = std::min(2048, M - s0);
-        cuda_ops::launch_quant_fp16_to_int8_per_token(
-            pf.attn_out + static_cast<size_t>(s0) * H256, tmp_i8, tmp_sc, sm, H256, stream);
-        cuda_ops::launch_sm75_w8a8_imma_gemm(
-            tmp_i8, tmp_sc, w.o_proj_i8, w.o_proj_scales, pf.branch_out_MD, sm, D, H256, false, stream);
+    // Sub-chunk unsplit O_proj + AR1 at <= 2048 using dead pf.q_lat as temp INT8 scratch!
+    // When M > 2048 on PCIe-only with comm_stream, overlap O_proj(s1) on streams_[r] behind AR1(s0) on comm_stream
+    // using dead pf.mlp_gate (72+ MiB >= 24 MiB) -> 0 extra VRAM & hides ~100% of AR1 PCIe P2P latency!
+
+    if (overlap_pcie_ar) {
+        const int32_t sm0 = 2048;
+        const int32_t sm1 = M - 2048;
+        float* br0 = pf.branch_out_MD;
+        float* br1 = pf.mlp_gate; // 100% dead during O_proj+AR1!
+        // Slice 0 O_proj -> hand AR1(s0) to comm_stream
+        cuda_ops::launch_quant_fp16_to_int8_per_token(pf.attn_out, tmp_i8, tmp_sc, sm0, H256, stream);
+        cuda_ops::launch_sm75_w8a8_imma_gemm(tmp_i8, tmp_sc, w.o_proj_i8, w.o_proj_scales, br0, sm0, D, H256, false, stream);
         if (uncensor_loaded_ && h_unc_scales_[l][0] != 0.0f) {
             const size_t uoff = static_cast<size_t>(l) * 2 * D;
             cuda_ops::launch_sm75_rank2_subspace_project_fp32(
-                pf.branch_out_MD, d_unc_u_attn_[r] + uoff, d_unc_v_attn_[r] + uoff,
-                h_unc_scales_[l][0], sm, D, d_uncensor_enabled_[r], stream);
+                br0, d_unc_u_attn_[r] + uoff, d_unc_v_attn_[r] + uoff,
+                h_unc_scales_[l][0], sm0, D, d_uncensor_enabled_[r], stream);
         }
-        comm_.allreduce_batched_fp16(r, pf.branch_out_MD, sm * D, stream);
+        cudaEventRecord(pf.ev_comp0, stream);
+        cudaStreamWaitEvent(pf.comm_stream, pf.ev_comp0, 0);
+        comm_.allreduce_batched_fp16(r, br0, sm0 * D, pf.comm_stream);
+        cudaEventRecord(pf.ev_ar0, pf.comm_stream);
+
+        // Slice 1 O_proj OVERLAPPED WITH AR1(s0) -> hand AR1(s1) to comm_stream
+        cuda_ops::launch_quant_fp16_to_int8_per_token(pf.attn_out + static_cast<size_t>(sm0) * H256, tmp_i8, tmp_sc, sm1, H256, stream);
+        cuda_ops::launch_sm75_w8a8_imma_gemm(tmp_i8, tmp_sc, w.o_proj_i8, w.o_proj_scales, br1, sm1, D, H256, false, stream);
+        if (uncensor_loaded_ && h_unc_scales_[l][0] != 0.0f) {
+            const size_t uoff = static_cast<size_t>(l) * 2 * D;
+            cuda_ops::launch_sm75_rank2_subspace_project_fp32(
+                br1, d_unc_u_attn_[r] + uoff, d_unc_v_attn_[r] + uoff,
+                h_unc_scales_[l][0], sm1, D, d_uncensor_enabled_[r], stream);
+        }
+        cudaEventRecord(pf.ev_comp1, stream);
+        cudaStreamWaitEvent(pf.comm_stream, pf.ev_comp1, 0);
+        comm_.allreduce_batched_fp16(r, br1, sm1 * D, pf.comm_stream);
+        cudaEventRecord(pf.ev_ar1, pf.comm_stream);
+
+        // Phase-1 SDMA cold-expert staging on comm_stream into dead attn_out (mlp_gate[br1..] already done in Phase-0!)
+        if (stage_cold && !cold_eids.empty() && staged_phase0 < cold_eids.size()) {
+            const size_t n1b = std::min(cold_eids.size() - staged_phase0, cap_z1b);
+            if (n1b > 0) sdma_stage_range(staged_phase0, staged_phase0 + n1b, stage_z1b, 0);
+            staged_phase1 = staged_phase0 + n1b;
+            if (staged_phase1 >= cold_eids.size()) {
+                cudaMemcpyAsync(d_pf_stage_ptrs_[r] + base_e, h_pf_stage_ptrs_[r] + base_e,
+                                static_cast<size_t>(cfg_.n_routed_experts) * sizeof(uint8_t*),
+                                cudaMemcpyHostToDevice, pf.comm_stream);
+                cudaEventRecord(pf.ev_dsa_rdy, pf.comm_stream);
+            }
+        }
+
+        // Slice 0 Post1+iHC2 (+ Router+RDN+TopK for MoE!) OVERLAPPED WITH AR1(s1) & Phase-1 SDMA, then Slice 1!
+        cudaStreamWaitEvent(stream, pf.ev_ar0, 0);
         cuda_ops::launch_batched_post_add_and_ihc_pre_quant(
-            pf.streams_M4D + static_cast<size_t>(s0) * 4 * D, pf.h_post_M4 + s0 * 4,
-            pf.branch_out_MD, w.post_proj_norm,
+            pf.streams_M4D, pf.h_post_M4, br0, w.post_proj_norm,
             w.hc_mlp_fn, w.hc_mlp_base, w.hc_mlp_scale, w.post_attention_layernorm,
-            pf.h_post_M4 + s0 * 4, w.is_moe ? (pf.normed_MD + static_cast<size_t>(s0) * D) : nullptr,
-            pf.x_i8_MD + static_cast<size_t>(s0) * D, pf.x_scales_M + s0,
-            sm, D, cfg_.hc_eps, cfg_.rms_norm_eps, stream);
+            pf.h_post_M4, w.is_moe ? pf.normed_MD : nullptr, pf.x_i8_MD, pf.x_scales_M,
+            sm0, D, cfg_.hc_eps, cfg_.rms_norm_eps, stream);
+        if (w.is_moe) {
+            cuda_ops::launch_sm75_fp16_tc_gemm(
+                pf.normed_MD, w.router_weight_fp16, pf.router_logits,
+                sm0, rtr_rows, D, false, stream, cfg_.n_routed_experts, 0);
+            cuda_ops::launch_sm75_w8a8_imma_gemm(
+                pf.x_i8_MD, pf.x_scales_M, w.routed_down_i8, w.routed_down_scales,
+                pf.latent_in_fp32, sm0, rdn_rows, D, false, stream, R_DIM, 0);
+            cuda_ops::launch_batched_sigmoid_topk_router(
+                pf.router_logits, w.router_bias, pf.topk_ids, pf.topk_weights,
+                sm0, cfg_.n_routed_experts, cfg_.num_experts_per_tok, cfg_.routed_scaling_factor, stream);
+        }
+        cudaStreamWaitEvent(stream, pf.ev_ar1, 0);
+        cuda_ops::launch_batched_post_add_and_ihc_pre_quant(
+            pf.streams_M4D + static_cast<size_t>(sm0) * 4 * D, pf.h_post_M4 + sm0 * 4, br1, w.post_proj_norm,
+            w.hc_mlp_fn, w.hc_mlp_base, w.hc_mlp_scale, w.post_attention_layernorm,
+            pf.h_post_M4 + sm0 * 4, w.is_moe ? (pf.normed_MD + static_cast<size_t>(sm0) * D) : nullptr,
+            pf.x_i8_MD + static_cast<size_t>(sm0) * D, pf.x_scales_M + sm0,
+            sm1, D, cfg_.hc_eps, cfg_.rms_norm_eps, stream);
+        // Once Post1(s1) finishes reading br1, stage remaining cold experts into mlp_gate[0..br1) behind Router(s1)+RDN(s1)!
+        if (stage_cold && !cold_eids.empty() && staged_phase1 < cold_eids.size()) {
+            const size_t n2 = std::min(cold_eids.size() - staged_phase1, cap_z2);
+            cudaEventRecord(pf.ev_comp0, stream);
+            cudaStreamWaitEvent(pf.comm_stream, pf.ev_comp0, 0);
+            if (n2 > 0) sdma_stage_range(staged_phase1, staged_phase1 + n2, stage_z2, 0);
+            cudaMemcpyAsync(d_pf_stage_ptrs_[r] + base_e, h_pf_stage_ptrs_[r] + base_e,
+                            static_cast<size_t>(cfg_.n_routed_experts) * sizeof(uint8_t*),
+                            cudaMemcpyHostToDevice, pf.comm_stream);
+            cudaEventRecord(pf.ev_dsa_rdy, pf.comm_stream);
+        }
+        if (w.is_moe) {
+            cuda_ops::launch_sm75_fp16_tc_gemm(
+                pf.normed_MD + static_cast<size_t>(sm0) * D, w.router_weight_fp16,
+                pf.router_logits + static_cast<size_t>(sm0) * cfg_.n_routed_experts,
+                sm1, rtr_rows, D, false, stream, cfg_.n_routed_experts, 0);
+            cuda_ops::launch_sm75_w8a8_imma_gemm(
+                pf.x_i8_MD + static_cast<size_t>(sm0) * D, pf.x_scales_M + sm0,
+                w.routed_down_i8, w.routed_down_scales,
+                pf.latent_in_fp32 + static_cast<size_t>(sm0) * R_DIM,
+                sm1, rdn_rows, D, false, stream, R_DIM, 0);
+            cuda_ops::launch_batched_sigmoid_topk_router(
+                pf.router_logits + static_cast<size_t>(sm0) * cfg_.n_routed_experts, w.router_bias,
+                pf.topk_ids + static_cast<size_t>(sm0) * cfg_.num_experts_per_tok,
+                pf.topk_weights + static_cast<size_t>(sm0) * cfg_.num_experts_per_tok,
+                sm1, cfg_.n_routed_experts, cfg_.num_experts_per_tok, cfg_.routed_scaling_factor, stream);
+        }
+    } else {
+        for (int32_t s0 = 0; s0 < M; s0 += 2048) {
+            const int32_t sm = std::min(2048, M - s0);
+            cuda_ops::launch_quant_fp16_to_int8_per_token(
+                pf.attn_out + static_cast<size_t>(s0) * H256, tmp_i8, tmp_sc, sm, H256, stream);
+            cuda_ops::launch_sm75_w8a8_imma_gemm(
+                tmp_i8, tmp_sc, w.o_proj_i8, w.o_proj_scales, pf.branch_out_MD, sm, D, H256, false, stream);
+            if (uncensor_loaded_ && h_unc_scales_[l][0] != 0.0f) {
+                const size_t uoff = static_cast<size_t>(l) * 2 * D;
+                cuda_ops::launch_sm75_rank2_subspace_project_fp32(
+                    pf.branch_out_MD, d_unc_u_attn_[r] + uoff, d_unc_v_attn_[r] + uoff,
+                    h_unc_scales_[l][0], sm, D, d_uncensor_enabled_[r], stream);
+            }
+            comm_.allreduce_batched_fp16(r, pf.branch_out_MD, sm * D, stream);
+            if (stage_cold && !cold_eids.empty() && s0 + 2048 >= M && staged_phase0 < cold_eids.size()) {
+                cudaEventRecord(pf.ev_comp0, stream);
+                cudaStreamWaitEvent(pf.comm_stream, pf.ev_comp0, 0);
+                const size_t n1b = std::min(cold_eids.size() - staged_phase0, cap_z1b);
+                if (n1b > 0) sdma_stage_range(staged_phase0, staged_phase0 + n1b, stage_z1b, 0);
+                cudaMemcpyAsync(d_pf_stage_ptrs_[r] + base_e, h_pf_stage_ptrs_[r] + base_e,
+                                static_cast<size_t>(cfg_.n_routed_experts) * sizeof(uint8_t*),
+                                cudaMemcpyHostToDevice, pf.comm_stream);
+                cudaEventRecord(pf.ev_dsa_rdy, pf.comm_stream);
+            }
+            cuda_ops::launch_batched_post_add_and_ihc_pre_quant(
+                pf.streams_M4D + static_cast<size_t>(s0) * 4 * D, pf.h_post_M4 + s0 * 4,
+                pf.branch_out_MD, w.post_proj_norm,
+                w.hc_mlp_fn, w.hc_mlp_base, w.hc_mlp_scale, w.post_attention_layernorm,
+                pf.h_post_M4 + s0 * 4, w.is_moe ? (pf.normed_MD + static_cast<size_t>(s0) * D) : nullptr,
+                pf.x_i8_MD + static_cast<size_t>(s0) * D, pf.x_scales_M + s0,
+                sm, D, cfg_.hc_eps, cfg_.rms_norm_eps, stream);
+        }
     }
 
     if (!w.is_moe) {
@@ -125,27 +331,34 @@ void Hy41Tp4Runner::run_prefill_attn_out_and_mlp_on_rank(int32_t r, int32_t l, i
         }
         return;
     } else {
-        // Native FP16-Master MoE Router (271-TFLOPS FP32-accum TC GEMM -> 99.99% Top-16 exact!)
-        cuda_ops::launch_sm75_fp16_tc_gemm(
-            pf.normed_MD, w.router_weight_fp16,
-            pf.router_logits, M, rtr_rows, D, false, stream,
-            cfg_.n_routed_experts, pair_half * (cfg_.n_routed_experts / 2));
-        cuda_ops::launch_sm75_w8a8_imma_gemm(
-            pf.x_i8_MD, pf.x_scales_M, w.routed_down_i8, w.routed_down_scales,
-            pf.latent_in_fp32, M, rdn_rows, D, false, stream,
-            R_DIM, pair_half * (R_DIM / 2));
-        comm_.nvlink_batched_allgather_pair_fp16(
-            r, pf.router_logits, cfg_.n_routed_experts / 2,
-            pf.latent_in_fp32, R_DIM / 2, M, stream);
-        cuda_ops::launch_batched_sigmoid_topk_router(
-            pf.router_logits, w.router_bias, pf.topk_ids, pf.topk_weights,
-            M, cfg_.n_routed_experts, cfg_.num_experts_per_tok, cfg_.routed_scaling_factor, stream);
+        if (!overlap_pcie_ar) {
+            // Native FP16-Master MoE Router (271-TFLOPS FP32-accum TC GEMM -> 99.99% Top-16 exact!)
+            cuda_ops::launch_sm75_fp16_tc_gemm(
+                pf.normed_MD, w.router_weight_fp16,
+                pf.router_logits, M, rtr_rows, D, false, stream,
+                cfg_.n_routed_experts, pair_half * (cfg_.n_routed_experts / 2));
+            cuda_ops::launch_sm75_w8a8_imma_gemm(
+                pf.x_i8_MD, pf.x_scales_M, w.routed_down_i8, w.routed_down_scales,
+                pf.latent_in_fp32, M, rdn_rows, D, false, stream,
+                R_DIM, pair_half * (R_DIM / 2));
+            comm_.nvlink_batched_allgather_pair_fp16(
+                r, pf.router_logits, cfg_.n_routed_experts / 2,
+                pf.latent_in_fp32, R_DIM / 2, M, stream);
+            cuda_ops::launch_batched_sigmoid_topk_router(
+                pf.router_logits, w.router_bias, pf.topk_ids, pf.topk_weights,
+                M, cfg_.n_routed_experts, cfg_.num_experts_per_tok, cfg_.routed_scaling_factor, stream);
+        }
+        const uint8_t* const* moe_ptrs = w.expert_ptrs;
+        if (stage_cold && !cold_eids.empty()) {
+            cudaStreamWaitEvent(stream, pf.ev_dsa_rdy, 0);
+            moe_ptrs = d_pf_stage_ptrs_[r] + base_e;
+        }
         cuda_ops::launch_sm75_w4a8_grouped_moe_prefill(
             slab_base, bytes_per_shard, w.layer_slot_offset,
             pf.topk_ids, pf.topk_weights, pf.latent_in_fp32, pf.latent_out_fp32,
             pf.moe_ws, M, cfg_.n_routed_experts, cfg_.num_experts_per_tok,
             R_DIM, inter_local, cfg_.swiglu_limit, stream,
-            w.expert_ptrs, w.expert_touched);
+            moe_ptrs, w.expert_touched);
         cuda_ops::launch_sm75_w8a8_shared_gate_up_swiglu_quant(
             pf.x_i8_MD, pf.x_scales_M,
             w.shared_gate_i8, w.shared_gate_scales,
@@ -156,17 +369,15 @@ void Hy41Tp4Runner::run_prefill_attn_out_and_mlp_on_rank(int32_t r, int32_t l, i
         comm_.nvlink_batched_pair_reduce_fp16(r, lat_out_h, M * R_DIM, stream);
 
         // Sub-chunk MoE tail at <= 2048 so pf.branch_out_MD (24 MiB) & rup_tmp (pf.q_lat, 32 MiB) never overflow when M > 2048!
-        // Use dead pf.attn_out (M * 8192 B >= sm * 1540 B + 256 B) for slice-local INT8 quantization of lat_out_h so
-        // next-layer pf.x_i8_MD[0..s0*D) written by earlier slices is never clobbered!
-        for (int32_t s0 = 0; s0 < M; s0 += 2048) {
-            const int32_t sm = std::min(2048, M - s0);
+        // Overlap SharedDown+RUP(s1) on streams_[r] behind AR2(s0) on comm_stream using dead pf.mlp_gate (0 extra VRAM)!
+        auto run_moe_tail_gemm = [&](int32_t s0, int32_t sm, float* dst_br) {
             int8_t* rup_i8 = reinterpret_cast<int8_t*>(pf.attn_out);
             float*  rup_sc = reinterpret_cast<float*>(rup_i8 + ((static_cast<size_t>(sm) * R_DIM + 255ULL) & ~255ULL));
             cuda_ops::launch_sm75_w8a8_imma_gemm(
                 pf.moe_ws.x_lat_i8 + static_cast<size_t>(s0) * inter_local,
                 pf.moe_ws.x_lat_scales + s0,
                 w.shared_down_i8, w.shared_down_scales,
-                pf.branch_out_MD, sm, D, inter_local, false, stream);
+                dst_br, sm, D, inter_local, false, stream);
             cuda_ops::launch_quant_fp16_to_int8_per_token(
                 lat_out_h + static_cast<size_t>(s0) * R_DIM, rup_i8, rup_sc, sm, R_DIM, stream);
             if (uncensor_loaded_ && (h_unc_scales_[l][1] != 0.0f || h_unc_scales_[l][2] != 0.0f)) {
@@ -176,20 +387,21 @@ void Hy41Tp4Runner::run_prefill_attn_out_and_mlp_on_rank(int32_t r, int32_t l, i
                     rup_i8, rup_sc, w.routed_up_i8, w.routed_up_scales,
                     rup_tmp, sm, rup_rows, R_DIM, false, stream, D, pair_half * (D / 2));
                 cuda_ops::launch_sm75_rank2_subspace_dual_merge_fp32(
-                    pf.branch_out_MD, rup_tmp, d_unc_u_ffn_[r] + uoff, d_unc_v_ffn_[r] + uoff,
+                    dst_br, rup_tmp, d_unc_u_ffn_[r] + uoff, d_unc_v_ffn_[r] + uoff,
                     h_unc_scales_[l][1], h_unc_scales_[l][2],
                     pair_half * (D / 2), rup_rows, sm, D, d_uncensor_enabled_[r], stream);
             } else {
                 cuda_ops::launch_sm75_w8a8_imma_gemm(
                     rup_i8, rup_sc, w.routed_up_i8, w.routed_up_scales,
-                    pf.branch_out_MD, sm, rup_rows, R_DIM, true, stream, D, pair_half * (D / 2));
+                    dst_br, sm, rup_rows, R_DIM, true, stream, D, pair_half * (D / 2));
             }
-            comm_.allreduce_batched_fp16(r, pf.branch_out_MD, sm * D, stream);
+        };
+        auto run_moe_tail_post = [&](int32_t s0, int32_t sm, const float* src_br) {
             if (fuse_next_ihc && l + 1 < cfg_.num_hidden_layers) {
                 const auto& wn = shards_[r][l + 1];
                 cuda_ops::launch_batched_post_add_and_ihc_pre_quant(
                     pf.streams_M4D + static_cast<size_t>(s0) * 4 * D, pf.h_post_M4 + s0 * 4,
-                    pf.branch_out_MD, mlp_post_norm,
+                    src_br, mlp_post_norm,
                     wn.hc_attn_fn, wn.hc_attn_base, wn.hc_attn_scale, wn.input_layernorm,
                     pf.h_post_M4 + s0 * 4,
                     next_need_dsa ? (pf.normed_MD + static_cast<size_t>(s0) * D) : nullptr,
@@ -198,8 +410,37 @@ void Hy41Tp4Runner::run_prefill_attn_out_and_mlp_on_rank(int32_t r, int32_t l, i
             } else {
                 cuda_ops::launch_batched_rmsnorm_ihc_post_add(
                     pf.streams_M4D + static_cast<size_t>(s0) * 4 * D, pf.h_post_M4 + s0 * 4,
-                    pf.branch_out_MD, mlp_post_norm,
+                    src_br, mlp_post_norm,
                     sm, D, cfg_.rms_norm_eps, stream);
+            }
+        };
+        if (overlap_pcie_ar) {
+            const int32_t sm0 = 2048;
+            const int32_t sm1 = M - 2048;
+            float* br0 = pf.branch_out_MD;
+            float* br1 = pf.mlp_gate; // 100% dead on MoE layers!
+            run_moe_tail_gemm(0, sm0, br0);
+            cudaEventRecord(pf.ev_comp0, stream);
+            cudaStreamWaitEvent(pf.comm_stream, pf.ev_comp0, 0);
+            comm_.allreduce_batched_fp16(r, br0, sm0 * D, pf.comm_stream);
+            cudaEventRecord(pf.ev_ar0, pf.comm_stream);
+
+            run_moe_tail_gemm(sm0, sm1, br1);
+            cudaEventRecord(pf.ev_comp1, stream);
+            cudaStreamWaitEvent(pf.comm_stream, pf.ev_comp1, 0);
+            comm_.allreduce_batched_fp16(r, br1, sm1 * D, pf.comm_stream);
+            cudaEventRecord(pf.ev_ar1, pf.comm_stream);
+
+            cudaStreamWaitEvent(stream, pf.ev_ar0, 0);
+            run_moe_tail_post(0, sm0, br0);
+            cudaStreamWaitEvent(stream, pf.ev_ar1, 0);
+            run_moe_tail_post(sm0, sm1, br1);
+        } else {
+            for (int32_t s0 = 0; s0 < M; s0 += 2048) {
+                const int32_t sm = std::min(2048, M - s0);
+                run_moe_tail_gemm(s0, sm, pf.branch_out_MD);
+                comm_.allreduce_batched_fp16(r, pf.branch_out_MD, sm * D, stream);
+                run_moe_tail_post(s0, sm, pf.branch_out_MD);
             }
         }
     }
@@ -214,7 +455,7 @@ int32_t Hy41Tp4Runner::prefill_tokens_batched(const std::vector<int32_t>& tokens
                                               int32_t slot_stride_override,
                                               bool compute_logits) {
     const int32_t total_m = static_cast<int32_t>(tokens.size());
-    const int32_t want_chunk = (total_m >= 3072) ? 4096 : ((total_m > 1024) ? 2048 : 1024);
+    const int32_t want_chunk = (total_m >= 3072) ? 4096 : ((total_m > 1024) ? 2048 : ((total_m > 256) ? 1024 : 256));
     if (!ensure_prefill_allocated(want_chunk) &&
         !(want_chunk > 2048 && ensure_prefill_allocated(2048)) &&
         !ensure_prefill_allocated(1024)) {
@@ -229,6 +470,9 @@ int32_t Hy41Tp4Runner::prefill_tokens_batched(const std::vector<int32_t>& tokens
     }
 
     const int32_t max_chunk = pf_[0].max_m;
+    // Even Chunk Partitioning (eliminates wasteful tiny tail chunks that re-read all 41 layers of cold experts!):
+    const int32_t num_chunks = (total_m > 0) ? ((total_m + max_chunk - 1) / max_chunk) : 1;
+    const int32_t eff_chunk  = (num_chunks > 1) ? ((total_m + num_chunks - 1) / num_chunks) : max_chunk;
     const float attn_scale = 1.0f / std::sqrt(256.0f);
     const int32_t inter_local = moe_inter_loc_;
     const bool is_multi_slot_mode = (kv_slot > 0 || slot_use_uva || slot_stride_override > 0);
@@ -256,10 +500,10 @@ int32_t Hy41Tp4Runner::prefill_tokens_batched(const std::vector<int32_t>& tokens
     int32_t eng_cur_slot = 0;
     std::future<void> eng_next_fut;
     if (engram_loaded_ && total_m > 0) {
-        compute_eng_chunk(0, std::min(max_chunk, total_m), eng_bufs[0]);
+        compute_eng_chunk(0, std::min(eff_chunk, total_m), eng_bufs[0]);
     }
 
-    for (int32_t off = 0; off < total_m; off += max_chunk) {
+    for (int32_t off = 0; off < total_m; off += eff_chunk) {
         touch_progress();
         if (active_keepalive_cb_ && *active_keepalive_cb_) (*active_keepalive_cb_)();
         if (active_cancel_cb_ && *active_cancel_cb_ && (*active_cancel_cb_)()) {
@@ -267,7 +511,7 @@ int32_t Hy41Tp4Runner::prefill_tokens_batched(const std::vector<int32_t>& tokens
             disconnect_cancels_telemetry_.fetch_add(1, std::memory_order_relaxed);
             return cfg_.eos_token_id;
         }
-        const int32_t M = std::min(max_chunk, total_m - off);
+        const int32_t M = std::min(eff_chunk, total_m - off);
         const int32_t chunk_pos = start_pos + off;
         const bool is_last_chunk = (off + M == total_m);
         const bool want_head_now = (is_last_chunk && compute_logits);
@@ -278,9 +522,9 @@ int32_t Hy41Tp4Runner::prefill_tokens_batched(const std::vector<int32_t>& tokens
         }
         const auto& chunk_eng_emb  = eng_bufs[eng_cur_slot].emb;
         const auto& chunk_eng_mask = eng_bufs[eng_cur_slot].mask;
-        const int32_t next_off = off + max_chunk;
+        const int32_t next_off = off + eff_chunk;
         if (engram_loaded_ && next_off < total_m) {
-            const int32_t next_m = std::min(max_chunk, total_m - next_off);
+            const int32_t next_m = std::min(eff_chunk, total_m - next_off);
             const int32_t next_slot = eng_cur_slot ^ 1;
             eng_next_fut = std::async(std::launch::async, [&, next_off, next_m, next_slot]() {
                 compute_eng_chunk(next_off, next_m, eng_bufs[next_slot]);
@@ -1142,7 +1386,7 @@ int32_t Hy41Tp4Runner::prefill_tokens_batched(const std::vector<int32_t>& tokens
             });
         }
         for (auto& th : ths) th.join();
-        promote_hot_experts_lru(16, true);
+        promote_hot_experts_lru((M < 1024 || exp_profile_saved_at_ == 0) ? 32 : 0, true);
     }
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     return greedy ? h_step_->next_token_out : 0;
@@ -1219,7 +1463,7 @@ bool Hy41Tp4Runner::prefill_packed_slots(const std::vector<std::vector<int32_t>>
         flat_toks.insert(flat_toks.end(), seqs[b].begin(), seqs[b].end());
     }
     if (M_tot > 4096) return false;
-    const int32_t want_chunk = (M_tot > 2048) ? 4096 : ((M_tot > 1024) ? 2048 : 1024);
+    const int32_t want_chunk = (M_tot > 2048) ? 4096 : ((M_tot > 1024) ? 2048 : ((M_tot > 256) ? 1024 : 256));
     if (!ensure_prefill_allocated(want_chunk)) return false;
 
     bool any_non_greedy = false;
@@ -1447,7 +1691,8 @@ bool Hy41Tp4Runner::prefill_packed_slots(const std::vector<std::vector<int32_t>>
     }
     for (auto& th : ths) th.join();
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
-    promote_hot_experts_lru(16, true);
+    const int32_t packed_m = (B > 0) ? (seg_off[B - 1] + seg_len[B - 1]) : 0;
+    promote_hot_experts_lru((packed_m < 1024 || exp_profile_saved_at_ == 0) ? 32 : 0, true);
 
     static const std::vector<int32_t> kEmptyHistPacked;
     out_first_toks.resize(B);

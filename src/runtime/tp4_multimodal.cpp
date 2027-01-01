@@ -23,66 +23,157 @@ Status Hy41Tp4Runner::load_vit_tp4(TieredMemoryManager& mem) {
     if (!loader_.find("vit.embeddings.patch_embedding.weight")) {
         return Status::Error("No vit.* tensors found in checkpoint");
     }
+    // When Expert-LRU is active (VRAM-constrained TP=2/TP=3), stage lossless FP16 AnyRes-ViT weights in a
+    // single zero-copy mapped pinned DDR4 arena per rank (0 MiB VRAM -> frees +380..500 MiB/GPU for hot MoE experts!).
+    const bool vit_on_host = expert_cache_enabled_;
     std::vector<std::thread> ths;
     std::array<Status, kMaxRanks> statuses;
     for (int r = 0; r < num_ranks_; ++r) {
         ths.emplace_back([&, r]() {
             cudaSetDevice(r);
-            size_t free_v = 0, total_v = 0;
-            cudaMemGetInfo(&free_v, &total_v);
-            if (free_v < 340ULL * 1024 * 1024) {
-                statuses[r] = Status::Error("Insufficient VRAM for AnyRes-ViT on GPU " + std::to_string(r));
-                return;
-            }
             auto& vt = vit_[r];
             vt.num_layers = 27;
-            // Patch & position embeddings (replicated ~37.8 MiB)
-            vt.patch_w = upload_bf16_rows_fp16(loader_.find("vit.embeddings.patch_embedding.weight"), 0, 1152, 768, r, mem);
-            vt.patch_b = upload_fp32_full(loader_.find("vit.embeddings.patch_embedding.bias"), r, mem);
-            vt.pos_emb = upload_bf16_rows_fp16(loader_.find("vit.embeddings.position_embedding.weight"), 0, 16385, 1152, r, mem);
 
-            // 27 ViT layers sharded TP=N lossless FP16 (16 heads -> H_loc*72 rows, 4304 MLP -> m_loc rows!)
             const size_t vit_h_loc = static_cast<size_t>(rank_heads_cnt(16, r));
             const size_t q_loc = vit_h_loc * 72;
             const size_t q_off = static_cast<size_t>(rank_heads_off(16, r)) * 72;
             const size_t m_loc = static_cast<size_t>(rank_heads_cnt(4304, r));
             const size_t m_off = static_cast<size_t>(rank_heads_off(4304, r));
+
+            uint8_t* h_base = nullptr;
+            uint8_t* d_base = nullptr;
+            size_t h_off = 0, h_cap = 0;
+            if (vit_on_host) {
+                // Exact upper bound + alignment slack (~395 MiB on TP=3 rank 0, ~515 MiB on TP=2 rank 0)
+                h_cap = (42ULL + 27ULL * (4ULL * q_loc + 2ULL * m_loc) * 1152ULL * 2ULL / (1024ULL * 1024ULL) +
+                         (r == 0 ? 76ULL : 8ULL)) * 1024ULL * 1024ULL;
+                if (cudaHostAlloc(&vt.h_host_slab, h_cap, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                    cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_base), vt.h_host_slab, 0) != cudaSuccess) {
+                    statuses[r] = Status::Error("cudaHostAlloc failed for zero-copy AnyRes-ViT on GPU " + std::to_string(r));
+                    return;
+                }
+                h_base = static_cast<uint8_t*>(vt.h_host_slab);
+            } else {
+                size_t free_v = 0, total_v = 0;
+                cudaMemGetInfo(&free_v, &total_v);
+                if (free_v < 340ULL * 1024 * 1024) {
+                    statuses[r] = Status::Error("Insufficient VRAM for AnyRes-ViT on GPU " + std::to_string(r));
+                    return;
+                }
+            }
+
+            auto alloc_host_pair = [&](size_t bytes, uint8_t** out_h, uint8_t** out_d) -> bool {
+                size_t aligned = (bytes + 255ULL) & ~255ULL;
+                if (h_off + aligned > h_cap) return false;
+                *out_h = h_base + h_off;
+                *out_d = d_base + h_off;
+                h_off += aligned;
+                return true;
+            };
+            auto bf16_to_f32 = [](uint16_t b) {
+                uint32_t u = static_cast<uint32_t>(b) << 16;
+                float f; std::memcpy(&f, &u, 4); return f;
+            };
+            auto load_f32_full = [&](const MappedTensor* mt) -> float* {
+                if (!vit_on_host) return upload_fp32_full(mt, r, mem);
+                if (!mt) return nullptr;
+                size_t n = 1;
+                for (auto d : mt->shape) n *= static_cast<size_t>(d);
+                uint8_t *hp = nullptr, *dp = nullptr;
+                if (!alloc_host_pair(n * sizeof(float), &hp, &dp)) return nullptr;
+                float* dst = reinterpret_cast<float*>(hp);
+                if (mt->dtype == DType::FP32) std::memcpy(dst, mt->host_ptr, n * sizeof(float));
+                else if (mt->dtype == DType::BF16) {
+                    const auto* src = static_cast<const uint16_t*>(mt->host_ptr);
+                    for (size_t i = 0; i < n; ++i) dst[i] = bf16_to_f32(src[i]);
+                } else if (mt->dtype == DType::FP16) {
+                    const auto* src = static_cast<const half*>(mt->host_ptr);
+                    for (size_t i = 0; i < n; ++i) dst[i] = __half2float(src[i]);
+                }
+                return reinterpret_cast<float*>(dp);
+            };
+            auto load_f32_slice = [&](const MappedTensor* mt, size_t off, size_t cnt) -> float* {
+                if (!vit_on_host) return upload_fp32_slice(mt, off, cnt, r, mem);
+                if (!mt) return nullptr;
+                uint8_t *hp = nullptr, *dp = nullptr;
+                if (!alloc_host_pair(cnt * sizeof(float), &hp, &dp)) return nullptr;
+                float* dst = reinterpret_cast<float*>(hp);
+                if (mt->dtype == DType::FP32) std::memcpy(dst, static_cast<const float*>(mt->host_ptr) + off, cnt * sizeof(float));
+                else if (mt->dtype == DType::BF16) {
+                    const auto* src = static_cast<const uint16_t*>(mt->host_ptr) + off;
+                    for (size_t i = 0; i < cnt; ++i) dst[i] = bf16_to_f32(src[i]);
+                } else if (mt->dtype == DType::FP16) {
+                    const auto* src = static_cast<const half*>(mt->host_ptr) + off;
+                    for (size_t i = 0; i < cnt; ++i) dst[i] = __half2float(src[i]);
+                }
+                return reinterpret_cast<float*>(dp);
+            };
+            auto load_f16_rows = [&](const MappedTensor* mt, size_t row0, size_t sub_rows, size_t cols) -> half* {
+                if (!vit_on_host) return upload_bf16_rows_fp16(mt, row0, sub_rows, cols, r, mem);
+                if (!mt) return nullptr;
+                const size_t n = sub_rows * cols;
+                uint8_t *hp = nullptr, *dp = nullptr;
+                if (!alloc_host_pair(n * sizeof(half), &hp, &dp)) return nullptr;
+                WeightLoader::convert_bf16_to_fp16(static_cast<const uint16_t*>(mt->host_ptr) + row0 * cols,
+                                                   reinterpret_cast<uint16_t*>(hp), n);
+                return reinterpret_cast<half*>(dp);
+            };
+            auto load_f16_cols = [&](const MappedTensor* mt, size_t col0, size_t sub_cols, size_t rows, size_t total_cols) -> half* {
+                if (!vit_on_host) return upload_bf16_cols_fp16(mt, col0, sub_cols, rows, total_cols, r, mem);
+                if (!mt) return nullptr;
+                uint8_t *hp = nullptr, *dp = nullptr;
+                if (!alloc_host_pair(rows * sub_cols * sizeof(half), &hp, &dp)) return nullptr;
+                const uint16_t* src = static_cast<const uint16_t*>(mt->host_ptr);
+                uint16_t* dst = reinterpret_cast<uint16_t*>(hp);
+                for (size_t row = 0; row < rows; ++row) {
+                    WeightLoader::convert_bf16_to_fp16(src + row * total_cols + col0, dst + row * sub_cols, sub_cols);
+                }
+                return reinterpret_cast<half*>(dp);
+            };
+
+            // Patch & position embeddings (replicated ~37.8 MiB)
+            vt.patch_w = load_f16_rows(loader_.find("vit.embeddings.patch_embedding.weight"), 0, 1152, 768);
+            vt.patch_b = load_f32_full(loader_.find("vit.embeddings.patch_embedding.bias"));
+            vt.pos_emb = load_f16_rows(loader_.find("vit.embeddings.position_embedding.weight"), 0, 16385, 1152);
+
+            // 27 ViT layers sharded TP=N lossless FP16 (16 heads -> H_loc*72 rows, 4304 MLP -> m_loc rows!)
             for (int l = 0; l < 27; ++l) {
                 auto& vl = vt.layers[l];
                 std::string vp = "vit.layers." + std::to_string(l) + ".";
-                vl.ln1_w = upload_fp32_full(loader_.find(vp + "input_layernorm.weight"), r, mem);
-                vl.ln1_b = upload_fp32_full(loader_.find(vp + "input_layernorm.bias"), r, mem);
-                vl.q_w   = upload_bf16_rows_fp16(loader_.find(vp + "self_attn.q_proj.weight"), q_off, q_loc, 1152, r, mem);
-                vl.q_b   = upload_fp32_slice(loader_.find(vp + "self_attn.q_proj.bias"), q_off, q_loc, r, mem);
-                vl.k_w   = upload_bf16_rows_fp16(loader_.find(vp + "self_attn.k_proj.weight"), q_off, q_loc, 1152, r, mem);
-                vl.k_b   = upload_fp32_slice(loader_.find(vp + "self_attn.k_proj.bias"), q_off, q_loc, r, mem);
-                vl.v_w   = upload_bf16_rows_fp16(loader_.find(vp + "self_attn.v_proj.weight"), q_off, q_loc, 1152, r, mem);
-                vl.v_b   = upload_fp32_slice(loader_.find(vp + "self_attn.v_proj.bias"), q_off, q_loc, r, mem);
-                vl.o_w   = upload_bf16_cols_fp16(loader_.find(vp + "self_attn.o_proj.weight"), q_off, q_loc, 1152, 1152, r, mem);
-                vl.o_b   = (r == 0) ? upload_fp32_full(loader_.find(vp + "self_attn.o_proj.bias"), r, mem) : nullptr;
-                vl.ln2_w = upload_fp32_full(loader_.find(vp + "post_attention_layernorm.weight"), r, mem);
-                vl.ln2_b = upload_fp32_full(loader_.find(vp + "post_attention_layernorm.bias"), r, mem);
-                vl.fc1_w = upload_bf16_rows_fp16(loader_.find(vp + "mlp.dense_h_to_4h.weight"), m_off, m_loc, 1152, r, mem);
-                vl.fc1_b = upload_fp32_slice(loader_.find(vp + "mlp.dense_h_to_4h.bias"), m_off, m_loc, r, mem);
-                vl.fc2_w = upload_bf16_cols_fp16(loader_.find(vp + "mlp.dense_4h_to_h.weight"), m_off, m_loc, 1152, 4304, r, mem);
-                vl.fc2_b = (r == 0) ? upload_fp32_full(loader_.find(vp + "mlp.dense_4h_to_h.bias"), r, mem) : nullptr;
+                vl.ln1_w = load_f32_full(loader_.find(vp + "input_layernorm.weight"));
+                vl.ln1_b = load_f32_full(loader_.find(vp + "input_layernorm.bias"));
+                vl.q_w   = load_f16_rows(loader_.find(vp + "self_attn.q_proj.weight"), q_off, q_loc, 1152);
+                vl.q_b   = load_f32_slice(loader_.find(vp + "self_attn.q_proj.bias"), q_off, q_loc);
+                vl.k_w   = load_f16_rows(loader_.find(vp + "self_attn.k_proj.weight"), q_off, q_loc, 1152);
+                vl.k_b   = load_f32_slice(loader_.find(vp + "self_attn.k_proj.bias"), q_off, q_loc);
+                vl.v_w   = load_f16_rows(loader_.find(vp + "self_attn.v_proj.weight"), q_off, q_loc, 1152);
+                vl.v_b   = load_f32_slice(loader_.find(vp + "self_attn.v_proj.bias"), q_off, q_loc);
+                vl.o_w   = load_f16_cols(loader_.find(vp + "self_attn.o_proj.weight"), q_off, q_loc, 1152, 1152);
+                vl.o_b   = (r == 0) ? load_f32_full(loader_.find(vp + "self_attn.o_proj.bias")) : nullptr;
+                vl.ln2_w = load_f32_full(loader_.find(vp + "post_attention_layernorm.weight"));
+                vl.ln2_b = load_f32_full(loader_.find(vp + "post_attention_layernorm.bias"));
+                vl.fc1_w = load_f16_rows(loader_.find(vp + "mlp.dense_h_to_4h.weight"), m_off, m_loc, 1152);
+                vl.fc1_b = load_f32_slice(loader_.find(vp + "mlp.dense_h_to_4h.bias"), m_off, m_loc);
+                vl.fc2_w = load_f16_cols(loader_.find(vp + "mlp.dense_4h_to_h.weight"), m_off, m_loc, 1152, 4304);
+                vl.fc2_b = (r == 0) ? load_f32_full(loader_.find(vp + "mlp.dense_4h_to_h.bias")) : nullptr;
             }
             // Perceive projector on rank 0 only (67.5 MiB -> broadcasts projected embeddings to all ranks!)
             if (r == 0) {
-                vt.perceive_norm_w = upload_fp32_full(loader_.find("vit.perceive.norm.weight"), r, mem);
-                vt.perceive_p0_w   = upload_bf16_rows_fp16(loader_.find("vit.perceive.proj.0.weight"), 0, 4608, 4608, r, mem);
-                vt.perceive_p0_b   = upload_fp32_full(loader_.find("vit.perceive.proj.0.bias"), r, mem);
-                vt.perceive_p2_w   = upload_bf16_rows_fp16(loader_.find("vit.perceive.proj.2.weight"), 0, 3072, 4608, r, mem);
-                vt.perceive_p2_b   = upload_fp32_full(loader_.find("vit.perceive.proj.2.bias"), r, mem);
-                vt.image_newline   = upload_bf16_rows_fp16(loader_.find("vit.perceive.image_newline"), 0, 1, 3072, r, mem);
+                vt.perceive_norm_w = load_f32_full(loader_.find("vit.perceive.norm.weight"));
+                vt.perceive_p0_w   = load_f16_rows(loader_.find("vit.perceive.proj.0.weight"), 0, 4608, 4608);
+                vt.perceive_p0_b   = load_f32_full(loader_.find("vit.perceive.proj.0.bias"));
+                vt.perceive_p2_w   = load_f16_rows(loader_.find("vit.perceive.proj.2.weight"), 0, 3072, 4608);
+                vt.perceive_p2_b   = load_f32_full(loader_.find("vit.perceive.proj.2.bias"));
+                vt.image_newline   = load_f16_rows(loader_.find("vit.perceive.image_newline"), 0, 1, 3072);
             }
-            vt.loaded = (vt.patch_w != nullptr && vt.layers[0].q_w != nullptr);
+            vt.loaded = (vt.patch_w != nullptr && vt.layers[0].q_w != nullptr && (r != 0 || vt.perceive_p2_w != nullptr));
             statuses[r] = vt.loaded ? Status::OK() : Status::Error("Failed to allocate AnyRes-ViT tensors");
         });
     }
     for (auto& th : ths) th.join();
     for (int r = 0; r < num_ranks_; ++r) if (!statuses[r]) return statuses[r];
-    std::printf("[HuaTeng] Loaded Official 27-Layer TP=4 FP16 AnyRes-ViT + Perceive + 3D M-RoPE [12,10,10]!\n");
+    std::printf("[HuaTeng] Loaded Official 27-Layer TP=%d FP16 AnyRes-ViT + Perceive + 3D M-RoPE [12,10,10]%s!\n",
+                num_ranks_, vit_on_host ? " (Zero-Copy Pinned DDR4, 0 MiB VRAM)" : "");
     return Status::OK();
 }
 
@@ -894,7 +985,8 @@ Status Hy41Tp4Runner::generate_multimodal(const std::string& prompt,
     bool in_thinking = eff_sp.enable_thinking;
     int32_t think_toks = 0;
     size_t phase_tok_start = 0;
-    const int32_t think_budget = tp4_detail::compute_think_budget(eff_sp.max_new_tokens, eff_sp.max_thinking_tokens, &prompt);
+    const int32_t think_budget = tp4_detail::compute_think_budget(
+        eff_sp.max_new_tokens, eff_sp.max_thinking_tokens, &prompt, M);
     const bool need_filtered_decode = (!eff_sp.greedy || eff_sp.suppress_tool_tags || !eff_sp.enable_thinking);
     auto step_next_mm_tok = [&](int32_t cur_t) -> int32_t {
         if (mm_hot_vram_active && pos + 2 >= eff_mm_vram_cap) {

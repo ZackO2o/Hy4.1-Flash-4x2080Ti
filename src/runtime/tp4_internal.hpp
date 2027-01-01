@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdlib>
 #include <cuda_fp16.h>
 #include <cstdint>
 #include <cstring>
@@ -39,11 +40,30 @@ inline bool has_svg_markup_hint(const std::string& hay) {
 }
 
 // Single source of truth for proportional thinking budget (shared by solo, batch & multimodal).
-// Reserves ~30% for the final answer and caps default auto-CoT at 2,048 tokens unless explicit budget is set.
-// Under 2K..6K caps for standalone SVG/HTML markup prompts, caps CoT to <= 320 tokens so markup closes cleanly.
+// Reserves ~30% for the final answer, supports tool-vs-chat tiers (HUATENG_AUTO_THINK_BUDGET_TOOLS=2048,
+// HUATENG_AUTO_THINK_BUDGET=4096), and automatically steps down at >=256K context (<=1024 tools / <=1536 chat)
+// so ultra-long contexts never stall. Standalone SVG/HTML prompts under 2K..6K stay <=320 tokens.
 inline int32_t compute_think_budget(int32_t max_new_tokens, int32_t max_thinking_tokens,
-                                    const std::string* prompt_opt = nullptr) {
+                                    const std::string* prompt_opt = nullptr,
+                                    int32_t prompt_tokens = 0) {
     if (max_thinking_tokens > 0) return max_thinking_tokens;
+    static const int32_t s_auto_tools = []() {
+        const char* e = std::getenv("HUATENG_AUTO_THINK_BUDGET_TOOLS");
+        int32_t v = e ? std::atoi(e) : 2048;
+        return (v >= 128 && v <= 32768) ? v : 2048;
+    }();
+    static const int32_t s_auto_chat = []() {
+        const char* e = std::getenv("HUATENG_AUTO_THINK_BUDGET");
+        int32_t v = e ? std::atoi(e) : 4096;
+        return (v >= 128 && v <= 32768) ? v : 4096;
+    }();
+    const bool has_tools = (prompt_opt != nullptr) &&
+        (prompt_opt->find("<tools:opensource>") != std::string::npos ||
+         prompt_opt->find("<tool_call:opensource>") != std::string::npos);
+    int32_t auto_cap = has_tools ? s_auto_tools : s_auto_chat;
+    if (prompt_tokens >= 262144) {
+        auto_cap = std::min<int32_t>(auto_cap, has_tools ? 1024 : 1536);
+    }
     const int32_t reserve_ans = (max_new_tokens <= 128)
         ? std::max<int32_t>(16, max_new_tokens / 3)
         : (max_new_tokens <= 1024)
@@ -51,7 +71,7 @@ inline int32_t compute_think_budget(int32_t max_new_tokens, int32_t max_thinking
             : (max_new_tokens <= 16384)
                 ? std::max<int32_t>(384, (max_new_tokens * 30) / 100)
                 : std::min<int32_t>(6144, max_new_tokens / 3);
-    int32_t budget = std::min<int32_t>(2048, std::max<int32_t>(8, max_new_tokens - reserve_ans));
+    int32_t budget = std::min<int32_t>(auto_cap, std::max<int32_t>(8, max_new_tokens - reserve_ans));
     if (prompt_opt && max_new_tokens >= 2048 && max_new_tokens <= 6144 && has_svg_markup_hint(*prompt_opt)) {
         budget = std::min<int32_t>(budget, std::min<int32_t>(320, max_new_tokens / 12));
     }

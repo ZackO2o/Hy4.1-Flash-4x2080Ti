@@ -875,7 +875,19 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
             const bool beat5 = (cs >= 5 && rev_turns[cs - 3].norm_sig == rev_turns[cs - 5].norm_sig);
             const bool same_resp = (rev_turns[cs - 1].norm_resp_hash == rev_turns[cs - 3].norm_resp_hash &&
                                     rev_turns[cs - 2].norm_resp_hash == rev_turns[cs - 4].norm_resp_hash);
-            if (has_non_poll_exact && (beat5 || same_resp)) {
+            auto is_paging_progress = [](const AsstTurnInfo& a, const AsstTurnInfo& b) -> bool {
+                if (a.norm_resp_hash == b.norm_resp_hash) return false;
+                if (a.all_doc_read && b.all_doc_read) return true;
+                return a.sig != b.sig &&
+                       (a.sig.find("offset=") != std::string::npos ||
+                        a.sig.find("page=") != std::string::npos ||
+                        a.sig.find("cursor=") != std::string::npos ||
+                        a.sig.find("StartLine=") != std::string::npos ||
+                        a.sig.find("start_line=") != std::string::npos);
+            };
+            const bool paging_ok = is_paging_progress(rev_turns[cs - 1], rev_turns[cs - 3]) ||
+                                   is_paging_progress(rev_turns[cs - 2], rev_turns[cs - 4]);
+            if (!paging_ok && has_non_poll_exact && (beat5 || same_resp)) {
                 append_cycle_break = true;
                 loop_reason = "cycle_p2";
                 loop_tool_name = !rev_turns[cs - 1].pure_polling ? rev_turns[cs - 1].primary_tool
@@ -892,6 +904,7 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
             for (size_t p = 3; p <= 8 && cs >= 2 * p; ++p) {
                 bool cyc = true;
                 bool has_non_poll_exact = false;
+                bool any_paging_progress = false;
                 std::string cand_tool;
                 for (size_t k = 0; k < p; ++k) {
                     const auto& a = rev_turns[cs - 1 - k];
@@ -901,19 +914,43 @@ std::string TokenSampler::format_hy41_messages(const std::vector<ChatMessage>& m
                         has_non_poll_exact = true;
                         if (cand_tool.empty()) cand_tool = a.primary_tool;
                     }
-                }
-                if (cyc && has_non_poll_exact) {
-                    append_cycle_break = true;
-                    loop_reason = "cycle_p3_8";
-                    loop_tool_name = cand_tool;
-                    loop_dup_count = 2;
-                    if (cs >= 2 * p + 1 &&
-                        rev_turns[cs - 1 - p].norm_sig == rev_turns[cs - 1 - 2 * p].norm_sig) {
-                        hard_suppress_tools = !cand_tool.empty();
-                        loop_dup_count = 3;
+                    if (a.norm_resp_hash != b.norm_resp_hash &&
+                        (a.all_doc_read ||
+                         (a.sig != b.sig &&
+                          (a.sig.find("offset=") != std::string::npos ||
+                           a.sig.find("page=") != std::string::npos ||
+                           a.sig.find("cursor=") != std::string::npos ||
+                           a.sig.find("StartLine=") != std::string::npos ||
+                           a.sig.find("start_line=") != std::string::npos)))) {
+                        any_paging_progress = true;
                     }
-                    break;
                 }
+                if (!cyc || !has_non_poll_exact || any_paging_progress) continue;
+                // Strict primitive-period check: reject p if a proper divisor d|p already forms a norm_sig cycle,
+                // preventing incremental p=1/p=2 reads or builds from falsely firing cycle_p3_8!
+                bool has_proper_divisor = false;
+                for (size_t d = 1; d < p; ++d) {
+                    if ((p % d) != 0) continue;
+                    bool d_cyc = true;
+                    for (size_t k = 0; k + d < 2 * p; ++k) {
+                        if (rev_turns[cs - 1 - k].norm_sig != rev_turns[cs - 1 - k - d].norm_sig) {
+                            d_cyc = false;
+                            break;
+                        }
+                    }
+                    if (d_cyc) { has_proper_divisor = true; break; }
+                }
+                if (has_proper_divisor) continue;
+                append_cycle_break = true;
+                loop_reason = "cycle_p3_8";
+                loop_tool_name = cand_tool;
+                loop_dup_count = 2;
+                if (cs >= 2 * p + 1 &&
+                    rev_turns[cs - 1 - p].norm_sig == rev_turns[cs - 1 - 2 * p].norm_sig) {
+                    hard_suppress_tools = !cand_tool.empty();
+                    loop_dup_count = 3;
+                }
+                break;
             }
         }
 
