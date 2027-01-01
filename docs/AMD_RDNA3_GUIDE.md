@@ -42,7 +42,7 @@ Because `Hy4.1-flash-INT4` requires **`~71.3 GiB` aggregate VRAM** for all 41 Mo
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
 | **Recipe A (2-GPU)** | `--tp 2` | `2× RX 7900 XTX` (`48 GiB`) | **`264→272/512` Elastic VRAM** (`53.1%`, `18.39+0.56 GiB/GPU`) + **`248/layer` DDR4** (`17.39 GiB/GPU`) | `802–810 MiB` (`0 OOM`) | **Live Verified** | Dual-card workstation / budget 63.5B + Vision + 1M ctx (`49–112 tok/s`, `1,825 PF`) |
 | **Recipe B (3-GPU)** | `--tp 3` | `3× RX 7900 XTX` (`72 GiB`) | **`427→437.2/512` Global Elastic VRAM** (`85.4%`, `19.8+0.47 GiB/GPU`, **`98–99%` hit**) + **`85/layer` DDR4** (`4.0 GiB/GPU`) | `660–860 MiB` (`0 OOM`) | **Live Verified** | High-throughput daily coding/chat/multi-user server (`70–267 tok/s`, `3,626` 69K / `3,929` 4K PF) |
-| **Recipe C (4-GPU)** | `--tp 4` | `4× RX 7900 XTX` (`96 GiB`) | **`512/512` 100% VRAM + `64K` Tier-1 KV** + **`0` Host Spill** | `1.73–1.78 GiB` (`0 OOM`) | **Live Verified (`v1.6.2`)** | Flagship AMD server: `64K` VRAM KV, `433.1` C=16, `4,963` 28.6K, `4,845` 115.6K, **1M Cold PASS** |
+| **Recipe C (4-GPU)** | `--tp 4` | `4× RX 7900 XTX` (`96 GiB`) | **`512/512` 100% VRAM + `64K` Tier-1 KV** + **`0` Host Spill** | `1.73–1.78 GiB` (`0 OOM`) | **Live Verified (`v1.7.0`)** | Flagship AMD server: `64K` VRAM KV, `369.2` C=8 / `441.6` C=16, **`99.3K` Warm**, `4,897` 115.6K, **1M Cold PASS** |
 
 > **Non-Power-of-2 TP=3 Engineering**: `Hy4.1-flash` has `32` attention heads and `1,536` MoE intermediate width. For `--tp 3`, HuaTeng partitions `1,536 / 3 = 512` (`0%` MoE skew!) and balances attention heads `11 / 11 / 10` (`KV = 22 / 22 / 20`) with exact rank-aware offset mapping — verified **100% bit-exact** against `--tp 2` (`NextTok = 45813` at `N=2048` and `54403` at `N=4096`) with **0 register spills and 0 Wave64 kernels** across all compiled HIP kernels.
 
@@ -56,13 +56,13 @@ All NVIDIA `4× 2080 Ti` and AMD `2× / 3× / 4× RX 7900 XTX` numbers below are
 | :--- | :---: | :---: | :---: | :---: |
 | **Verify Graph Roof (`v1` / `v4` / `v7`)** | **`11.0 / 15.2 / 20.0 ms`** | **`14.4 / 18.0 / 21.4 ms`** (`-10ms` RS+AG!) | `13.9 / 23.2 / 32.6 ms` | `48.9–50.6 tok/s` (`M=1`) |
 | **Speculative Prose (`T=0.0`, ZH / EN)** | **`129.4 / 112.2 tok/s`** | **`76.9 / 82.5 tok/s`** (HTTP) | **`85.0–87.8 / 76.8–77.7`** (Suite) | `53.9–54.3 / 53.3–54.0` |
-| **Creative Prose (`T=0.7`, Live `v1.6.2`)** | **`90.3` EN / `89.7` CN (`104.0` peak)** | **`82.3` EN / `79.4` CN (`86.1` stream)** | `70.0` (`94ms`) / `66.0` / `64.4` | — |
-| **Code Generation (`T=0.0`, HTTP)** | **`152.3` Py / `143.6` LRU (`246.2` 8K)** | **`149.3` Py / `115.7` LRU (`194.9` peak)** | `95.7` HTTP / `102.4` Suite / `141.0` LRU | `55.2–56.2 tok/s` |
-| **Continuous Batching `C=4` (Aggregate)** | **`218.7–238.6 agg tok/s`** | **`157.2–197.5 agg tok/s`** (`248.3` 3×C=8) | `172.6` HTTP / `188.8` Suite | `80.1–81.9 agg tok/s` |
-| **Continuous Batching `C=8` / `C=16` (Agg)** | **`320.5` (`C=8`) / `460.1–505.1` (`C=16`)** | **`275.6–333.5` (`C=8`) / `433.1` (`C=16`)** | `266.9` (`C=8`) | `103.3` (`C=8`) |
-| **Cold Needles (`28.6K / 115.6K / 1M`)** | **`4,323` / `4,548`** (`5,614` @ 81K · **1M 3/3**) | **`4,963` / `4,845 tok/s`** (**1M `960K` PASS!**) | `3,477 / 3,583 / 3,626` (`3/3` Exact) | `1,334 / 1,825` (`2K / 4K`) |
-| **Tier-3 21K Warm / Prefix Cache** | **`47,694 tok/s`** (21K) · `99.7%` (`79ms`) | **`32,188 tok/s`** (21K) · `99.8%` (`30.2ms` PF) | `99.8%` Tier-3 (`5.81ms`) · `25,710` @ 4K | `4,754 / 8,922` (`2K / 4K`) |
-| **Uncensored Overlay & Live `v1.6.2` Audit** | **`Unchained-v5` (0ms) · 18/18 PASS · 0 Warns** | **`Unchained-v5` (0ms) · 18/18 PASS · 0 Warns** | **`Unchained-v5` (0ms) · 15/15 PASS** | **Bit-Exact `45813`/`54403`** |
+| **Creative Prose (`T=0.7`, Live `v1.7.0`)** | **`90.4` EN / `90.5` CN (`104.0` peak)** | **`90.6` EN / `86.5` CN (`+10%`!)** | `70.0` (`94ms`) / `66.0` / `64.4` | — |
+| **Code Generation (`T=0.0`, HTTP)** | **`154.4` Py / `144.8` LRU (`246.2` 8K)** | **`151.9` Py / `127.9` LRU (`194.9` peak)** | `95.7` HTTP / `102.4` Suite / `141.0` LRU | `55.2–56.2 tok/s` |
+| **Staggered Insert / Batch Drain Tail** | **`101 ms` insert · `137.3` tail (`2.1×`)** | **`101 ms` insert · `120.9` tail (`2.0×`)** | Zero-Copy Slot-0 Handoff | Zero-Copy Slot-0 Handoff |
+| **Unique Batch `C=4 / C=8 / C=16`** | **`218.2` / `320.4` / `449.8` (`480` Burst)** | **`243.3` / `369.2` / `441.6` (`+55%`!)** | `172.6` HTTP / `266.9` C=8 | `81.9` C=4 / `103.3` C=8 |
+| **Cold Needles (`28.6K / 115.6K / 1M`)** | **`4,449` / `4,600`** (`5,614` @ 81K · **1M 3/3**) | **`4,853` / `4,897 tok/s`** (**1M `960K` PASS!**) | `3,477 / 3,583 / 3,626` (`3/3` Exact) | `1,334 / 1,825` (`2K / 4K`) |
+| **Tier-3 21K Warm / Shared `C=4`** | **`44,204 tok/s`** (`479ms`) · `1,775ms` | **`99,348 tok/s`** (`213ms`, `3.1×`!) · **`755ms`** | `99.8%` Tier-3 (`5.81ms`) · `25,710` @ 4K | `4,754 / 8,922` (`2K / 4K`) |
+| **Uncensored Overlay & Live `v1.7.0` Audit** | **`Unchained-v5` (0ms) · 18/18 PASS · 0 Warns** | **`Unchained-v5` (0ms) · 18/18 PASS · 0 Warns** | **`Unchained-v5` (0ms) · 15/15 PASS** | **Bit-Exact `45813`/`54403`** |
 
 ---
 

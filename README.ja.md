@@ -6,18 +6,18 @@
   <a href="./README.ja.md"><b>日本語</b></a>
 </p>
 
-<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.6.3 — 4× RTX 2080 Ti PK 4× RX 7900 XTX による Hy4.1-Flash 推論エンジン" width="100%"/>
+<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.7.0 — 4× RTX 2080 Ti PK 4× RX 7900 XTX による Hy4.1-Flash 推論エンジン" width="100%"/>
 
 <br/><br/>
 
-# HuaTeng (`v1.6.3`)
+# HuaTeng (`v1.7.0`)
 
 ### **単一エンジン・両環境で 3 大ベースライン完全統一：`1M` 文脈 (`1,048,576`) · 無検閲固定 (`Unchained-v5` 0ms) · 劣化ゼロ (`TVD=0` + 100% DDR4 Engram + FP16 ルーター) — 4× RTX 2080 Ti PK 4× RX 7900 XTX**
 
 *`Tencent-Hunyuan/Hy4.1-flash-INT4` 専用にゼロから完全独自設計されたネイティブ C++20 / CUDA SM75 / AMD ROCm RDNA 3 HIP 推論エンジン。Python 不要・PyTorch 不要・レジスタスピル 0・数学的ロスレス（TVD = 0）。*
 
 <p>
-  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti-PK-4x7900XTX/releases/tag/v1.6.3"><img src="https://img.shields.io/badge/リリース-v1.6.3-00e5ff?style=for-the-badge" alt="Release v1.6.3"/></a>
+  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti-PK-4x7900XTX/releases/tag/v1.7.0"><img src="https://img.shields.io/badge/リリース-v1.7.0-00e5ff?style=for-the-badge" alt="Release v1.7.0"/></a>
   <img src="https://img.shields.io/badge/NVIDIA_CUDA-4x_RTX_2080_Ti_SM75-10d994?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA SM75"/>
   <a href="#amd-radeon-rx-7900-xtx-rdna-3-gfx1100-エディション"><img src="https://img.shields.io/badge/AMD_ROCm_7.1-2%2F3%2F4x_RX_7900_XTX_gfx1100-ff3b5c?style=for-the-badge&logo=amd&logoColor=white" alt="AMD ROCm RDNA 3"/></a>
   <img src="https://img.shields.io/badge/カーネル監査-0_Spills_|_0_警告-3898ff?style=for-the-badge" alt="0 Spills"/>
@@ -49,7 +49,7 @@
 ## 実測パフォーマンス＆品質ダッシュボード
 
 <div align="center">
-  <img src="./docs/images/benchmarks.png" alt="HuaTeng v1.6.3 パフォーマンス＆品質ダッシュボード" width="100%"/>
+  <img src="./docs/images/benchmarks.png" alt="HuaTeng v1.7.0 パフォーマンス＆品質ダッシュボード" width="100%"/>
 </div>
 
 ### シングルストリーム＆長文脈生成速度（`TVD = 0` ロスレス投機）
@@ -93,7 +93,7 @@
 ## アーキテクチャと 6 段階の実行ロジック
 
 <div align="center">
-  <img src="./docs/images/architecture.png" alt="HuaTeng v1.6.3 ハードウェアトポロジ＆実行パイプライン" width="100%"/>
+  <img src="./docs/images/architecture.png" alt="HuaTeng v1.7.0 ハードウェアトポロジ＆実行パイプライン" width="100%"/>
 </div>
 
 1. **Stage 1 — ゼロコピー入力、`O(N)` Trie BPE ＆ AnyRes-ViT フロントエンド**
@@ -126,10 +126,10 @@
 | ベンチマーク項目 | NVIDIA `4× RTX 2080 Ti 22GB` (CUDA · 512/512 VRAM) | AMD `4× RX 7900 XTX 24GB` (ROCm · **512/512 100% VRAM** · RS+AG P2P) | AMD `3× RX 7900 XTX 24GB` (ROCm · 437.2/512 Elastic LRU) | AMD `2× RX 7900 XTX 24GB` (ROCm · 272/512 Elastic LRU) |
 | :--- | :---: | :---: | :---: | :---: |
 | **VRAM / Tier-1 KV** | `88 GiB` · `512/512` · **`24K` KV** | **`96 GiB` · `512/512` · `64K` KV (`1.73G` 空き/GPU)** | `72 GiB` · `437.2/512` VRAM (85.4%) | `48 GiB` · `272/512` VRAM (53.1%) |
-| **散文 / コード (`T=0.7` / `T=0`)** | **`90.3–104.0` T=0.7 · `152.3` Py / `246.2` 8K** | **`82.3` EN · `79.4` CN · `149.3` Py / `115.7` LRU** | `70.0` T=0.7 · `95.7` HTTP / `141` LRU | `54.3` ZH · `56.2` Code |
-| **連続バッチ `C=4 / C=8 / C=16`** | **`218.7` / `320.5` / `460.1–505.1 tok/s`** | **`157.2–197.5` / `275.6–333.5` / `433.1 tok/s`** | `172.6–188.8` (`C=4`) / `266.9` (`C=8`) | `81.9` (`C=4`) / `103.3` (`C=8`) |
-| **Cold Needles `28.6K–154K` / `1M`** | **`4,323–5,614`** (`100%`) · **`1M` 3/3** | **`4,963` (28.6K) / `4,845` (115.6K)** · **`1M` 合格!** | `3,477–3,626` (`3/3`) · `3,929` @ 4K | `1,334` (`2K`) / `1,825` (`4K`) |
-| **Tier-3 21K / 監査** | **`47,694 tok/s`** · **18/18 PASS** | **`32,188 tok/s`** · **18/18 PASS** | `99.8%` (`5.81 ms`) · **15/15 PASS** | **TP2==TP3 完全一致** |
+| **散文 / コード (`T=0.7` / `T=0`)** | **`90.4/90.5` T=0.7 · `154.4` Py / `144.8` LRU** | **`90.6/86.5` T=0.7 · `151.9` Py / `127.9` LRU** | `70.0` T=0.7 · `95.7` HTTP / `141` LRU | `54.3` ZH · `56.2` Code |
+| **独立バッチ `C=4 / C=8 / C=16`** | **`218.2` / `320.4` / `449.8` (`480` Burst)** | **`243.3` / `369.2` / `441.6 tok/s` (`+55%`!)** | `172.6–188.8` (`C=4`) / `266.9` (`C=8`) | `81.9` (`C=4`) / `103.3` (`C=8`) |
+| **Cold Needles `28.6K–115.6K` / `1M`** | **`4,449` / `4,600`** · **`1M` 3/3** | **`4,853` / `4,897`** · **`1M` 合格!** | `3,477–3,626` (`3/3`) · `3,929` @ 4K | `1,334` (`2K`) / `1,825` (`4K`) |
+| **Tier-3 21K / 監査 (`v1.7.0`)** | **`44,204 tok/s`** · **18/18 PASS · 101ms** | **`99,348 tok/s`** · **18/18 PASS · 101ms** | `99.8%` (`5.81 ms`) · **15/15 PASS** | **TP2==TP3 完全一致** |
 
 <div align="center">
   <img src="./docs/images/amd_rdna3_architecture.png" alt="HuaTeng AMD RDNA 3 ハードウェアトポロジ＆2/3/4 GPU レシピ" width="100%"/>
@@ -166,7 +166,7 @@ cmake --build build -j$(nproc)
 sudo ./scripts/hw_tune.sh
 ./scripts/start_huateng.sh /data/models/Hy4.1-flash-INT4 8080 24576
 
-# 3. 稼働確認 (version: "1.6.3")
+# 3. 稼働確認 (version: "1.7.0")
 curl -s http://127.0.0.1:8080/health | jq .
 ```
 

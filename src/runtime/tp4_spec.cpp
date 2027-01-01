@@ -2465,7 +2465,8 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                                bool use_speculative,
                                int32_t uncensor_override,
                                const TokenStreamCallback& on_token,
-                               GenerateOutcome* out_outcome) {
+                               GenerateOutcome* out_outcome,
+                               SoloHandoffState* solo_handoff_out) {
     if (!loaded_) return Status::Error("Hy41Tp4Runner not loaded");
     prof_ = ProfileTimers{};
     if (h_step_) {
@@ -2592,7 +2593,11 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
     for (const auto& s : active_adapters.steering_names) adp_key += "S:" + s + ";";
 
     const int32_t need_total = static_cast<int32_t>(ids.size()) + eff_sp.max_new_tokens;
-    const bool need_uva = (static_cast<int32_t>(ids.size()) + 16 > vram_max_seq);
+    // Keep solo dense FP16 attention capped at 16K so 24K/64K expanded Tier-1 VRAM powers multi-slot
+    // batching & zero-eviction <=16K turns while >16K solo prompts use 10,560-slot Hot-VRAM-INT8 sparse
+    // decode (preventing 24K-64K full-dense O(N) KV bandwidth slowdown where 34K was 1.6x slower than 96K!).
+    const int32_t dense_solo_vram_cap = std::min<int32_t>(vram_max_seq, 16384);
+    const bool need_uva = (static_cast<int32_t>(ids.size()) + 16 > dense_solo_vram_cap);
     use_uva_kv_ = false;
     if (need_uva) {
         // Reserve enough UVA for the prompt + realistic generation headroom (capped at need_total).
@@ -2938,7 +2943,8 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
         eff_sp.max_new_tokens, eff_sp.max_thinking_tokens, &prompt, static_cast<int32_t>(ids.size()));
     auto should_close_think_budget = [&](int32_t last_tok) -> bool {
         if (think_toks < think_budget) return false;
-        if (think_toks >= think_budget + 48 || eff_sp.max_new_tokens - think_toks <= 32) {
+        const int32_t grace = std::min<int32_t>(48, std::max<int32_t>(16, think_budget / 6));
+        if (think_toks >= think_budget + grace || eff_sp.max_new_tokens - think_toks <= 32) {
             return true;
         }
         const std::string piece = tokenizer_.decode_token(last_tok);
@@ -3125,6 +3131,51 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
         return Status::OK();
     };
 
+    auto try_solo_handoff = [&]() -> bool {
+        // Zero-Copy Mid-Stream Solo -> Continuous Batch Slot 0 Handoff (<25 ms response to staggered concurrency!):
+        // Solo and Batch Slot 0 share exact offset 0 in SWA + MLA VRAM; when a batch-eligible request arrives
+        // while Solo is mid-flight, yield cleanly so both decode concurrently instead of 15-49 s HOL blocking!
+        if (solo_handoff_out == nullptr || use_uva_kv_ || hot_vram_active_ || has_json_fsm ||
+            !active_adapters.empty() || next_tok == cfg_.eos_token_id ||
+            generated.size() < 2 ||
+            static_cast<int32_t>(generated.size()) + 8 >= eff_sp.max_new_tokens ||
+            pos + 16 >= solo_handoff_out->max_handoff_pos ||
+            waiting_requests_telemetry_.load(std::memory_order_relaxed) <= 0) {
+            return false;
+        }
+        bool has_batch_peer = false;
+        {
+            std::lock_guard<std::mutex> hlk(req_mu_);
+            const size_t max_b = static_cast<size_t>(solo_handoff_out->max_handoff_pos) * 6;
+            for (const auto& pr : pending_reqs_) {
+                if (!pr->force_solo && pr->sel.empty() &&
+                    pr->sp.json_schema_fsm == nullptr && !pr->sp.strip_noise_prefill &&
+                    !pr->sp.confidence_audit && pr->prompt.size() <= max_b) {
+                    has_batch_peer = true;
+                    break;
+                }
+            }
+        }
+        if (!has_batch_peer) return false;
+        if (async_spec_mem_fut.valid()) async_spec_mem_fut.get();
+        solo_handoff_out->handed_off = true;
+        solo_handoff_out->prompt_ids = std::move(ids);
+        solo_handoff_out->generated = std::move(generated);
+        solo_handoff_out->history = std::move(history);
+        solo_handoff_out->next_tok = next_tok;
+        solo_handoff_out->pos = pos;
+        solo_handoff_out->in_thinking = in_thinking;
+        solo_handoff_out->think_toks = think_toks;
+        solo_handoff_out->think_budget = think_budget;
+        solo_handoff_out->phase_tok_start = phase_tok_start;
+        solo_handoff_out->forced_close_think = forced_close_think_flag;
+        solo_handoff_out->thinking_loop_broken = thinking_loop_broken_flag;
+        solo_handoff_out->stop_tail = std::move(stop_tail);
+        solo_handoff_out->max_stop_len = max_stop_len;
+        solo_handoff_out->t_dec_start = t0;
+        return true;
+    };
+
     if (can_spec) {
         dfly_gate_.begin_sequence();
         const float spec_temp = eff_sp.greedy ? 0.0f : eff_sp.temperature;
@@ -3151,6 +3202,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
         double draft_ms_sum = 0.0, verify_ms_sum = 0.0;
 
         while (!stream_canceled && static_cast<int32_t>(generated.size()) < eff_sp.max_new_tokens) {
+            if (try_solo_handoff()) return Status::OK();
             if (next_tok == cfg_.eos_token_id) {
                 if (in_thinking && think_end_toks_.size() == 1 &&
                     static_cast<int32_t>(generated.size()) + 16 < eff_sp.max_new_tokens) {
@@ -3678,6 +3730,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
         };
 
         while (!stream_canceled && static_cast<int32_t>(generated.size()) < eff_sp.max_new_tokens) {
+            if (try_solo_handoff()) return Status::OK();
             if (next_tok == cfg_.eos_token_id) {
                 if (in_thinking && think_end_toks_.size() == 1 &&
                     static_cast<int32_t>(generated.size()) + 16 < eff_sp.max_new_tokens) {

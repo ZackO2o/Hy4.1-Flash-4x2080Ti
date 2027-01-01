@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# HuaTeng v1.6.3 — 4x NVIDIA RTX 2080 Ti 22GB (CUDA SM75) Production Launcher
+# HuaTeng v1.7.0 — 4x NVIDIA RTX 2080 Ti 22GB (CUDA SM75) Production Launcher
 # Usage:
 #   ./scripts/start_huateng.sh [MODEL_DIR] [PORT] [MAX_SEQ_VRAM]
 #
@@ -39,7 +39,7 @@ if [ -z "${UNCENSOR_PATH}" ]; then
   done
 fi
 
-echo "[HuaTeng v1.6.3] Ensuring NVIDIA persistence mode & 280W power cap..."
+echo "[HuaTeng v1.7.0] Ensuring NVIDIA persistence mode & 280W power cap..."
 nvidia-smi -pm 1 >/dev/null 2>&1 || true
 nvidia-smi -pl 280 >/dev/null 2>&1 || true
 
@@ -50,7 +50,7 @@ if [ -n "${UNCENSOR_PATH}" ] && [ -e "${UNCENSOR_PATH}" ]; then
   EXTRA_ARGS+=(--uncensor-pack "${UNCENSOR_PATH}")
 fi
 
-echo "[HuaTeng v1.6.3] Launching 4x RTX 2080 Ti Native C++20/CUDA SM75 Server..."
+echo "[HuaTeng v1.7.0] Launching 4x RTX 2080 Ti Native C++20/CUDA SM75 Server..."
 echo "  Model    : ${MODEL_DIR}"
 echo "  Uncensor : ${UNCENSOR_PATH:-auto-detect/default}"
 echo "  Max Seq  : ${MAX_SEQ} Tier-1 VRAM (Tier-2 UVA auto-scales to 1,048,576)"

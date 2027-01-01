@@ -64,10 +64,12 @@ inline int32_t compute_think_budget(int32_t max_new_tokens, int32_t max_thinking
     if (prompt_tokens >= 262144) {
         auto_cap = std::min<int32_t>(auto_cap, has_tools ? 1024 : 1536);
     }
+    // For tight auto-thinking caps (129..1024, e.g. max_tokens=400/500), reserve 55% for visible answer
+    // so hidden CoT never consumes 70-85% of output and halves client-visible TPS.
     const int32_t reserve_ans = (max_new_tokens <= 128)
         ? std::max<int32_t>(16, max_new_tokens / 3)
         : (max_new_tokens <= 1024)
-            ? std::max<int32_t>(64, (max_new_tokens * 30) / 100)
+            ? std::max<int32_t>(64, (max_new_tokens * 55) / 100)
             : (max_new_tokens <= 16384)
                 ? std::max<int32_t>(384, (max_new_tokens * 30) / 100)
                 : std::min<int32_t>(6144, max_new_tokens / 3);

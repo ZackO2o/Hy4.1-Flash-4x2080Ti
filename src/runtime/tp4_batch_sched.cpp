@@ -317,9 +317,9 @@ void Hy41Tp4Runner::evict_batch_graphs(int32_t keep_max) {
 Status Hy41Tp4Runner::capture_batch_graphs(int32_t B) {
     if (B < 1 || B > 32) return Status::Error("Invalid batch B");
     if (batch_graphs_captured_[B]) return Status::OK();
-    // Keep up to 4 batch graphs resident AND ALWAYS reclaim idle prefill scratch (any max_m!)
-    // if GPU 0 headroom dips below 180 MiB -> ZERO batch graph OOM warnings after 100K/12K prefills!
-    evict_batch_graphs(3);
+    // Keep up to 8 batch graphs resident (~4-6 MiB/GPU each) to eliminate B=16..1 drain re-capture thrash,
+    // while ALWAYS reclaiming idle verify/prefill scratch if GPU 0 headroom dips below 180 MiB!
+    evict_batch_graphs(7);
     {
         size_t free_b = 0, tot_b = 0;
         cudaSetDevice(0);
@@ -421,7 +421,7 @@ void Hy41Tp4Runner::step_batch_tp4(int32_t B, const int32_t* tok_ids, const int3
     // Transient-tail guard: capture steady-state B=8/16 on step 2 (saves 2 eager steps on C8/C16 bursts!),
     // while requiring >= 4 occurrences for drain tails (B=7/6/5/3/etc.) to avoid wasting ~90ms on 1-step tails!
     ++batch_seen_cnt_[B];
-    const int32_t cap_min = (B == 8 || B == 16) ? 2 : 4;
+    const int32_t cap_min = (B == 1 || B == 2 || B == 4 || B == 8 || B == 16) ? 2 : 4;
     if (!force_eager_bprof && !batch_graphs_captured_[B] && batch_seen_cnt_[B] >= cap_min) {
         auto st = capture_batch_graphs(B);
         if (!st) std::fprintf(stderr, "[HuaTeng] Batch graph capture B=%d warn: %s\n", B, st.message.c_str());
@@ -903,6 +903,7 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
         size_t max_stop_len = 0;
         std::chrono::steady_clock::time_point t_dec_start;
         bool dec_started = false;
+        bool anchor_h_ready = false;
         // Per-slot 100% isolated SpecMem (0 cross-tenant bleed, 0ms CPU N-gram copy drafts!)
         std::unique_ptr<SpecMemDrafter> spec_mem;
     };
@@ -911,7 +912,8 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
     for (int i = 0; i < 16; ++i) slots[i].slot_id = i;
     auto should_close_think_slot = [&](const ContinuousSlot& sref, int32_t last_tok) -> bool {
         if (sref.think_toks < sref.think_budget) return false;
-        if (sref.think_toks >= sref.think_budget + 48 || sref.eff_sp.max_new_tokens - sref.think_toks <= 32) {
+        const int32_t grace = std::min<int32_t>(48, std::max<int32_t>(16, sref.think_budget / 6));
+        if (sref.think_toks >= sref.think_budget + grace || sref.eff_sp.max_new_tokens - sref.think_toks <= 32) {
             return true;
         }
         const std::string piece = tokenizer_.decode_token(last_tok);
@@ -1037,35 +1039,14 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                     });
                 burst_sz = pending_reqs_.size();
 
-                // In-Flight Live-Donor Cold Prefix Sharing!
-                // When >=2 queued cold long requests (>= 4 KiB) share >= 3 KiB of identical leading prefix
-                // (same uncensor flag & tenant scope), run the Leader solo first so it populates Tier-3 / Slot-0 KV
-                // and Followers immediately reuse the shared prefix instead of repeating redundant cold prefills!
-                bool live_donor_leader = false;
-                if (burst_sz >= 2 && pending_reqs_[0]->prompt.size() >= 4096) {
-                    const auto& ldr = *pending_reqs_[0];
-                    for (size_t i = 1; i < burst_sz; ++i) {
-                        const auto& flw = *pending_reqs_[i];
-                        if (flw.uncensor_override == ldr.uncensor_override &&
-                            flw.sp.tenant_scope == ldr.sp.tenant_scope &&
-                            flw.prompt.size() >= 4096) {
-                            size_t lcp_b = 0;
-                            const size_t blim = std::min(ldr.prompt.size(), flw.prompt.size());
-                            while (lcp_b < blim && ldr.prompt[lcp_b] == flw.prompt[lcp_b]) ++lcp_b;
-                            if (lcp_b >= 3072) {
-                                live_donor_leader = true;
-                                live_donor_saves_telemetry_.fetch_add(1, std::memory_order_relaxed);
-                                break;
-                            }
-                        }
-                    }
-                }
-
+                // Only use solo live_donor_leader when the shared prompt is too large for continuous batching;
+                // batch-eligible shared prompts run concurrently inside run_continuous_scheduler() with Tier-3 prefix reuse
+                // so followers NEVER stall behind a 30-second solo decode!
                 const int32_t kv_slot_cap_pre = kv_caches_[0] ? std::clamp<int32_t>(kv_caches_[0]->layer(0).max_slots, 4, 16) : 16;
                 const int32_t uva_total_pre = kv_caches_[0] ? std::max<int32_t>(kv_caches_[0]->max_uva_seq_len(), kInitUvaSeqLen) : kInitUvaSeqLen;
                 const int32_t std_uva_pre = std::max<int32_t>(kBatchUvaStride, uva_total_pre / std::max<int32_t>(1, kv_slot_cap_pre));
                 const int32_t long_uva_pre = std::max<int32_t>(kMaxBatchUvaStride, uva_total_pre / std::min<int32_t>(8, kv_slot_cap_pre));
-                if (!live_donor_leader && burst_sz >= 2 && burst_sz <= 8) {
+                if (burst_sz >= 2 && burst_sz <= 8) {
                     for (size_t i = 0; i < burst_sz; ++i) {
                         const auto& r = *pending_reqs_[i];
                         if (!r.force_solo && r.sel.empty() &&
@@ -1077,46 +1058,107 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                     }
                 }
                 const int32_t cand_uva_cap = want_8k_uva ? long_uva_pre : std_uva_pre;
-                if (live_donor_leader || burst_sz == 1 || !is_batch_eligible(*pending_reqs_.front(), cand_uva_cap)) {
+                if (burst_sz == 1 || !is_batch_eligible(*pending_reqs_.front(), cand_uva_cap)) {
                     solo_req = pending_reqs_.front();
                     pending_reqs_.erase(pending_reqs_.begin());
                     waiting_requests_telemetry_.store(static_cast<int32_t>(pending_reqs_.size()), std::memory_order_relaxed);
                 }
             }
             if (solo_req) {
+                const int32_t kv_slot_cap_h = kv_caches_[0] ? std::clamp<int32_t>(kv_caches_[0]->layer(0).max_slots, 4, 16) : 16;
+                const int32_t vram_total_h  = kv_caches_[0] ? kv_caches_[0]->max_vram_seq_len() : 8192;
+                const int32_t uva_total_h   = kv_caches_[0] ? std::max<int32_t>(kv_caches_[0]->max_uva_seq_len(), kInitUvaSeqLen) : kInitUvaSeqLen;
+                const int32_t max_vslots_h  = std::min<int32_t>(8, kv_slot_cap_h);
+                const int32_t vstride_h     = std::max<int32_t>(kBatchVramStride, vram_total_h / max_vslots_h);
+                const int32_t ustride_h     = std::max<int32_t>(kMaxBatchUvaStride, uva_total_h / max_vslots_h);
+                const bool can_handoff = !solo_req->force_solo && solo_req->sel.empty() &&
+                                         solo_req->sp.json_schema_fsm == nullptr &&
+                                         !solo_req->sp.strip_noise_prefill &&
+                                         !solo_req->sp.confidence_audit;
+                SoloHandoffState handoff{};
+                handoff.max_handoff_pos = ustride_h;
+
                 active_slots_telemetry_.store(1);
                 std::string rep;
                 double tps = 0.0;
                 GenerateOutcome oc{};
                 Status st = generate(solo_req->prompt, solo_req->sp, *solo_req->adapters, solo_req->sel,
                                      rep, &tps, solo_req->use_cuda_graph, false, solo_req->use_speculative,
-                                     solo_req->uncensor_override, solo_req->on_token, &oc);
-                solo_req->prom.set_value({st, std::move(rep), tps, oc});
-                active_slots_telemetry_.store(0);
-                continue;
-            }
-            // Fresh burst with 0 active slots: select optimal collision-free VRAM + UVA FTL partition
-            // dynamically sized to full Tier-1 VRAM (--max-seq) and startup 128K Tier-2 UVA pool!
-            const int32_t kv_slot_cap = kv_caches_[0] ? std::clamp<int32_t>(kv_caches_[0]->layer(0).max_slots, 4, 16) : 16;
-            const int32_t vram_total  = kv_caches_[0] ? kv_caches_[0]->max_vram_seq_len() : 8192;
-            const int32_t uva_total   = kv_caches_[0] ? std::max<int32_t>(kv_caches_[0]->max_uva_seq_len(), kInitUvaSeqLen) : kInitUvaSeqLen;
-            if (want_8k_uva || kv_slot_cap <= 8) {
-                max_vram_slots  = std::min<int32_t>(8, kv_slot_cap);
-                cur_vram_stride = std::max<int32_t>(kBatchVramStride, vram_total / max_vram_slots);
-                cur_uva_stride  = want_8k_uva
-                    ? std::max<int32_t>(kMaxBatchUvaStride, uva_total / max_vram_slots)
-                    : std::max<int32_t>(kBatchUvaStride, uva_total / kv_slot_cap);
-                max_batch_slots = std::min<int32_t>(kv_slot_cap, std::max<int32_t>(1, uva_total / cur_uva_stride));
-            } else if (burst_sz > 8) {
-                max_vram_slots  = kv_slot_cap;
-                cur_vram_stride = std::max<int32_t>(512, vram_total / max_vram_slots);
-                cur_uva_stride  = std::max<int32_t>(kBatchUvaStride, uva_total / max_vram_slots);
-                max_batch_slots = std::min<int32_t>(kv_slot_cap, std::max<int32_t>(1, uva_total / cur_uva_stride));
+                                     solo_req->uncensor_override, solo_req->on_token, &oc,
+                                     can_handoff ? &handoff : nullptr);
+                if (!handoff.handed_off) {
+                    solo_req->prom.set_value({st, std::move(rep), tps, oc});
+                    active_slots_telemetry_.store(0);
+                    continue;
+                }
+                // Zero-Copy Solo -> Continuous Batch Slot 0 Promotion!
+                // Slot 0 shares exact offset 0 with Solo KV; migrate to UVA only if pos exceeds cur_vram_stride.
+                max_vram_slots  = max_vslots_h;
+                cur_vram_stride = vstride_h;
+                cur_uva_stride  = ustride_h;
+                max_batch_slots = std::min<int32_t>(kv_slot_cap_h, std::max<int32_t>(1, uva_total_h / cur_uva_stride));
+
+                auto& sl0 = slots[0];
+                sl0 = ContinuousSlot{};
+                sl0.active = true;
+                sl0.slot_id = 0;
+                sl0.in_uva = false;
+                sl0.req = solo_req;
+                sl0.eff_sp = solo_req->sp;
+                sl0.eff_sp.enable_thinking = handoff.in_thinking;
+                sl0.prompt_ids = std::move(handoff.prompt_ids);
+                sl0.gen = std::move(handoff.generated);
+                sl0.hist = std::move(handoff.history);
+                sl0.cur_tok = handoff.next_tok;
+                sl0.cur_pos = handoff.pos;
+                sl0.pf_off = static_cast<int32_t>(sl0.prompt_ids.size());
+                sl0.pf_done = true;
+                sl0.unc_flag = resolve_uncensor(solo_req->uncensor_override) ? 1 : 0;
+                sl0.in_thinking = handoff.in_thinking;
+                sl0.think_toks = handoff.think_toks;
+                sl0.think_budget = handoff.think_budget;
+                sl0.phase_tok_start = handoff.phase_tok_start;
+                sl0.thinking_forced_closed = handoff.forced_close_think;
+                sl0.thinking_loop_broken = handoff.thinking_loop_broken;
+                sl0.stop_tail = std::move(handoff.stop_tail);
+                sl0.max_stop_len = handoff.max_stop_len;
+                sl0.t_dec_start = handoff.t_dec_start;
+                sl0.dec_started = true;
+                sl0.anchor_h_ready = false;
+                if (sl0.cur_pos + 16 >= cur_vram_stride && cur_uva_stride > cur_vram_stride) {
+                    migrate_slot_vram_to_uva(0, sl0.cur_pos, cur_vram_stride, cur_uva_stride);
+                    sl0.in_uva = true;
+                }
+                sl0.spec_mem = std::make_unique<SpecMemDrafter>();
+                sl0.spec_mem->reset_sequence(sl0.prompt_ids);
+                sl0.spec_mem->append_accepted(sl0.gen);
+                active_count = 1;
+                active_slots_telemetry_.store(1);
+                // Fall straight through to Step 2 to immediately admit waiting concurrent requests!
             } else {
-                max_vram_slots  = 8;
-                cur_vram_stride = std::max<int32_t>(kBatchVramStride, vram_total / max_vram_slots);
-                cur_uva_stride  = std::max<int32_t>(kBatchUvaStride, uva_total / kv_slot_cap);
-                max_batch_slots = std::min<int32_t>(kv_slot_cap, std::max<int32_t>(1, uva_total / cur_uva_stride));
+                // Fresh burst with 0 active slots: select optimal collision-free VRAM + UVA FTL partition
+                // dynamically sized to full Tier-1 VRAM (--max-seq) and startup 128K Tier-2 UVA pool!
+                const int32_t kv_slot_cap = kv_caches_[0] ? std::clamp<int32_t>(kv_caches_[0]->layer(0).max_slots, 4, 16) : 16;
+                const int32_t vram_total  = kv_caches_[0] ? kv_caches_[0]->max_vram_seq_len() : 8192;
+                const int32_t uva_total   = kv_caches_[0] ? std::max<int32_t>(kv_caches_[0]->max_uva_seq_len(), kInitUvaSeqLen) : kInitUvaSeqLen;
+                if (want_8k_uva || kv_slot_cap <= 8) {
+                    max_vram_slots  = std::min<int32_t>(8, kv_slot_cap);
+                    cur_vram_stride = std::max<int32_t>(kBatchVramStride, vram_total / max_vram_slots);
+                    cur_uva_stride  = want_8k_uva
+                        ? std::max<int32_t>(kMaxBatchUvaStride, uva_total / max_vram_slots)
+                        : std::max<int32_t>(kBatchUvaStride, uva_total / kv_slot_cap);
+                    max_batch_slots = std::min<int32_t>(kv_slot_cap, std::max<int32_t>(1, uva_total / cur_uva_stride));
+                } else if (burst_sz > 8) {
+                    max_vram_slots  = kv_slot_cap;
+                    cur_vram_stride = std::max<int32_t>(512, vram_total / max_vram_slots);
+                    cur_uva_stride  = std::max<int32_t>(kBatchUvaStride, uva_total / max_vram_slots);
+                    max_batch_slots = std::min<int32_t>(kv_slot_cap, std::max<int32_t>(1, uva_total / cur_uva_stride));
+                } else {
+                    max_vram_slots  = 8;
+                    cur_vram_stride = std::max<int32_t>(kBatchVramStride, vram_total / max_vram_slots);
+                    cur_uva_stride  = std::max<int32_t>(kBatchUvaStride, uva_total / kv_slot_cap);
+                    max_batch_slots = std::min<int32_t>(kv_slot_cap, std::max<int32_t>(1, uva_total / cur_uva_stride));
+                }
             }
         }
 
@@ -1307,8 +1349,8 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                                     sl.pf_done = true;
                                     sl.t_dec_start = now_dec;
                                     sl.dec_started = true;
-                                    // Skip 9.2 MB SpecMemDrafter alloc when active_count >= 7 (pure high-throughput batch!)
-                                    if (active_count <= 6) {
+                                    // Keep 0ms SpecMem active up to C<=8 (only 73 MB host RAM total on 192-256 GB servers!)
+                                    if (active_count <= 8) {
                                         sl.spec_mem = std::make_unique<SpecMemDrafter>();
                                         sl.spec_mem->reset_sequence(sl.prompt_ids);
                                         if (!sl.req->sp.prediction_text.empty()) {
@@ -1362,6 +1404,24 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                         finish_slot(sl, Status::Error("client disconnected"), true, false, false);
                         --pending_pf_count;
                         continue;
+                    }
+                    if (sl.pf_off == 0 && sl.prompt_ids.size() >= 512 && !tier3_cache_.empty()) {
+                        std::string b_key;
+                        const std::string& eff_ten = !sl.req->sp.tenant_scope.empty() ? sl.req->sp.tenant_scope : current_tenant_scope_;
+                        if (!eff_ten.empty()) {
+                            char tbuf[24];
+                            std::snprintf(tbuf, sizeof(tbuf), "T:%016llx;",
+                                          static_cast<unsigned long long>(compute_tenant_isolation_tag(eff_ten)));
+                            b_key += tbuf;
+                        }
+                        b_key += (sl.unc_flag != 0) ? "U:1;" : "U:0;";
+                        int32_t matched_t3 = 0;
+                        const int32_t eff_stride = sl.in_uva ? cur_uva_stride : cur_vram_stride;
+                        if (restore_tier3_prefix_to_slot(sl.prompt_ids, b_key, sl.slot_id, sl.in_uva, eff_stride, matched_t3) &&
+                            matched_t3 >= 64) {
+                            sl.pf_off = matched_t3;
+                            sl.cur_pos = matched_t3;
+                        }
                     }
                     touch_progress();
                     set_uncensor_runtime_flag(sl.unc_flag != 0);
@@ -1546,23 +1606,23 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
             //   - Latency-calibrated gate dynamically disables DFly (while keeping 0ms SpecMem ON!) if DFly acc is low.
             static thread_local double bspec_acc_ema = 0.65;
             static thread_local int32_t bspec_cooldown = 0;
-            static thread_local double bspec_ms_ema[17]  = {0, 0, 17, 19, 21, 24, 27, 30, 34, 37, 39, 41, 43, 45, 47, 49, 51};
-            static thread_local double nospec_ms_ema[17] = {0, 0, 14, 15.5, 17, 19, 21, 23, 25, 27, 28, 29, 30, 31, 32, 33.5, 35};
+            static thread_local double bspec_ms_ema[17]  = {0, 14.5, 17, 19, 21, 24, 27, 30, 34, 37, 39, 41, 43, 45, 47, 49, 51};
+            static thread_local double nospec_ms_ema[17] = {0, 12.0, 14, 15.5, 17, 19, 21, 23, 25, 27, 28, 29, 30, 31, 32, 33.5, 35};
             static thread_local bool   bspec_seen[17]    = {};
             static thread_local bool   nospec_seen[17]   = {};
             static thread_local bool   bspec_pcie_init   = false;
             if (pcie_only_ && !bspec_pcie_init) {
                 bspec_pcie_init = true;
-                static constexpr double kPcieSpec[17]   = {0, 0, 22, 25, 29, 32, 35, 38, 41, 44, 46, 48, 50, 52, 54, 56, 58};
-                static constexpr double kPcieNoSpec[17] = {0, 0, 17, 19, 21, 23, 25, 27, 29, 31, 32, 33, 34, 35, 36, 37, 38};
-                for (int i = 2; i <= 16; ++i) {
+                static constexpr double kPcieSpec[17]   = {0, 17.5, 22, 25, 29, 32, 35, 38, 41, 44, 46, 48, 50, 52, 54, 56, 58};
+                static constexpr double kPcieNoSpec[17] = {0, 14.5, 17, 19, 21, 23, 25, 27, 29, 31, 32, 33, 34, 35, 36, 37, 38};
+                for (int i = 1; i <= 16; ++i) {
                     if (!bspec_seen[i])  bspec_ms_ema[i]  = kPcieSpec[i];
                     if (!nospec_seen[i]) nospec_ms_ema[i] = kPcieNoSpec[i];
                 }
             }
             static thread_local int32_t bspec_burst_steps = 0;
             static thread_local int32_t bspec_prev_B = 0;
-            // Only reset EMA when entering a larger/fresh burst (NEVER reset cooldown during drain B=16->15->...->2!)
+            // Only reset EMA when entering a larger/fresh burst (NEVER reset cooldown during drain B=16->15->...->1!)
             if (active_B > bspec_prev_B) {
                 bspec_acc_ema = 0.65;
                 bspec_cooldown = 0;
@@ -1572,15 +1632,17 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
             const char* bspec_env = std::getenv("HUATENG_BATCH_SPEC");
             const bool bspec_allowed = (!bspec_env || std::atoi(bspec_env) != 0);
 
-            // Hardware-calibrated concurrency spec policy:
-            //   - 100%-VRAM (4-GPU): B <= 6 Batched DFly2.1 K=1 + SpecMem has positive ROI.
-            //   - Host-overflow (2/3-GPU Expert-LRU): cap DFly to B <= 3 so M_tot=8 doesn't trigger PCIe cold-expert
-            //     storms & 90ms graph captures on C=4 (while keeping 0ms SpecMem ON for ALL C=2..16!).
+            // Hardware-calibrated concurrency spec policy (now includes active_B == 1 so batch tails NEVER
+            // drop to non-speculative M=1! Requires valid anchor_h_ready on all slots needing DFly).
             const char* dfly_b_env = std::getenv("HUATENG_BATCH_DFLY_MAX_B");
             const int32_t def_dfly_max_b = expert_cache_enabled_ ? 3 : 6;
             const int32_t dfly_max_b = dfly_b_env ? std::clamp(std::atoi(dfly_b_env), 0, 8) : def_dfly_max_b;
-            bool dfly_allowed_now = dfly_[0].loaded && spec_[0].batch_anchor_h &&
-                                    bspec_allowed && active_B >= 2 && active_B <= dfly_max_b;
+            bool all_anchors_ready = true;
+            for (int a = 0; a < active_B; ++a) {
+                if (!slots[active_slots[a]].anchor_h_ready) { all_anchors_ready = false; break; }
+            }
+            bool dfly_allowed_now = dfly_[0].loaded && spec_[0].batch_anchor_h && all_anchors_ready &&
+                                    bspec_allowed && active_B >= 1 && active_B <= dfly_max_b;
             if (dfly_allowed_now && bspec_cooldown > 0) {
                 --bspec_cooldown;
                 dfly_allowed_now = false;
@@ -1594,7 +1656,7 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
             int32_t n_dfly_need = 0;
             int32_t total_drafts = 0;
 
-            if (bspec_allowed && active_B >= 2 && active_B <= 16) {
+            if (bspec_allowed && active_B >= 1 && active_B <= 16) {
                 bool all_slots_safe_k1 = true;
                 bool all_slots_safe_k3 = (active_B <= 8 && active_B * 4 <= 32);
                 int32_t k3_mem_hits = 0;
@@ -1848,6 +1910,7 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                 }
                 if (dfly_[0].loaded && spec_[0].batch_anchor_h) {
                     commit_batch_anchor_h_tp4(n_commit, win_rows, win_slots);
+                    for (int ci = 0; ci < n_commit; ++ci) slots[win_slots[ci]].anchor_h_ready = true;
                 }
                 if (n_dfly_need > 0) {
                     const double step_acc = static_cast<double>(n_dfly_acc) / std::max(1, n_dfly_need);
@@ -1865,7 +1928,7 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                 auto tn0 = std::chrono::steady_clock::now();
                 step_batch_tp4(active_B, toks_in, pos_in, slot_in, 0.0f, 0, toks_out,
                                unc_in, sp_ptrs, hist_ptrs, uva_in, cur_vram_stride, cur_uva_stride);
-                if (active_B >= 2 && active_B <= 16) {
+                if (active_B >= 1 && active_B <= 16) {
                     double dt_nospec = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - tn0).count();
                     if (dt_nospec > 2.0 && dt_nospec < 250.0) {
@@ -1887,6 +1950,7 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                 }
                 if (dfly_[0].loaded && spec_[0].batch_anchor_h && active_B <= 6) {
                     commit_batch_anchor_h_tp4(active_B, win_rows, slot_in);
+                    for (int a = 0; a < active_B; ++a) slots[slot_in[a]].anchor_h_ready = true;
                 }
             }
         }

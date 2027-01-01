@@ -6,18 +6,18 @@
   <a href="./README.ja.md">日本語</a>
 </p>
 
-<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.6.3 — 4x RTX 2080 Ti PK 4x RX 7900 XTX" width="100%"/>
+<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.7.0 — 4x RTX 2080 Ti PK 4x RX 7900 XTX" width="100%"/>
 
 <br/><br/>
 
-# HuaTeng (`v1.6.3`)
+# HuaTeng (`v1.7.0`)
 
-### **Unified Single Engine · 3 Hard Bottom Lines Aligned on Both 4× RTX 2080 Ti & 4× RX 7900 XTX: `1M` Context (`1,048,576`) · Uncensored Locked (`Unchained-v5` 0ms) · Lossless Intelligence (`TVD=0` + 100% DDR4 Engram + FP16 Router)**
+### **Unified Single Engine · 3 Hard Bottom Lines Aligned (`1M` Context · `Unchained-v5` Locked · `TVD=0` Lossless) · `101 ms` Staggered Concurrency (Zero HOL Blocking) · 7900 XTX `99.3K` Warm / `369.2` C=8 / `441.6` C=16 vs 2080 Ti `480.0` C=16 / `154.4` PyExec — 18/18 Dual-Server Gates!**
 
 *100% Clean-Room Native C++20, CUDA SM75 & AMD ROCm RDNA 3 HIP Inference Engine for `Tencent-Hunyuan/Hy4.1-flash-INT4`. Zero Python. Zero PyTorch. Zero Register Spills.*
 
 <p>
-  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti-PK-4x7900XTX/releases/tag/v1.6.3"><img src="https://img.shields.io/badge/Release-v1.6.3-00e5ff?style=for-the-badge" alt="Release v1.6.3"/></a>
+  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti-PK-4x7900XTX/releases/tag/v1.7.0"><img src="https://img.shields.io/badge/Release-v1.7.0-00e5ff?style=for-the-badge" alt="Release v1.7.0"/></a>
   <img src="https://img.shields.io/badge/NVIDIA_CUDA-4x_RTX_2080_Ti_SM75-10d994?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA SM75"/>
   <a href="#amd-radeon-rx-7900-xtx-rdna-3-gfx1100-edition"><img src="https://img.shields.io/badge/AMD_ROCm_7.1-2%2F3%2F4x_RX_7900_XTX_gfx1100-ff3b5c?style=for-the-badge&logo=amd&logoColor=white" alt="AMD ROCm RDNA 3"/></a>
   <img src="https://img.shields.io/badge/Kernel_Audit-0_Spills_|_0_Warns-3898ff?style=for-the-badge" alt="0 Spills"/>
@@ -35,10 +35,10 @@ Everyone told you **2018 Turing GPUs are obsolete** for frontier MoE models with
 
 **HuaTeng `v1.6.0` proves them wrong.** Built from the ground up in **100% original C++20 and hand-tuned CUDA SM75 PTX + AMD ROCm RDNA 3 HIP**, HuaTeng squeezes every drop out of four 22GB-modded **RTX 2080 Ti** cards (`88 GiB VRAM` + `192–256 GB ECC DDR4`) — and scales seamlessly to **2 / 3 / 4× AMD Radeon RX 7900 XTX 24GB (`96 GiB VRAM`)** — to serve the full **63.5B `Tencent-Hunyuan/Hy4.1-flash-INT4`** (including its **118.2 GiB 4-layer DDR4 Engram**, **27-layer AnyRes-ViT + 3D M-RoPE**, **Unchained-v5 exact BF16 16-Writer Overlay**, and **1,048,576-token context**) at datacenter-class speed — with **zero accuracy degradation (Global Nucleus Coupled Gumbel-Max `TVD = 0`)**, **expanded 24K (2080 Ti) / 64K (7900 XTX) Tier-1 VRAM KV pools**, **verified 1M (960K) cold prefill on BOTH platforms**, **hardened `tool_choice="none"` + DSML/pseudo-tool scrubbing + `high+mt30` boundary & `thinking_loop_broken` telemetry**, and **44/44 clean zero-warning / zero-spill builds across CUDA and ROCm**.
 
-> **What's New in `v1.6.0` (100% Live Verified on Both `4× RTX 2080 Ti` & `4× RX 7900 XTX`, `BUILD_RC=0`, `WARNINGS=0`, `0` Spills):**
-> - **Expanded Tier-1 VRAM KV Pool & HBM-Native Long-Context Prefill**: Expanded live Tier-1 VRAM to **`64K` (`--max-seq 65536`) on `4× RX 7900 XTX`** (`8×` larger, `1.73 GiB` free/GPU) and **`24K` (`--max-seq 24576`) on `4× RTX 2080 Ti`** (`3×` larger, `449–493 MiB` free/GPU), paired with **dynamic Batch VRAM & 128K UVA strides**, **HBM-native 1-pass `8K–64K` VRAM DSA prefill staging**, **full-tier System+Tools checkpoints (`vram_max_seq - 512`)**, and **short-chat Tier-3 skip (`512` tok)** — pushing 7900 XTX to **`4,963 tok/s`** (28.6K needle), **`4,845 tok/s`** (115.6K needle), **`433.1 tok/s`** C=16 burst, and **verified 960,072-token (1M) cold prefill (`502.2s`, `1,911.9 tok/s`, `0` faults)**!
-> - **Wave 7 Exact Lossless Verification & RDNA 3 Kernel Polish**: Upgraded speculative verification to **Global Nucleus Coupled Gumbel-Max (`4×16` raw logits + exact Target Top-K/Top-P + FP64 SplitMix64, `TVD = 0`)**, fixed sunk-cost `M=1` speculative bypass, and converted 49 DSA barriers to pure-LDS `ht_lds_sync()` — lifting `4× RTX 2080 Ti` `v1.6.0` live stress to **`460.1 tok/s` C=16 burst**, **`152.3 tok/s` PyExec / `143.6` Code LRU**, **`90.3 / 89.7 tok/s` `T=0.7` EN/CN prose**, and **`47,694 tok/s`** 21K Tier-3 warm restore.
-> - **Production Quality Report Fixes & Zero-Bloat Audit (`v1.0.0 → v1.6.0`)**: Hardened `high + max_tokens<=48` auto-think disable, `s_auto_chat` `4096 → 2048` anti-overthinking cap, OpenAI + Anthropic `tool_choice="none"` enforcement, DSML/pseudo-tool JSON/XML scrubber, tightened `detect_repetition_loop` + `thinking_loop_broken` telemetry; purged obsolete legacy indirect kernels (`-138` LOC), unified `HUATENG_VERSION_STR="1.6.0"` via `CMakeLists.txt`, and achieved **`0` warnings / `0` spills / `0` faults / `0` tainted purges** across all 44 source files on both NVIDIA CUDA and AMD ROCm.
+> **What's New in `v1.7.0` (100% Live Verified on Both `4× RTX 2080 Ti` & `4× RX 7900 XTX`, `BUILD_RC=0`, `WARNINGS=0`, `0` Spills, `18/18` Gates Each):**
+> - **Zero-Copy Mid-Stream Solo → Continuous Batch Slot-0 Handoff (`150×–485×` Staggered Latency Cut!)**: Eliminated Head-of-Line Blocking where a running Solo stream (`15–49 s`) or `live_donor_leader` froze arriving users. Because Solo and Batch Slot 0 share exact KV offset `0`, arriving peers now join continuous batching in **`< 25 ms`** — slashing staggered short-request E2E latency from **`15,000–48,975 ms` → `101 ms`** on BOTH `2080 Ti` and `7900 XTX`!
+> - **Batch Drain Tail Speculation (`active_B == 1`) + 8-Slot Batch Graph LRU + `C<=8` 0ms SpecMem**: Fixed `active_B == 1` dropping to non-speculative `M=1` (`2.1×` faster batch tails: **`137.3 tok/s`** 2080 Ti / **`120.9 tok/s`** 7900 XTX) and raised Batch Graph LRU from `3 → 8` — propelling **`4× RX 7900 XTX`** to **`243.3` (`Unique C=4`, `+55%`) / `369.2` (`Unique C=8`, `+34%`) / `441.6` (`Unique C=16`, `+53%`) / `325.8` (`3×C=8` mixed, `+31%`)** and **`4× RTX 2080 Ti`** to **`288.4` (`3×C=8` mixed, `+27%`) / `480.0` (`C=16` burst) / `449.8` (`Unique C=16`)**!
+> - **`>16K` Hot-VRAM-INT8 Sparse Routing + Balanced Short-Cap Auto-Thinking**: Keeps `24K/64K` Tier-1 VRAM for multi-slot batching & lossless `<=16K` turns while routing `>16K` solo turns to `10,560`-slot Hot-VRAM-INT8 (`2.08×` faster `24K–34K` decode step `44.3 → 21.3 ms/step`, **`99,348 tok/s`** 7900 XTX 21K warm restore, **`+10%`** 7900 XTX `T=0.7` prose to **`90.6 tok/s`**); balances `max_tokens <= 1024` auto-thinking (`55%` answer reserve), doubling client-visible TPS (`49.8 / 52.4 tok/s`).
 
 > **Core Flagship Highlights (100% Live Measured on 4× RTX 2080 Ti 22GB — `v1.5.2 → v1.6.0`):**
 > - **Record Code, `T=0.7` Prose & C=16 Throughput (`TVD = 0` + 100% DDR4 Engram + Unchained-v5 `0 ms` Overlay + `v1 = 11.0 ms`)**: **`246.2 tok/s`** raw (**`229.2`** E2E) 512-tok C++20/Python codegen · **`305.0 tok/s`** cold code refactoring · **`102.0 / 104.0 tok/s`** `T=0.7` EN/ZH creative prose (**`54.8 ms`** stream TTFT) · **`112.2 / 129.4 tok/s`** EN/ZH `T=0.0` prose · **`304.6` cold / `430.2 tok/s` warm** JSON `1..100` · **`238.6` (`C=4`) / `376.6` (`C=8`) / `505.1 tok/s` (`C=16`)** live HTTP concurrency · **`4,587 tok/s`** 16-user packed prefill (`16/16` exact zero-bleed)
@@ -55,7 +55,7 @@ Everyone told you **2018 Turing GPUs are obsolete** for frontier MoE models with
 ## Live Performance & Quality Dashboard
 
 <div align="center">
-  <img src="./docs/images/benchmarks.png" alt="HuaTeng v1.6.3 Measured Performance & Quality Dashboard" width="100%"/>
+  <img src="./docs/images/benchmarks.png" alt="HuaTeng v1.7.0 Measured Performance & Quality Dashboard" width="100%"/>
 </div>
 
 ### `v1.3.2 → v1.5.2` Verified Progression (Same 4× RTX 2080 Ti 22GB Hardware, Live `huateng.service`)
@@ -120,7 +120,7 @@ HuaTeng's flagship CUDA track is co-designed for commodity dual-socket servers e
 ## System Architecture & Execution Logic
 
 <div align="center">
-  <img src="./docs/images/architecture.png" alt="HuaTeng v1.6.3 Hardware Topology and Execution Pipeline" width="100%"/>
+  <img src="./docs/images/architecture.png" alt="HuaTeng v1.7.0 Hardware Topology and Execution Pipeline" width="100%"/>
 </div>
 
 ### How Every Request Flows (6-Stage `v1.5.2` Execution Logic)
@@ -168,12 +168,14 @@ HuaTeng's flagship CUDA track is co-designed for commodity dual-socket servers e
 | :--- | :---: | :---: | :---: | :---: |
 | **Total VRAM / Tier-1 KV** | `88 GiB` · `512/512` VRAM · **`24K` Tier-1 KV** | **`96 GiB` · `512/512` VRAM · `64K` Tier-1 KV (`1.73G` free/GPU)** | `72 GiB` · `437.2/512` VRAM (85.4%) + LRU | `48 GiB` · `272/512` VRAM (53.1%) + LRU |
 | **Verify Roof (`v1` / `v4` / `v7`)** | **`11.0 / 15.2 / 20.0 ms`** | **`14.4 / 18.0 / 21.4 ms`** (`-10ms` RS+AG!) | `13.9 / 23.2 / 32.6 ms` | `48.9–50.6 tok/s` Base `M=1` |
-| **Speculative Prose (`T=0.0` / `T=0.7`)** | **`129.4` ZH · `90.3–104.0` `T=0.7`** (`54.8ms`) | **`82.3` EN · `79.4` CN (`T=0.7` v1.6.0)** (`86.1` stream) | `87.8` ZH · `70.0` `T=0.7` Stream (`94ms`) | `54.3` ZH / `54.0` EN (`T=0.0`) |
-| **Speculative Code Generation** | **`152.3` Py / `143.6` LRU (`246.2` 8K)** | **`149.3` Py / `115.7` LRU (`194.9` peak)** | `95.7` HTTP / `102.4` Suite / `141.0` LRU | `55.2–56.2 tok/s` |
-| **Continuous Batching `C=4 / C=8 / C=16`** | **`218.7` / `320.5` / `460.1–505.1 tok/s`** | **`157.2–197.5` / `275.6–333.5` / `433.1 tok/s`** | `172.6–188.8` (`C=4`) / `266.9` (`C=8`) | `81.9` (`C=4`) / `103.3` (`C=8`) |
-| **Cold Needles (`28.6K–154K` / `1M`)** | **`4,323–5,614`** (`100%`) · **`1M` 3/3** | **`4,963` (28.6K) / `4,845` (115.6K)** · **`1M` (`960K`) PASS!** | `3,477–3,626` (`3/3`) · `3,929` @ 4K | `1,334` (`2K`) / `1,825` (`4K`) |
-| **Warm Tier-3 21K / Prefix Cache** | **`47,694 tok/s` (21K)** · `99.7%` (`79ms`) | **`32,188 tok/s` (21K)** · `99.8%` (`30.2ms` PF) | `99.8%` Tier-3 (`5.81 ms`) · `25,710` @ 4K | `4,754` (`2K`) / `8,922` (`4K`) |
-| **Live `v1.6.0` Audit & Build Hygiene** | **18/18 PASS** · `0` warns · `0` spills | **18/18 PASS** · `0` warns · `0` spills | **15/15 PASS** · `0` warns · `0` spills | **Bit-Exact `45813`/`54403`** |
+| **Speculative Prose (`T=0.7` v1.7.0)** | **`90.4` EN · `90.5` CN** (`104.0` peak) | **`90.6` EN · `86.5` CN (`+10%`!)** | `87.8` ZH · `70.0` `T=0.7` Stream (`94ms`) | `54.3` ZH / `54.0` EN (`T=0.0`) |
+| **Speculative Code (`T=0.0` v1.7.0)** | **`154.4` Py / `144.8` LRU (`246.2` 8K)** | **`151.9` Py / `127.9` LRU (`194.9` peak)** | `95.7` HTTP / `102.4` Suite / `141.0` LRU | `55.2–56.2 tok/s` |
+| **Staggered Concurrency / Drain Tail** | **`101 ms` insert · `137.3` tail (`2.1×`)** | **`101 ms` insert · `120.9` tail (`2.0×`)** | Zero-Copy Slot-0 Handoff | Zero-Copy Slot-0 Handoff |
+| **Unique Batch `C=4 / C=8 / C=16`** | **`218.2` / `320.4` / `449.8` (`480.0` burst)** | **`243.3` / `369.2` / `441.6 tok/s` (`+55%`!)** | `172.6–188.8` (`C=4`) / `266.9` (`C=8`) | `81.9` (`C=4`) / `103.3` (`C=8`) |
+| **Mixed `3×C=8` (24 reqs) / Long `C=4`** | **`288.4 tok/s`** (`+27%`) · `4.98s` | **`325.8 tok/s`** (`+31%`) · **`3.89s`** | — | — |
+| **Cold Needles (`28.6K / 115.6K / 1M`)** | **`4,449` / `4,600`** · **`1M` 3/3 Exact** | **`4,853` / `4,897`** · **`1M` (`960K`) PASS!** | `3,477–3,626` (`3/3`) · `3,929` @ 4K | `1,334` (`2K`) / `1,825` (`4K`) |
+| **Tier-3 21K Warm / Shared `C=4`** | **`44,204 tok/s`** (`479ms`) · `1,775ms` | **`99,348 tok/s`** (`213ms`, `3.1×`!) · **`755ms`** | `99.8%` Tier-3 (`5.81 ms`) · `25,710` @ 4K | `4,754` (`2K`) / `8,922` (`4K`) |
+| **Live `v1.7.0` Audit & Build Hygiene** | **18/18 PASS** · `0` warns · `0` spills | **18/18 PASS** · `0` warns · `0` spills | **15/15 PASS** · `0` warns · `0` spills | **Bit-Exact `45813`/`54403`** |
 
 ### AMD RDNA 3 Reference Hardware BOM & PCIe 4.0 Topology
 
@@ -258,7 +260,7 @@ In production (`--serve`), HuaTeng exposes **one single default uncensored model
 
 ### 5. Verify Health & Query APIs
 ```bash
-# 1. Health check (returns version "1.6.3", cache/watchdog telemetry & capabilities)
+# 1. Health check (returns version "1.7.0", cache/watchdog telemetry & capabilities)
 curl -s http://127.0.0.1:8080/health | jq .
 
 # 2. List exposed model (single default uncensored model: Hy4.1-flash-INT4)

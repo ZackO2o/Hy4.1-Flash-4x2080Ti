@@ -437,6 +437,25 @@ public:
 
     static constexpr int32_t kMaxOutputTokens = 200000;
 
+    struct SoloHandoffState {
+        bool handed_off = false;
+        int32_t max_handoff_pos = 0;
+        std::vector<int32_t> prompt_ids;
+        std::vector<int32_t> generated;
+        std::vector<int32_t> history;
+        int32_t next_tok = 0;
+        int32_t pos = 0;
+        bool in_thinking = false;
+        int32_t think_toks = 0;
+        int32_t think_budget = 0;
+        size_t phase_tok_start = 0;
+        bool forced_close_think = false;
+        bool thinking_loop_broken = false;
+        std::string stop_tail;
+        size_t max_stop_len = 0;
+        std::chrono::steady_clock::time_point t_dec_start;
+    };
+
     Status generate(const std::string& prompt,
                     const SamplingParams& sp,
                     const AdapterManager& adapters,
@@ -448,7 +467,8 @@ public:
                     bool use_speculative = true,
                     int32_t uncensor_override = -1,
                     const TokenStreamCallback& on_token = nullptr,
-                    GenerateOutcome* out_outcome = nullptr);
+                    GenerateOutcome* out_outcome = nullptr,
+                    SoloHandoffState* solo_handoff_out = nullptr);
 
     // Direct Cold/Warm Batched SM75 Tensor Core Prefill Benchmark (returns tok/s & first predicted token)
     Status benchmark_prefill(int32_t num_tokens, bool test_warm_prefix,
