@@ -54,8 +54,8 @@ inline int32_t compute_think_budget(int32_t max_new_tokens, int32_t max_thinking
     }();
     static const int32_t s_auto_chat = []() {
         const char* e = std::getenv("HUATENG_AUTO_THINK_BUDGET");
-        int32_t v = e ? std::atoi(e) : 4096;
-        return (v >= 128 && v <= 32768) ? v : 4096;
+        int32_t v = e ? std::atoi(e) : 2048;
+        return (v >= 128 && v <= 32768) ? v : 2048;
     }();
     const bool has_tools = (prompt_opt != nullptr) &&
         (prompt_opt->find("<tools:opensource>") != std::string::npos ||

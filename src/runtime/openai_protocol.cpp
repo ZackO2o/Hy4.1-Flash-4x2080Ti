@@ -751,8 +751,11 @@ static const char* const kToolOpenMarkers[] = {
 static const char* const kGenericXmlToolMarkers[] = {
     "<tool_call>",
     "<tool_calls>",
+    "<tool_name>",
     "<function_calls>",
     "<functions.",
+    "<invoke ",
+    "<invoke>",
 };
 
 } // namespace
@@ -773,6 +776,33 @@ size_t find_tool_tag_start(const std::string& s, size_t* out_match_len, bool inc
     scan(kToolOpenMarkers, sizeof(kToolOpenMarkers) / sizeof(kToolOpenMarkers[0]));
     if (include_generic_xml) {
         scan(kGenericXmlToolMarkers, sizeof(kGenericXmlToolMarkers) / sizeof(kGenericXmlToolMarkers[0]));
+        // Pseudo-tool JSON / commentary leak markers (only scanned when stripping non-tool leaks)
+        static const char* const kPseudoLeakMarkers[] = {
+            "[{\"recipient_name\"",
+            "[{\"recipient_name\":",
+            "{\"recipient_name\"",
+            "assistant to=functions.",
+            "to=functions.",
+            "[](/*/commentary",
+        };
+        for (const char* m : kPseudoLeakMarkers) {
+            size_t pos = s.find(m);
+            if (pos != std::string::npos) {
+                // For JSON recipient_name objects, verify "functions." or "parameters" appears nearby (or at buffer tail)
+                // so ordinary prose mentioning recipient_name is never touched.
+                if ((m[0] == '[' && m[1] == '{') || m[0] == '{') {
+                    const size_t tail = s.size() - pos;
+                    const bool confirmed = (s.find("functions.", pos) != std::string::npos) ||
+                                           (s.find("\"parameters\"", pos) != std::string::npos) ||
+                                           (tail <= 64);
+                    if (!confirmed) continue;
+                }
+                if (best == std::string::npos || pos < best) {
+                    best = pos;
+                    best_len = std::strlen(m);
+                }
+            }
+        }
     }
     // Universal scan for ALL drifted `<|调用|>` / `＜｜调用｜＞` / `<|DSML|` / `</|DSML|` / `<dsml:` variants
     for (size_t pos = find_next_open_angle(s, 0); pos != std::string::npos; pos = find_next_open_angle(s, pos + 1)) {
@@ -797,6 +827,22 @@ size_t tool_tag_prefix_holdback_pos(const std::string& s, bool include_generic_x
     const size_t scan_from = (s.size() > kMaxMarkerLen) ? (s.size() - kMaxMarkerLen) : 0;
     for (size_t i = scan_from; i < s.size(); ++i) {
         const unsigned char uc = static_cast<unsigned char>(s[i]);
+        if (include_generic_xml && (uc == '[' || uc == '{' || uc == 't' || uc == 'a')) {
+            const size_t rem = s.size() - i;
+            static const char* const kPseudoPrefixes[] = {
+                "[{\"recipient_name\"",
+                "{\"recipient_name\"",
+                "assistant to=functions.",
+                "to=functions.",
+                "[](/*/commentary",
+            };
+            for (const char* m : kPseudoPrefixes) {
+                const size_t mlen = std::strlen(m);
+                if (rem < mlen && s.compare(i, rem, m, rem) == 0) {
+                    return i;
+                }
+            }
+        }
         if (uc != '<' && uc != 0xEF) continue;
         if (uc == '<') {
             const size_t rem = s.size() - i;
@@ -2383,6 +2429,8 @@ std::string strip_hy41_tool_blocks(const std::string& content_in, bool include_g
     if (include_generic_xml) {
         size_t p = out.find("<functions.");
         if (p != std::string::npos && (cut == std::string::npos || p < cut)) cut = p;
+        size_t pl = find_tool_tag_start(out, nullptr, true);
+        if (pl != std::string::npos && (cut == std::string::npos || pl < cut)) cut = pl;
     }
     if (cut != std::string::npos) out.erase(cut);
     while (!out.empty() && (out.front() == '\n' || out.front() == '\r' || out.front() == ' ')) out.erase(out.begin());
@@ -2690,6 +2738,14 @@ void resolve_thinking_params(const std::string& body,
     int32_t budget = std::max(0, get_i32("max_thinking_tokens"));
     if (budget <= 0) budget = std::max(0, get_i32("thinking_budget"));
     if (budget <= 0) budget = think_obj_budget;
+    const bool has_explicit_budget = (budget > 0);
+    // Ultra-tight output caps (<= 48 tokens, e.g. high + max_tokens=30) cannot fit both CoT and a
+    // final answer; forcing </think> mid-thought causes the model to resume CoT in content and hit length.
+    // Disable auto-thinking unless the caller explicitly passed a thinking budget.
+    if (en && !has_explicit_budget && max_new_tokens > 0 && max_new_tokens <= 48) {
+        en = false;
+        budget = 0;
+    }
     if (budget <= 0 && en) {
         if (effort_num > 0) {
             const int32_t ref_cap = (max_new_tokens > 0) ? std::min(max_new_tokens, 16384) : 4096;

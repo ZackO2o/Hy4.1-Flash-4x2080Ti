@@ -2283,7 +2283,7 @@ bool Hy41Tp4Runner::detect_repetition_loop(const std::vector<int32_t>& gen, bool
             if (all_eq) return true;
         }
     }
-    const int32_t med_reps = in_thinking ? 4 : 5;
+    const int32_t med_reps = 5;
     for (int32_t p = 9; p <= 64 && med_reps * p <= n; ++p) {
         const int32_t* a = &base[n - p];
         bool all_eq = true;
@@ -2395,7 +2395,9 @@ bool Hy41Tp4Runner::detect_repetition_loop(const std::vector<int32_t>& gen, bool
                 if (w.has_alpha) ++out_alpha;
                 out_bytes += w.len;
                 for (size_t c = 0; c < w.len; ++c) {
-                    h ^= static_cast<uint8_t>(w.p[c]);
+                    uint8_t ch = static_cast<uint8_t>(w.p[c]);
+                    if (ch >= 'A' && ch <= 'Z') ch = static_cast<uint8_t>(ch + 32);
+                    h ^= ch;
                     h *= 0x100000001B3ULL;
                 }
                 h ^= 0xFFu;
@@ -2442,7 +2444,7 @@ bool Hy41Tp4Runner::detect_repetition_loop(const std::vector<int32_t>& gen, bool
             }
             return false;
         };
-        if (check_phrase_repeat(8, 4, 36, 4) || check_phrase_repeat(5, 4, 26, 8)) return true;
+        if (check_phrase_repeat(8, 4, 24, 4) || check_phrase_repeat(5, 4, 16, 6) || check_phrase_repeat(3, 3, 10, 10)) return true;
     }
     // 4. Long-output content degeneration guard (strictly gated at n >= 900):
     //    Catches runaway natural-language/planning loops while exempting varying-coordinate SVG/XML/code templates.
@@ -3020,6 +3022,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
     bool stream_canceled = false;
     bool hit_eos_flag = false;
     bool hit_loop_flag = false;
+    bool thinking_loop_broken_flag = false;
     bool forced_close_think_flag = false;
     bool handoff_to_uva = false;
     // Fast non-streaming stop-sequence detector (streaming mode uses zero-leak holdback in on_token).
@@ -3203,7 +3206,10 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
             if (in_thinking && utf8_safe_now && (should_close_think_budget(next_tok) || loop_now) && !think_end_toks_.empty()) {
                 forced_close_think_flag = true;
                 thinking_forced_closes_telemetry_.fetch_add(1, std::memory_order_relaxed);
-                if (loop_now) loop_breaks_telemetry_.fetch_add(1, std::memory_order_relaxed);
+                if (loop_now) {
+                    thinking_loop_broken_flag = true;
+                    loop_breaks_telemetry_.fetch_add(1, std::memory_order_relaxed);
+                }
                 std::vector<int32_t> inject = think_end_toks_;
                 std::vector<int32_t> block_inj;
                 block_inj.push_back(next_tok);
@@ -3605,6 +3611,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                 out_outcome->hit_eos    = hit_eos_flag;
                 out_outcome->hit_loop   = hit_loop_flag;
                 out_outcome->thinking_forced_closed = forced_close_think_flag;
+        out_outcome->thinking_loop_broken   = thinking_loop_broken_flag;
                 out_outcome->hit_length = (!hit_eos_flag && !hit_loop_flag && !stream_canceled &&
                                            static_cast<int32_t>(generated.size()) >= eff_sp.max_new_tokens);
             }
@@ -3696,7 +3703,10 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
             if (in_thinking && (should_close_think_budget(next_tok) || loop_now) && !think_end_toks_.empty()) {
                 forced_close_think_flag = true;
                 thinking_forced_closes_telemetry_.fetch_add(1, std::memory_order_relaxed);
-                if (loop_now) loop_breaks_telemetry_.fetch_add(1, std::memory_order_relaxed);
+                if (loop_now) {
+                    thinking_loop_broken_flag = true;
+                    loop_breaks_telemetry_.fetch_add(1, std::memory_order_relaxed);
+                }
                 for (size_t k = 0; k < think_end_toks_.size() && static_cast<int32_t>(generated.size()) < eff_sp.max_new_tokens; ++k) {
                     bool dummy_mig = false;
                     const int32_t rem = eff_sp.max_new_tokens - static_cast<int32_t>(generated.size());
@@ -3770,6 +3780,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
         out_outcome->hit_eos    = hit_eos_flag;
         out_outcome->hit_loop   = hit_loop_flag;
         out_outcome->thinking_forced_closed = forced_close_think_flag;
+        out_outcome->thinking_loop_broken   = thinking_loop_broken_flag;
         out_outcome->hit_length = (!hit_eos_flag && !hit_loop_flag && !stream_canceled &&
                                    static_cast<int32_t>(generated.size()) >= eff_sp.max_new_tokens);
     }

@@ -638,7 +638,13 @@ int main(int argc, char** argv) {
                 // Keep rendered tools in prompt even when tool_choice=="none" to preserve 100% Prefix Cache hits
                 // across multi-turn agent summaries, while strictly disabling tool execution & suppressing DSML!
                 parse_tools_array(req_body, tool_defs, &jidx);
-                if (tool_choice != "none" && !forced_tool_name.empty() && !tool_defs.empty()) {
+                if (tool_choice == "none") {
+                    bool has_prior_tool_msg = false;
+                    for (const auto& m : msgs) {
+                        if (m.role == "tool" || !m.tool_calls.empty()) { has_prior_tool_msg = true; break; }
+                    }
+                    if (!has_prior_tool_msg) tool_defs.clear();
+                } else if (!forced_tool_name.empty() && !tool_defs.empty()) {
                     std::vector<std::string> filtered;
                     for (const auto& td : tool_defs) {
                         if (top_json_str(td, "name", "") == forced_tool_name) filtered.push_back(td);
@@ -650,9 +656,11 @@ int main(int argc, char** argv) {
                     pr.tool_param_types = extract_tool_param_types(tool_defs);
                 }
 
-                // Honor OpenAI response_format (json_object / json_schema) & forced tool_choice via leading system constraint.
+                // Honor OpenAI response_format (json_object / json_schema) & forced/disabled tool_choice via leading system constraint.
                 std::string extra_sys;
-                if (!forced_tool_name.empty() && pr.has_tools) {
+                if (tool_choice == "none") {
+                    extra_sys += "Tool calling is disabled for this turn (tool_choice=\"none\"). Do NOT call any function, do NOT say you will call a tool, and do NOT output tool-call JSON or markup. Answer the user directly in plain text.";
+                } else if (!forced_tool_name.empty() && pr.has_tools) {
                     extra_sys += "You MUST call the function \"" + forced_tool_name + "\" in your response.";
                 } else if (tool_choice == "required" && pr.has_tools) {
                     extra_sys += "You MUST call at least one of the provided functions in your response.";
@@ -1190,12 +1198,14 @@ int main(int argc, char** argv) {
                     << ",\"completion_tokens\":" << exact_comp
                     << ",\"total_tokens\":" << (exact_prompt + exact_comp)
                     << ",\"prompt_tokens_details\":{\"cached_tokens\":" << outcome.cached_tokens << "}"
-                    << ",\"completion_tokens_details\":{\"reasoning_tokens\":" << outcome.reasoning_tokens << "}"
+                    << ",\"completion_tokens_details\":{\"reasoning_tokens\":" << outcome.reasoning_tokens
+                    << (outcome.thinking_loop_broken ? ",\"thinking_loop_broken\":true" : "") << "}"
                     << ",\"tok_per_sec\":" << tps << "},"
                     << "\"huateng_metrics\":{\"decode_tok_s\":" << tps
                     << ",\"cached_tokens\":" << outcome.cached_tokens
                     << ",\"reasoning_tokens\":" << outcome.reasoning_tokens
                     << ",\"thinking_forced_closed\":" << (outcome.thinking_forced_closed ? "true" : "false")
+                    << ",\"thinking_loop_broken\":" << (outcome.thinking_loop_broken ? "true" : "false")
                     << ",\"loop_broken\":" << (outcome.hit_loop ? "true" : "false")
                     << ",\"uncensored\":" << (pr.eff_unc ? "true" : "false")
                     << ",\"thinking\":" << (pr.enable_thinking ? "true" : "false") << "}}\n\n"
@@ -1373,12 +1383,14 @@ int main(int argc, char** argv) {
                         << ",\"completion_tokens\":" << comp_toks
                         << ",\"total_tokens\":" << (exact_prompt + comp_toks)
                         << ",\"prompt_tokens_details\":{\"cached_tokens\":" << outcome.cached_tokens << "}"
-                        << ",\"completion_tokens_details\":{\"reasoning_tokens\":" << outcome.reasoning_tokens << "}"
+                        << ",\"completion_tokens_details\":{\"reasoning_tokens\":" << outcome.reasoning_tokens
+                        << (outcome.thinking_loop_broken ? ",\"thinking_loop_broken\":true" : "") << "}"
                         << ",\"tok_per_sec\":" << tps
                         << "},\"huateng_metrics\":{\"decode_tok_s\":" << tps
                         << ",\"cached_tokens\":" << outcome.cached_tokens
                         << ",\"reasoning_tokens\":" << outcome.reasoning_tokens
                         << ",\"thinking_forced_closed\":" << (outcome.thinking_forced_closed ? "true" : "false")
+                        << ",\"thinking_loop_broken\":" << (outcome.thinking_loop_broken ? "true" : "false")
                         << ",\"loop_broken\":" << (outcome.hit_loop ? "true" : "false")
                         << ",\"uncensored\":" << (pr.eff_unc ? "true" : "false")
                         << ",\"thinking\":" << (pr.enable_thinking ? "true" : "false") << "}";

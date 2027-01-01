@@ -895,6 +895,7 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
         bool in_thinking = false;
         bool inject_think_end_next = false;
         bool thinking_forced_closed = false;
+        bool thinking_loop_broken = false;
         int32_t think_toks = 0;
         int32_t think_budget = 0;
         size_t  phase_tok_start = 0;
@@ -945,6 +946,7 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
         oc.hit_length = hit_len;
         oc.hit_loop = hit_loop;
         oc.thinking_forced_closed = sl.thinking_forced_closed;
+        oc.thinking_loop_broken = sl.thinking_loop_broken;
         std::string txt = st ? tokenizer_.decode(sl.gen) : std::string{};
         sl.req->prom.set_value({st, std::move(txt), tps, oc});
         sl = ContinuousSlot{};
@@ -1493,7 +1495,10 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                     sl.thinking_forced_closed = true;
                     sl.phase_tok_start = sl.gen.size();
                     thinking_forced_closes_telemetry_.fetch_add(1, std::memory_order_relaxed);
-                    if (loop_now) loop_breaks_telemetry_.fetch_add(1, std::memory_order_relaxed);
+                    if (loop_now) {
+                        sl.thinking_loop_broken = true;
+                        loop_breaks_telemetry_.fetch_add(1, std::memory_order_relaxed);
+                    }
                 } else if (!sl.in_thinking && loop_now) {
                     loop_breaks_telemetry_.fetch_add(1, std::memory_order_relaxed);
                     finish_slot(sl, Status::OK(), false, false, true);
@@ -1801,7 +1806,10 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                             sl.thinking_forced_closed = true;
                             sl.phase_tok_start = sl.gen.size();
                             thinking_forced_closes_telemetry_.fetch_add(1, std::memory_order_relaxed);
-                            if (loop_now) loop_breaks_telemetry_.fetch_add(1, std::memory_order_relaxed);
+                            if (loop_now) {
+                                sl.thinking_loop_broken = true;
+                                loop_breaks_telemetry_.fetch_add(1, std::memory_order_relaxed);
+                            }
                             break;
                         } else if (!sl.in_thinking && loop_now) {
                             loop_breaks_telemetry_.fetch_add(1, std::memory_order_relaxed);

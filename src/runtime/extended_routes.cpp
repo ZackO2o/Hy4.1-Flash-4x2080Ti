@@ -327,6 +327,12 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
                     std::string tc_type = top_json_str(tc_obj, "type", "auto");
                     if (tc_type == "none") {
                         anthropic_tools_disabled = true;
+                        bool has_prior_tool_msg = false;
+                        for (const auto& m : msgs) {
+                            if (m.role == "tool" || !m.tool_calls.empty()) { has_prior_tool_msg = true; break; }
+                        }
+                        if (!has_prior_tool_msg) tool_defs.clear();
+                        msgs.insert(msgs.begin(), {"system", "Tool calling is disabled for this turn (tool_choice=\"none\"). Do NOT call any function, do NOT say you will call a tool, and do NOT output tool-call JSON or markup. Answer the user directly in plain text.", "", "", {}});
                     } else if (tc_type == "any" && !tool_defs.empty()) {
                         msgs.insert(msgs.begin(), {"system", "You MUST call at least one of the provided functions in your response.", "", "", {}});
                     } else if (tc_type == "tool" && !tool_defs.empty()) {

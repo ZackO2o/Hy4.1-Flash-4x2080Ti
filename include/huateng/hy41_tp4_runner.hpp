@@ -432,6 +432,7 @@ public:
         bool hit_length = false;
         bool hit_loop = false;
         bool thinking_forced_closed = false;
+        bool thinking_loop_broken = false;
     };
 
     static constexpr int32_t kMaxOutputTokens = 200000;
