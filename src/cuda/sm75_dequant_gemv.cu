@@ -98,7 +98,7 @@ __global__ void __launch_bounds__(128) sm75_tp4_moe_gate_up_swiglu_kernel(
     const int32_t j = lane & 15;
 
     float g_acc = 0.0f, u_acc = 0.0f;
-    #pragma unroll
+    #pragma unroll 4
     for (int32_t g = half_warp; g < num_groups; g += 2) {
         const uint32_t pg = __ldcs(&W_gate[w_off + (g << 4) + j]);
         const uint32_t pu = __ldcs(&W_up[w_off + (g << 4) + j]);

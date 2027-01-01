@@ -7564,111 +7564,8 @@ void launch_local_gumbel_argmax_batched_indirect(
 }
 
 // =============================================================================
-// Indirect Device-Arg Kernels for Static CUDA Graph Capture of DFly2.1 LC & Root Top-4!
+// Indirect Device-Arg Kernels for Static CUDA Graph Capture of DFly2.1 LC & Root Top-16!
 // =============================================================================
-__global__ void __launch_bounds__(256) dfly_lc_concat_indirect_kernel(
-    const half* __restrict__ embed_table,
-    const int32_t* __restrict__ d_prev_tok,
-    const int32_t* __restrict__ d_lc_slot,
-    const float* __restrict__ dfly_h_MD,
-    const half*  __restrict__ dfly_normed_MD,
-    const float* __restrict__ embed_norm_w,
-    const float* __restrict__ hidden_norm_w,
-    half* __restrict__ out_concat_6144,
-    int32_t D, float rms_eps, bool swap_eh, bool use_normed_h) {
-    __shared__ float s_red[32];
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    const int32_t prev_tok = *d_prev_tok;
-    const int32_t slot     = *d_lc_slot;
-    const half*  e_row = embed_table + static_cast<size_t>(prev_tok) * D;
-    const float* h_row = dfly_h_MD + static_cast<size_t>(slot) * D;
-    const half*  n_row = dfly_normed_MD + static_cast<size_t>(slot) * D;
-
-    float esq = 0.0f, hsq = 0.0f;
-    for (int d = tid; d < D; d += blockDim.x) {
-        float ev = __half2float(e_row[d]);
-        float hv = use_normed_h ? __half2float(n_row[d]) : h_row[d];
-        esq = fmaf(ev, ev, esq);
-        hsq = fmaf(hv, hv, hsq);
-    }
-    esq = warp_sum_f(esq); hsq = warp_sum_f(hsq);
-    if (lane == 0) { s_red[warp] = esq; s_red[16 + warp] = hsq; }
-    __syncthreads();
-    if (warp == 0) {
-        float te = (lane < 8) ? s_red[lane] : 0.0f;
-        float th = (lane < 8) ? s_red[16 + lane] : 0.0f;
-        te = warp_sum_f(te); th = warp_sum_f(th);
-        if (lane == 0) {
-            s_red[0] = rsqrtf(te / static_cast<float>(D) + rms_eps);
-            s_red[1] = rsqrtf(th / static_cast<float>(D) + rms_eps);
-        }
-    }
-    __syncthreads();
-    const float inv_e = s_red[0], inv_h = s_red[1];
-    for (int d = tid; d < D; d += blockDim.x) {
-        float hv = use_normed_h ? __half2float(n_row[d]) : h_row[d];
-        half en = __float2half(__half2float(e_row[d]) * inv_e * embed_norm_w[d]);
-        half hn = __float2half(hv * inv_h * hidden_norm_w[d]);
-        if (!swap_eh) { out_concat_6144[d] = en; out_concat_6144[D + d] = hn; }
-        else          { out_concat_6144[d] = hn; out_concat_6144[D + d] = en; }
-    }
-}
-
-__global__ void __launch_bounds__(256) dfly_lc_concat_pair_indirect_kernel(
-    const half* __restrict__ embed_table,
-    const int32_t* __restrict__ d_prev_tok0,
-    const int32_t* __restrict__ d_prev_tok1,
-    const int32_t* __restrict__ d_lc_slot,
-    const float* __restrict__ dfly_h_MD,
-    const half*  __restrict__ dfly_normed_MD,
-    const float* __restrict__ embed_norm_w,
-    const float* __restrict__ hidden_norm_w,
-    half* __restrict__ out_concat_2x6144,
-    int32_t D, float rms_eps, bool swap_eh, bool use_normed_h) {
-    __shared__ float s_red[32];
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    const int b = blockIdx.x;
-    const int32_t tok  = (b == 0) ? (*d_prev_tok0) : (*d_prev_tok1);
-    const int32_t slot = *d_lc_slot;
-    const half*  e_row = embed_table + static_cast<size_t>(tok) * D;
-    const float* h_row = dfly_h_MD + static_cast<size_t>(slot) * D;
-    const half*  n_row = dfly_normed_MD + static_cast<size_t>(slot) * D;
-    half* dst = out_concat_2x6144 + static_cast<size_t>(b) * (2 * D);
-
-    float esq = 0.0f, hsq = 0.0f;
-    for (int d = tid; d < D; d += blockDim.x) {
-        float ev = __half2float(e_row[d]);
-        float hv = use_normed_h ? __half2float(n_row[d]) : h_row[d];
-        esq = fmaf(ev, ev, esq);
-        hsq = fmaf(hv, hv, hsq);
-    }
-    esq = warp_sum_f(esq); hsq = warp_sum_f(hsq);
-    if (lane == 0) { s_red[warp] = esq; s_red[16 + warp] = hsq; }
-    __syncthreads();
-    if (warp == 0) {
-        float te = (lane < 8) ? s_red[lane] : 0.0f;
-        float th = (lane < 8) ? s_red[16 + lane] : 0.0f;
-        te = warp_sum_f(te); th = warp_sum_f(th);
-        if (lane == 0) {
-            s_red[0] = rsqrtf(te / static_cast<float>(D) + rms_eps);
-            s_red[1] = rsqrtf(th / static_cast<float>(D) + rms_eps);
-        }
-    }
-    __syncthreads();
-    const float inv_e = s_red[0], inv_h = s_red[1];
-    for (int d = tid; d < D; d += blockDim.x) {
-        float hv = use_normed_h ? __half2float(n_row[d]) : h_row[d];
-        half en = __float2half(__half2float(e_row[d]) * inv_e * embed_norm_w[d]);
-        half hn = __float2half(hv * inv_h * hidden_norm_w[d]);
-        if (!swap_eh) { dst[d] = en; dst[D + d] = hn; }
-        else          { dst[d] = hn; dst[D + d] = en; }
-    }
-}
-
 __global__ void __launch_bounds__(256) dfly_confidence_head_indirect_kernel(
     const float* __restrict__ dfly_h_MD,
     const half*  __restrict__ dfly_normed_MD,
@@ -7784,26 +7681,6 @@ __global__ void __launch_bounds__(256) local_topk4_indirect_kernel(
         out_idx16 + static_cast<size_t>(row) * 16,
         out_sum_exp ? (out_sum_exp + row) : nullptr,
         d_hot_id_map);
-}
-
-void launch_dfly_lc_concat_indirect(
-    const half* embed_table, const int32_t* d_prev_tok, const int32_t* d_lc_slot,
-    const float* dfly_h_MD, const half* dfly_normed_MD,
-    const float* embed_norm_w, const float* hidden_norm_w,
-    half* out_concat_6144, int32_t D, float rms_eps, bool swap_eh, bool use_normed_h, cudaStream_t stream) {
-    dfly_lc_concat_indirect_kernel<<<1, 256, 0, stream>>>(
-        embed_table, d_prev_tok, d_lc_slot, dfly_h_MD, dfly_normed_MD,
-        embed_norm_w, hidden_norm_w, out_concat_6144, D, rms_eps, swap_eh, use_normed_h);
-}
-
-void launch_dfly_lc_concat_pair_indirect(
-    const half* embed_table, const int32_t* d_prev_tok0, const int32_t* d_prev_tok1, const int32_t* d_lc_slot,
-    const float* dfly_h_MD, const half* dfly_normed_MD,
-    const float* embed_norm_w, const float* hidden_norm_w,
-    half* out_concat_2x6144, int32_t D, float rms_eps, bool swap_eh, bool use_normed_h, cudaStream_t stream) {
-    dfly_lc_concat_pair_indirect_kernel<<<2, 256, 0, stream>>>(
-        embed_table, d_prev_tok0, d_prev_tok1, d_lc_slot, dfly_h_MD, dfly_normed_MD,
-        embed_norm_w, hidden_norm_w, out_concat_2x6144, D, rms_eps, swap_eh, use_normed_h);
 }
 
 // =============================================================================

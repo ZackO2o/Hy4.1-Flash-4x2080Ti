@@ -6,18 +6,18 @@
   <a href="./README.ja.md"><b>日本語</b></a>
 </p>
 
-<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.5.2 — 4× RTX 2080 Ti 22GB による Hy4.1-Flash 推論エンジン" width="100%"/>
+<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.6.0 — 4× RTX 2080 Ti 22GB ＋ 4× RX 7900 XTX 24GB による Hy4.1-Flash 推論エンジン" width="100%"/>
 
 <br/><br/>
 
-# HuaTeng (`v1.5.2`)
+# HuaTeng (`v1.6.0`)
 
-### **4× RTX 2080 Ti 22GB ＋ 2/3/4× RX 7900 XTX 統一エンジン：246.2 コード生成 · 305.0 リファクタ · 104.0 `T=0.7` / 129.4 `T=0` 散文 · 505.1 C=16 · 5,157–5,614 Prefill · 79 ms キャッシュ · 15/15 品質ゲート完全合格！**
+### **4× RTX 2080 Ti 22GB ＋ 2/3/4× RX 7900 XTX 統一エンジン：24K/64K Tier-1 VRAM 拡張 · Global Nucleus `TVD=0` · 460.1 / 433.1 C=16 · 4,963 (7900 XTX) / 5,614 (2080 Ti) Prefill · 両環境 1M 実測合格 · 0 警告 0 スピル · 18/18 品質ゲート完全合格！**
 
-*`Tencent-Hunyuan/Hy4.1-flash-INT4` 専用にゼロから完全独自設計されたネイティブ C++20 / CUDA SM75 推論エンジン。Python 不要・PyTorch 不要・レジスタスピル 0・数学的ロスレス（TVD = 0）。*
+*`Tencent-Hunyuan/Hy4.1-flash-INT4` 専用にゼロから完全独自設計されたネイティブ C++20 / CUDA SM75 / AMD ROCm RDNA 3 HIP 推論エンジン。Python 不要・PyTorch 不要・レジスタスピル 0・数学的ロスレス（TVD = 0）。*
 
 <p>
-  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.5.2"><img src="https://img.shields.io/badge/リリース-v1.5.2-00e5ff?style=for-the-badge" alt="Release v1.5.2"/></a>
+  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.6.0"><img src="https://img.shields.io/badge/リリース-v1.6.0-00e5ff?style=for-the-badge" alt="Release v1.6.0"/></a>
   <img src="https://img.shields.io/badge/NVIDIA_CUDA-4x_RTX_2080_Ti_SM75-10d994?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA SM75"/>
   <a href="#amd-radeon-rx-7900-xtx-rdna-3-gfx1100-エディション"><img src="https://img.shields.io/badge/AMD_ROCm_7.1-2%2F3%2F4x_RX_7900_XTX_gfx1100-ff3b5c?style=for-the-badge&logo=amd&logoColor=white" alt="AMD ROCm RDNA 3"/></a>
   <img src="https://img.shields.io/badge/カーネル監査-0_Spills_|_0_警告-3898ff?style=for-the-badge" alt="0 Spills"/>
@@ -31,7 +31,11 @@
 
 ## HuaTeng が挑む限界
 
-「2018 年の Turing 世代 GPU では、**100万トークン文脈**・**マルチモーダル視覚**・**長文脈エージェント**を備えた次世代 63.5B MoE モデルは実用に耐えない」——そんな常識を **HuaTeng `v1.5.2`** が実測値で覆します。
+「2018 年の Turing 世代 GPU では、**100万トークン文脈**・**マルチモーダル視覚**・**長文脈エージェント**を備えた次世代 63.5B MoE モデルは実用に耐えない」——そんな常識を **HuaTeng `v1.6.0`** が実測値で覆します。
+
+> **`v1.6.0` ハイライト（4× RTX 2080 Ti ＋ 4× RX 7900 XTX 両実機計測、`BUILD_RC=0`・`WARNINGS=0`・`0` スピル）：**
+> - **Tier-1 VRAM KV 拡張＆HBM ネイティブ 1-Pass 長文 Prefill**：`4× RX 7900 XTX` は **`64K`（`--max-seq 65536`、`8×` 拡張）**、`4× RTX 2080 Ti` は **`24K`（`--max-seq 24576`、`3×` 拡張）**へ拡大。動的バッチ VRAM/128K UVA ストライドと 1-Pass VRAM DSA により、7900 XTX で **28.6K 針 `4,963 tok/s`**・**115.6K 針 `4,845 tok/s`**・**C=16 `433.1 tok/s`**・**960,072 トークン（1M）コールド Prefill（`502.2s`、`0` 障害）**を達成。
+> - **Global Nucleus Coupled Gumbel-Max (`TVD=0`) ＆品質ゲート完全硬化**：`4×16` Raw Logits ＋厳密 Target Top-K/Top-P ＋ FP64 SplitMix64 検証、`high+mt30` 自動思考オフ・`tool_choice="none"`・DSML/擬似ツール除去・`thinking_loop_broken` テレメトリ・旧式未使用カーネル削除（`-138` LOC）を実施し、**両環境 18/18 生産ゲート合格・全 44 ファイル 0 警告 0 スピル**を達成。
 
 **100% オリジナルの C++20 と手書き SM75 PTX CUDA カーネル**のみで構成された本エンジンは、22GB 改造 **RTX 2080 Ti × 4 枚**（計 `88 GiB VRAM` + `247 GiB ECC DDR4` + NVLink ペア接続）のハードウェア性能を限界まで引き出し、**`Tencent-Hunyuan/Hy4.1-flash-INT4`**（63.5B 全パラメータ + **118.2 GiB 4層 DDR4 Engram** + **27層 AnyRes-ViT + 3D M-RoPE** + **1,048,576 コンテキスト**）を**精度劣化ゼロ（TVD = 0）**・**全 120K 語彙 DFly2.1 ＋ 30層 H2 SWA Split-K**・**コールドリファクタリング `305.0 tok/s`**・**109K エージェント 4K システム固定＆ループ遮断**で稼働させます。
 
@@ -121,11 +125,11 @@
 
 | ベンチマーク項目 | NVIDIA `4× RTX 2080 Ti 22GB` (CUDA · 512/512 VRAM) | AMD `4× RX 7900 XTX 24GB` (ROCm · **512/512 100% VRAM** · RS+AG P2P) | AMD `3× RX 7900 XTX 24GB` (ROCm · 437.2/512 Elastic LRU) | AMD `2× RX 7900 XTX 24GB` (ROCm · 272/512 Elastic LRU) |
 | :--- | :---: | :---: | :---: | :---: |
-| **VRAM / MoE 階層** | `88 GiB` · `512/512` VRAM | **`96 GiB` · `512/512` 100% VRAM (`2.5G` 空き/GPU)** | `72 GiB` · `437.2/512` VRAM (85.4%) | `48 GiB` · `272/512` VRAM (53.1%) |
-| **散文 / コード生成 (`T=0.7` / `T=0`)** | **`104.0` T=0.7 · `246.2` Code** | **`86.1` T=0.7 · `114.9` LRU / `194.9` Py** | `70.0` T=0.7 · `95.7` HTTP / `141` LRU | `54.3` ZH · `56.2` Code |
-| **連続バッチ `C=4 / C=8 / C=16`** | **`238.6` / `376.6` / `505.1 tok/s`** | **`197.5` / `333.5` / `416.3 tok/s`** (`+39%`!) | `172.6–188.8` (`C=4`) / `266.9` (`C=8`) | `81.9` (`C=4`) / `103.3` (`C=8`) |
-| **Cold Needles `26K–154K`** | **`5,060–5,157`** (`3/3`) · `5,614` @ 81K | **`4,574–4,850 tok/s`** (**`4/4` 154K 達成!**) | `3,477–3,626` (`3/3`) · `3,929` @ 4K | `1,334` (`2K`) / `1,825` (`4K`) |
-| **Warm Prefix / 監査** | **`99.7%` (`79 ms`)** · **15/15 PASS** | **`99.8%` (`30.2 ms` PF / `84 ms` E2E)** · **全 PASS** | `99.8%` (`5.81 ms`) · **15/15 PASS** | **TP2==TP3 完全一致** |
+| **VRAM / Tier-1 KV** | `88 GiB` · `512/512` · **`24K` KV** | **`96 GiB` · `512/512` · `64K` KV (`1.73G` 空き/GPU)** | `72 GiB` · `437.2/512` VRAM (85.4%) | `48 GiB` · `272/512` VRAM (53.1%) |
+| **散文 / コード (`T=0.7` / `T=0`)** | **`90.3–104.0` T=0.7 · `152.3` Py / `246.2` 8K** | **`82.3` EN · `79.4` CN · `149.3` Py / `115.7` LRU** | `70.0` T=0.7 · `95.7` HTTP / `141` LRU | `54.3` ZH · `56.2` Code |
+| **連続バッチ `C=4 / C=8 / C=16`** | **`218.7` / `320.5` / `460.1–505.1 tok/s`** | **`157.2–197.5` / `275.6–333.5` / `433.1 tok/s`** | `172.6–188.8` (`C=4`) / `266.9` (`C=8`) | `81.9` (`C=4`) / `103.3` (`C=8`) |
+| **Cold Needles `28.6K–154K` / `1M`** | **`4,323–5,614`** (`100%`) · **`1M` 3/3** | **`4,963` (28.6K) / `4,845` (115.6K)** · **`1M` 合格!** | `3,477–3,626` (`3/3`) · `3,929` @ 4K | `1,334` (`2K`) / `1,825` (`4K`) |
+| **Tier-3 21K / 監査** | **`47,694 tok/s`** · **18/18 PASS** | **`32,188 tok/s`** · **18/18 PASS** | `99.8%` (`5.81 ms`) · **15/15 PASS** | **TP2==TP3 完全一致** |
 
 <div align="center">
   <img src="./docs/images/amd_rdna3_architecture.png" alt="HuaTeng AMD RDNA 3 ハードウェアトポロジ＆2/3/4 GPU レシピ" width="100%"/>
@@ -163,7 +167,7 @@ sudo ./scripts/hw_tune.sh
 HUATENG_UNCENSOR_PATH=/data/adapters/hy41_uncensor_r2_magnus.safetensors \
   ./scripts/start_huateng.sh /data/models/Hy4.1-flash-INT4 8080 1048576
 
-# 3. 稼働確認 (version: "1.5.2")
+# 3. 稼働確認 (version: "1.6.0")
 curl -s http://127.0.0.1:8080/health | jq .
 ```
 

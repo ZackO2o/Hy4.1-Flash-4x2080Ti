@@ -486,12 +486,12 @@ Status Hy41Runner::load_model(const std::string& model_dir,
     }
 
     // 4. Launch NUMA-pinned AVX-512 Cold-Expert Mailbox Worker Pools (9 cores per GPU, 18 cores per Socket!)
-    const size_t mat_w_bytes = static_cast<size_t>(1536) * 192 * 4;
-    const size_t mat_s_bytes = static_cast<size_t>(1536) * 12 * 2;
+    constexpr size_t mat_w_bytes = static_cast<size_t>(1536) * 192 * 4;
+    constexpr size_t mat_s_bytes = static_cast<size_t>(1536) * 12 * 2;
     for (int g = 0; g < num_gpus_; ++g) {
         cpu_pools_[g] = std::make_unique<cpu_ops::NumaWorkerPool>();
         cpu_pools_[g]->start(gpu_numa_[g], 9, mailboxes_[g],
-            [this, mat_w_bytes, mat_s_bytes](int32_t lid, int32_t eid, const float* xin,
+            [this](int32_t lid, int32_t eid, const float* xin,
                                              float* yout, float rw, int32_t tid, int32_t nthreads) {
                 const uint8_t* base = static_cast<const uint8_t*>(cold_experts_ram_[lid][eid]);
                 if (!base) return;

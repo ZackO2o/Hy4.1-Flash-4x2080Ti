@@ -338,19 +338,6 @@ void launch_dfly_kv_norm_mrope_tail_indirect(
     const int32_t* d_start_pos, float rope_theta, float rms_eps, cudaStream_t stream,
     const int32_t* d_rope_delta = nullptr);
 
-// Indirect Device-Arg Static CUDA Graph Launchers for Zero-Host-Overhead DFly2.1 LC & Top-4!
-void launch_dfly_lc_concat_indirect(
-    const half* embed_table, const int32_t* d_prev_tok, const int32_t* d_lc_slot,
-    const float* dfly_h_MD, const half* dfly_normed_MD,
-    const float* embed_norm_w, const float* hidden_norm_w,
-    half* out_concat_6144, int32_t D, float rms_eps, bool swap_eh, bool use_normed_h, cudaStream_t stream);
-
-void launch_dfly_lc_concat_pair_indirect(
-    const half* embed_table, const int32_t* d_prev_tok0, const int32_t* d_prev_tok1, const int32_t* d_lc_slot,
-    const float* dfly_h_MD, const half* dfly_normed_MD,
-    const float* embed_norm_w, const float* hidden_norm_w,
-    half* out_concat_2x6144, int32_t D, float rms_eps, bool swap_eh, bool use_normed_h, cudaStream_t stream);
-
 // Algebraic Half-Split DFly2.1 LC-Head:
 //   1. Precompute hidden half W_gate_h*norm(h[1..M-1]) & W_up_h*norm(h[1..M-1]) ONCE in Stage 1 (0 extra weight VRAM!)
 //   2. Sequential LC steps only normalize embed(prev_tok) & read embed half (K: 6144 -> 3072, -50% LC bandwidth!)
