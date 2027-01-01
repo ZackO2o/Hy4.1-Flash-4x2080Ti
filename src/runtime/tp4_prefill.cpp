@@ -716,7 +716,37 @@ int32_t Hy41Tp4Runner::prefill_tokens_batched(const std::vector<int32_t>& tokens
                         const int32_t stage_cap_toks = static_cast<int32_t>(total_stage_bytes / (576ULL * sizeof(half)));
                         const int32_t dense_stage_cap = std::min(stage_cap_toks, 8192);
                         const int32_t kv_end_tok = chunk_pos + M;
-                        if (uva_dsa && !is_swa && kv.kv_latent_uva_host != nullptr && kv_end_tok <= kv_cap) {
+                        const bool vram_dsa = (!uva_dsa && !is_swa && !is_multi_slot_mode &&
+                                               kv_end_tok > dense_stage_cap && kv_end_tok <= kv_cap &&
+                                               need_dsa_idx && kv.indexer_k_vram != nullptr && kv.kv_latent_vram != nullptr &&
+                                               total_stage_bytes > (24ULL * 1024 * 1024));
+                        if (vram_dsa) {
+                            // HBM-Native 1-Pass VRAM DSA Gather for 8K..64K Tier-1 VRAM Prefill:
+                            // Reads local HBM kv.indexer_k_vram & kv.kv_latent_vram (0 PCIe, 0 Hot-VRAM eviction!)
+                            // and keeps 100% Single-Shot Expanded FA2 with zero slow absorbed fallback!
+                            uint8_t* stage_u8 = reinterpret_cast<uint8_t*>(pf.mlp_gate);
+                            half* stage_vram = reinterpret_cast<half*>(pf.mlp_gate);
+                            float*   d_tmp_scores = reinterpret_cast<float*>(stage_u8 + total_stage_bytes - 2097152);
+                            int32_t* d_sel_toks   = reinterpret_cast<int32_t*>(stage_u8 + total_stage_bytes - 131072);
+                            half*    d_qa_probe   = reinterpret_cast<half*>(stage_u8 + total_stage_bytes - 4096);
+                            const int32_t target_hist = (chunk_pos >= 8192 && M <= 256) ? 2560
+                                                      : ((chunk_pos >= 4096) ? 2560 : 4096);
+                            const int32_t hist_budget = std::min(
+                                chunk_pos,
+                                std::min<int32_t>(target_hist, std::max<int32_t>(2048, (8192 - M) - ((chunk_pos & 3) ? 4 : 0))));
+                            int32_t dsa_mid_toks = 0;
+                            const int32_t s_hist = cuda_ops::launch_dsa_prefill_gather_kv(
+                                w.dsa_idx, pf.normed_MD, pf.q_a_fp32, w.q_a_layernorm,
+                                static_cast<const half*>(kv.indexer_k_vram),
+                                static_cast<const half*>(kv.kv_latent_vram),
+                                d_dsa_idx_scratch_[r], stage_vram, d_sel_toks, d_qa_probe, d_tmp_scores,
+                                M, chunk_pos, kv.max_tokens / 4, hist_budget, cfg_.rms_norm_eps, stream,
+                                nullptr, &dsa_mid_toks, nullptr, nullptr, 0, nullptr, 16, false);
+                            attn_kv_ptr = stage_vram;
+                            attn_start_pos = s_hist;
+                            attn_kv_cap = s_hist + M;
+                            attn_lin_base = 0;
+                        } else if (uva_dsa && !is_swa && kv.kv_latent_uva_host != nullptr && kv_end_tok <= kv_cap) {
                             if (kv_end_tok <= dense_stage_cap || !need_dsa_idx || kv.indexer_k_uva_dev == nullptr ||
                                 total_stage_bytes <= (24ULL * 1024 * 1024)) {
                                 if (kv_end_tok <= stage_cap_toks) {

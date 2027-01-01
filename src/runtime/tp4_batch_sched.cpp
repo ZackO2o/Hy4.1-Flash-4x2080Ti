@@ -1061,18 +1061,22 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                     }
                 }
 
+                const int32_t kv_slot_cap_pre = kv_caches_[0] ? std::clamp<int32_t>(kv_caches_[0]->layer(0).max_slots, 4, 16) : 16;
+                const int32_t uva_total_pre = kv_caches_[0] ? std::max<int32_t>(kv_caches_[0]->max_uva_seq_len(), kInitUvaSeqLen) : kInitUvaSeqLen;
+                const int32_t std_uva_pre = std::max<int32_t>(kBatchUvaStride, uva_total_pre / std::max<int32_t>(1, kv_slot_cap_pre));
+                const int32_t long_uva_pre = std::max<int32_t>(kMaxBatchUvaStride, uva_total_pre / std::min<int32_t>(8, kv_slot_cap_pre));
                 if (!live_donor_leader && burst_sz >= 2 && burst_sz <= 8) {
                     for (size_t i = 0; i < burst_sz; ++i) {
                         const auto& r = *pending_reqs_[i];
                         if (!r.force_solo && r.sel.empty() &&
-                            r.prompt.size() > 14000 &&
-                            r.prompt.size() <= static_cast<size_t>(kMaxBatchUvaStride) * 6) {
+                            r.prompt.size() > static_cast<size_t>(std_uva_pre) * 3 &&
+                            r.prompt.size() <= static_cast<size_t>(long_uva_pre) * 6) {
                             want_8k_uva = true;
                             break;
                         }
                     }
                 }
-                const int32_t cand_uva_cap = want_8k_uva ? kMaxBatchUvaStride : kBatchUvaStride;
+                const int32_t cand_uva_cap = want_8k_uva ? long_uva_pre : std_uva_pre;
                 if (live_donor_leader || burst_sz == 1 || !is_batch_eligible(*pending_reqs_.front(), cand_uva_cap)) {
                     solo_req = pending_reqs_.front();
                     pending_reqs_.erase(pending_reqs_.begin());
@@ -1091,23 +1095,28 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                 active_slots_telemetry_.store(0);
                 continue;
             }
-            // Fresh burst with 0 active slots: select optimal collision-free VRAM + UVA FTL partition!
+            // Fresh burst with 0 active slots: select optimal collision-free VRAM + UVA FTL partition
+            // dynamically sized to full Tier-1 VRAM (--max-seq) and startup 128K Tier-2 UVA pool!
             const int32_t kv_slot_cap = kv_caches_[0] ? std::clamp<int32_t>(kv_caches_[0]->layer(0).max_slots, 4, 16) : 16;
+            const int32_t vram_total  = kv_caches_[0] ? kv_caches_[0]->max_vram_seq_len() : 8192;
+            const int32_t uva_total   = kv_caches_[0] ? std::max<int32_t>(kv_caches_[0]->max_uva_seq_len(), kInitUvaSeqLen) : kInitUvaSeqLen;
             if (want_8k_uva || kv_slot_cap <= 8) {
-                cur_vram_stride = kBatchVramStride;  // 1024
                 max_vram_slots  = std::min<int32_t>(8, kv_slot_cap);
-                cur_uva_stride  = want_8k_uva ? kMaxBatchUvaStride : kBatchUvaStride;
-                max_batch_slots = kv_slot_cap;
+                cur_vram_stride = std::max<int32_t>(kBatchVramStride, vram_total / max_vram_slots);
+                cur_uva_stride  = want_8k_uva
+                    ? std::max<int32_t>(kMaxBatchUvaStride, uva_total / max_vram_slots)
+                    : std::max<int32_t>(kBatchUvaStride, uva_total / kv_slot_cap);
+                max_batch_slots = std::min<int32_t>(kv_slot_cap, std::max<int32_t>(1, uva_total / cur_uva_stride));
             } else if (burst_sz > 8) {
-                cur_vram_stride = 512;
                 max_vram_slots  = kv_slot_cap;
-                cur_uva_stride  = kBatchUvaStride;   // 4096 (16 * 4096 = 64K UVA)
-                max_batch_slots = kv_slot_cap;
+                cur_vram_stride = std::max<int32_t>(512, vram_total / max_vram_slots);
+                cur_uva_stride  = std::max<int32_t>(kBatchUvaStride, uva_total / max_vram_slots);
+                max_batch_slots = std::min<int32_t>(kv_slot_cap, std::max<int32_t>(1, uva_total / cur_uva_stride));
             } else {
-                cur_vram_stride = kBatchVramStride;  // 1024
                 max_vram_slots  = 8;
-                cur_uva_stride  = kBatchUvaStride;   // 4096
-                max_batch_slots = kv_slot_cap;
+                cur_vram_stride = std::max<int32_t>(kBatchVramStride, vram_total / max_vram_slots);
+                cur_uva_stride  = std::max<int32_t>(kBatchUvaStride, uva_total / kv_slot_cap);
+                max_batch_slots = std::min<int32_t>(kv_slot_cap, std::max<int32_t>(1, uva_total / cur_uva_stride));
             }
         }
 
@@ -1509,10 +1518,14 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                     finish_slot(sl, Status::OK(), false, true, false);
                     continue;
                 }
-                // Seamless live VRAM -> UVA migration (4-slot margin for K<=3 batch spec!)
-                if (!sl.in_uva && sl.cur_pos + 4 >= cur_vram_stride) {
+                // Seamless live VRAM -> UVA migration (4-slot margin for K<=3 batch spec; skip if UVA stride <= VRAM stride!)
+                if (!sl.in_uva && cur_uva_stride > cur_vram_stride && sl.cur_pos + 4 >= cur_vram_stride) {
                     migrate_slot_vram_to_uva(sl.slot_id, sl.cur_pos, cur_vram_stride, cur_uva_stride);
                     sl.in_uva = true;
+                }
+                if (sl.cur_pos + 4 >= (sl.in_uva ? cur_uva_stride : cur_vram_stride)) {
+                    finish_slot(sl, Status::OK(), false, true, false);
+                    continue;
                 }
                 active_slots[active_B] = s;
                 toks_in[active_B]      = sl.cur_tok;

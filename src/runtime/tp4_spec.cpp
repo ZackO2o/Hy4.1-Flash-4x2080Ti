@@ -2805,7 +2805,9 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
         //   Finds the exact `<｜hy_start:opensource｜>` (120000) turn header after >= 512 tokens so the
         //   shared System+Tools block is snapshotted in Tier-3 DDR4 once and reused by ALL subsequent users!
         int32_t split_at = 0;
-        if (matched_prefix == 0 && !use_uva_kv_ && ids.size() >= 768 && ids.size() <= 7680) {
+        const int32_t split_hi = std::max<int32_t>(7680, vram_max_seq - 512);
+        if (matched_prefix == 0 && !use_uva_kv_ && ids.size() >= 768 &&
+            static_cast<int32_t>(ids.size()) <= split_hi) {
             constexpr int32_t kHyStartTok = 120000; // <｜hy_start:opensource｜>
             for (int32_t i = static_cast<int32_t>(ids.size()) - 24; i >= 512; --i) {
                 if (ids[static_cast<size_t>(i)] == kHyStartTok) {
@@ -2901,7 +2903,9 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
         }
         cached_prefix_tokens_ = ids;
         cached_adapter_key_ = adp_key;
-        if (!exact_prompt_hit && rem_prefill >= 32 && ids.size() >= 64 &&
+        // Short-chat Tier-3 skip (<512 tok): re-prefilling <512 tok is faster than 4-GPU D2H copy
+        // while keeping explicit /v1/prefix/pin (save_tier3_prefix directly) enabled down to 64 tok!
+        if (!exact_prompt_hit && rem_prefill >= 32 && ids.size() >= 512 &&
             static_cast<int32_t>(ids.size()) <= vram_max_seq && active_adapters.empty()) {
             save_tier3_prefix(ids, adp_key, next_tok);
         }
