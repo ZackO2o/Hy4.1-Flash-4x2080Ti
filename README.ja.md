@@ -6,18 +6,18 @@
   <a href="./README.ja.md"><b>日本語</b></a>
 </p>
 
-<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.6.2 — 4× RTX 2080 Ti PK 4× RX 7900 XTX による Hy4.1-Flash 推論エンジン" width="100%"/>
+<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.6.3 — 4× RTX 2080 Ti PK 4× RX 7900 XTX による Hy4.1-Flash 推論エンジン" width="100%"/>
 
 <br/><br/>
 
-# HuaTeng (`v1.6.2`)
+# HuaTeng (`v1.6.3`)
 
-### **4× RTX 2080 Ti 22GB ＋ 2/3/4× RX 7900 XTX 統一エンジン：24K/64K Tier-1 VRAM 拡張 · Global Nucleus `TVD=0` · 460.1 / 433.1 C=16 · 4,963 (7900 XTX) / 5,614 (2080 Ti) Prefill · 両環境 1M 実測合格 · 0 警告 0 スピル · 18/18 品質ゲート完全合格！**
+### **単一エンジン・両環境で 3 大ベースライン完全統一：`1M` 文脈 (`1,048,576`) · 無検閲固定 (`Unchained-v5` 0ms) · 劣化ゼロ (`TVD=0` + 100% DDR4 Engram + FP16 ルーター) — 4× RTX 2080 Ti PK 4× RX 7900 XTX**
 
 *`Tencent-Hunyuan/Hy4.1-flash-INT4` 専用にゼロから完全独自設計されたネイティブ C++20 / CUDA SM75 / AMD ROCm RDNA 3 HIP 推論エンジン。Python 不要・PyTorch 不要・レジスタスピル 0・数学的ロスレス（TVD = 0）。*
 
 <p>
-  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti-PK-4x7900XTX/releases/tag/v1.6.2"><img src="https://img.shields.io/badge/リリース-v1.6.2-00e5ff?style=for-the-badge" alt="Release v1.6.2"/></a>
+  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti-PK-4x7900XTX/releases/tag/v1.6.3"><img src="https://img.shields.io/badge/リリース-v1.6.3-00e5ff?style=for-the-badge" alt="Release v1.6.3"/></a>
   <img src="https://img.shields.io/badge/NVIDIA_CUDA-4x_RTX_2080_Ti_SM75-10d994?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA SM75"/>
   <a href="#amd-radeon-rx-7900-xtx-rdna-3-gfx1100-エディション"><img src="https://img.shields.io/badge/AMD_ROCm_7.1-2%2F3%2F4x_RX_7900_XTX_gfx1100-ff3b5c?style=for-the-badge&logo=amd&logoColor=white" alt="AMD ROCm RDNA 3"/></a>
   <img src="https://img.shields.io/badge/カーネル監査-0_Spills_|_0_警告-3898ff?style=for-the-badge" alt="0 Spills"/>
@@ -49,7 +49,7 @@
 ## 実測パフォーマンス＆品質ダッシュボード
 
 <div align="center">
-  <img src="./docs/images/benchmarks.png" alt="HuaTeng v1.6.2 パフォーマンス＆品質ダッシュボード" width="100%"/>
+  <img src="./docs/images/benchmarks.png" alt="HuaTeng v1.6.3 パフォーマンス＆品質ダッシュボード" width="100%"/>
 </div>
 
 ### シングルストリーム＆長文脈生成速度（`TVD = 0` ロスレス投機）
@@ -93,7 +93,7 @@
 ## アーキテクチャと 6 段階の実行ロジック
 
 <div align="center">
-  <img src="./docs/images/architecture.png" alt="HuaTeng v1.6.2 ハードウェアトポロジ＆実行パイプライン" width="100%"/>
+  <img src="./docs/images/architecture.png" alt="HuaTeng v1.6.3 ハードウェアトポロジ＆実行パイプライン" width="100%"/>
 </div>
 
 1. **Stage 1 — ゼロコピー入力、`O(N)` Trie BPE ＆ AnyRes-ViT フロントエンド**
@@ -162,12 +162,11 @@ cd Hy4.1-Flash-4x2080Ti-PK-4x7900XTX
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j$(nproc)
 
-# 2. ハードウェア最適化（任意）＆ サーバー起動（1M コンテキスト）
+# 2. ハードウェア最適化（任意）＆ サーバー起動（24K Tier-1 VRAM -> 1M Tier-2 UVA、Unchained-v5 自動ロック）
 sudo ./scripts/hw_tune.sh
-HUATENG_UNCENSOR_PATH=/data/adapters/hy41_uncensor_r2_magnus.safetensors \
-  ./scripts/start_huateng.sh /data/models/Hy4.1-flash-INT4 8080 1048576
+./scripts/start_huateng.sh /data/models/Hy4.1-flash-INT4 8080 24576
 
-# 3. 稼働確認 (version: "1.6.2")
+# 3. 稼働確認 (version: "1.6.3")
 curl -s http://127.0.0.1:8080/health | jq .
 ```
 

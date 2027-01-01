@@ -6,18 +6,18 @@
   <a href="./README.ja.md">日本語</a>
 </p>
 
-<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.6.2 — 4× RTX 2080 Ti PK 4× RX 7900 XTX 双平台满血运行 Hy4.1-Flash" width="100%"/>
+<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.6.3 — 4× RTX 2080 Ti PK 4× RX 7900 XTX 双平台满血运行 Hy4.1-Flash" width="100%"/>
 
 <br/><br/>
 
-# HuaTeng (`v1.6.2`)
+# HuaTeng (`v1.6.3`)
 
-### **4× RTX 2080 Ti 22GB + 2/3/4× RX 7900 XTX 双平台统一引擎：24K/64K 扩容 Tier-1 显存 KV · 全局 Nucleus `TVD=0` · 460.1 / 433.1 C=16 并发 · 4,963 (7900 XTX) / 5,614 (2080 Ti) Prefill · 双平台 1M 实测通关 · 0 警告 0 溢出 · 18/18 生产门禁全绿！**
+### **同一引擎 · 双平台三条底线 100% 对齐：`1M` 上下文（`1,048,576`）· 无审查锁定（`Unchained-v5` 0ms）· 不降智（`TVD=0` + 100% DDR4 Engram + FP16 路由）— 4× RTX 2080 Ti PK 4× RX 7900 XTX**
 
 *100% 原创纯血 C++20 / CUDA SM75 / AMD ROCm RDNA 3 HIP 推理引擎，专为 `Tencent-Hunyuan/Hy4.1-flash-INT4` 从零打造。零 Python、零 PyTorch、零寄存器溢出、无损精度（TVD = 0）、Token 级零标签泄漏。*
 
 <p>
-  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti-PK-4x7900XTX/releases/tag/v1.6.2"><img src="https://img.shields.io/badge/正式发行-v1.6.2-00e5ff?style=for-the-badge" alt="Release v1.6.2"/></a>
+  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti-PK-4x7900XTX/releases/tag/v1.6.3"><img src="https://img.shields.io/badge/正式发行-v1.6.3-00e5ff?style=for-the-badge" alt="Release v1.6.3"/></a>
   <img src="https://img.shields.io/badge/NVIDIA_CUDA-4x_RTX_2080_Ti_SM75-10d994?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA SM75"/>
   <a href="#amd-radeon-rx-7900-xtxrdna-3-gfx1100双三四卡专版"><img src="https://img.shields.io/badge/AMD_ROCm_7.1-2%2F3%2F4x_RX_7900_XTX_gfx1100-ff3b5c?style=for-the-badge&logo=amd&logoColor=white" alt="AMD ROCm RDNA 3"/></a>
   <img src="https://img.shields.io/badge/内核审计-0_Spills_|_0_警告-3898ff?style=for-the-badge" alt="0 Spills"/>
@@ -57,7 +57,7 @@
 ## 实测性能与质量全景看板
 
 <div align="center">
-  <img src="./docs/images/benchmarks.png" alt="HuaTeng v1.6.2 实测性能与质量看板" width="100%"/>
+  <img src="./docs/images/benchmarks.png" alt="HuaTeng v1.6.3 实测性能与质量看板" width="100%"/>
 </div>
 
 ### `v1.3.2 → v1.5.2` 同硬件线上实测跃升对照表（`huateng.service`）
@@ -122,7 +122,7 @@ HuaTeng 旗舰 CUDA 路线针对高性价比双路平台 + 4 张魔改 22GB 图�
 ## 系统架构与 6 阶段运行逻辑详解
 
 <div align="center">
-  <img src="./docs/images/architecture.png" alt="HuaTeng v1.6.2 硬件拓扑与 6 阶段运行架构图" width="100%"/>
+  <img src="./docs/images/architecture.png" alt="HuaTeng v1.6.3 硬件拓扑与 6 阶段运行架构图" width="100%"/>
 </div>
 
 一条请求从进入 HTTP 网关到输出最后一个 Token，在 HuaTeng `v1.5.2` 内部按以下 **6 个严密协同的阶段**运转：
@@ -242,9 +242,8 @@ cmake --build build -j$(nproc)
 # 可选：开启显卡持久模式、280W 功耗墙、CPU 性能调度与透明大页
 sudo ./scripts/hw_tune.sh
 
-# 启动多协议生产推理服务（默认开启 1M 上下文 + 锁定单一无审查模型）
-HUATENG_UNCENSOR_PATH=/data/adapters/hy41_uncensor_r2_magnus.safetensors \
-  ./scripts/start_huateng.sh /data/models/Hy4.1-flash-INT4 8080 1048576
+# 启动多协议生产推理服务（24K Tier-1 显存 KV + Tier-2 UVA 自动扩至 1M，自动加载 Unchained-v5 无审查覆盖并锁定）
+./scripts/start_huateng.sh /data/models/Hy4.1-flash-INT4 8080 24576
 ```
 
 ### 4. 单一默认无审查模型策略与 Rank-2 增量包格式
@@ -261,7 +260,7 @@ HUATENG_UNCENSOR_PATH=/data/adapters/hy41_uncensor_r2_magnus.safetensors \
 
 ### 5. 健康检查与 API 调用
 ```bash
-# 1. 健康检查（返回 version: "1.6.2"、缓存命中与看门狗全量遥测）
+# 1. 健康检查（返回 version: "1.6.3"、缓存命中与看门狗全量遥测）
 curl -s http://127.0.0.1:8080/health | jq .
 
 # 2. 查看模型列表（仅开放单一默认无审查模型 Hy4.1-flash-INT4）

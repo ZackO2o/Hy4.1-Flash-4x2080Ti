@@ -6,18 +6,18 @@
   <a href="./README.ja.md">日本語</a>
 </p>
 
-<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.6.2 — 4x RTX 2080 Ti PK 4x RX 7900 XTX" width="100%"/>
+<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.6.3 — 4x RTX 2080 Ti PK 4x RX 7900 XTX" width="100%"/>
 
 <br/><br/>
 
-# HuaTeng (`v1.6.2`)
+# HuaTeng (`v1.6.3`)
 
-### **63.5B MoE + 118 GiB DDR4 Engram · 1M Context · 24K/64K Expanded Tier-1 VRAM · Global Nucleus `TVD=0` · 460.1 / 433.1 C=16 Burst · 4,963 tok/s 7900 XTX & 5,614 tok/s 2080 Ti Prefill · 0 Warns / 0 Spills · 18/18 Dual-Server Production Gates**
+### **Unified Single Engine · 3 Hard Bottom Lines Aligned on Both 4× RTX 2080 Ti & 4× RX 7900 XTX: `1M` Context (`1,048,576`) · Uncensored Locked (`Unchained-v5` 0ms) · Lossless Intelligence (`TVD=0` + 100% DDR4 Engram + FP16 Router)**
 
 *100% Clean-Room Native C++20, CUDA SM75 & AMD ROCm RDNA 3 HIP Inference Engine for `Tencent-Hunyuan/Hy4.1-flash-INT4`. Zero Python. Zero PyTorch. Zero Register Spills.*
 
 <p>
-  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti-PK-4x7900XTX/releases/tag/v1.6.2"><img src="https://img.shields.io/badge/Release-v1.6.2-00e5ff?style=for-the-badge" alt="Release v1.6.2"/></a>
+  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti-PK-4x7900XTX/releases/tag/v1.6.3"><img src="https://img.shields.io/badge/Release-v1.6.3-00e5ff?style=for-the-badge" alt="Release v1.6.3"/></a>
   <img src="https://img.shields.io/badge/NVIDIA_CUDA-4x_RTX_2080_Ti_SM75-10d994?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA SM75"/>
   <a href="#amd-radeon-rx-7900-xtx-rdna-3-gfx1100-edition"><img src="https://img.shields.io/badge/AMD_ROCm_7.1-2%2F3%2F4x_RX_7900_XTX_gfx1100-ff3b5c?style=for-the-badge&logo=amd&logoColor=white" alt="AMD ROCm RDNA 3"/></a>
   <img src="https://img.shields.io/badge/Kernel_Audit-0_Spills_|_0_Warns-3898ff?style=for-the-badge" alt="0 Spills"/>
@@ -55,7 +55,7 @@ Everyone told you **2018 Turing GPUs are obsolete** for frontier MoE models with
 ## Live Performance & Quality Dashboard
 
 <div align="center">
-  <img src="./docs/images/benchmarks.png" alt="HuaTeng v1.6.2 Measured Performance & Quality Dashboard" width="100%"/>
+  <img src="./docs/images/benchmarks.png" alt="HuaTeng v1.6.3 Measured Performance & Quality Dashboard" width="100%"/>
 </div>
 
 ### `v1.3.2 → v1.5.2` Verified Progression (Same 4× RTX 2080 Ti 22GB Hardware, Live `huateng.service`)
@@ -120,7 +120,7 @@ HuaTeng's flagship CUDA track is co-designed for commodity dual-socket servers e
 ## System Architecture & Execution Logic
 
 <div align="center">
-  <img src="./docs/images/architecture.png" alt="HuaTeng v1.6.2 Hardware Topology and Execution Pipeline" width="100%"/>
+  <img src="./docs/images/architecture.png" alt="HuaTeng v1.6.3 Hardware Topology and Execution Pipeline" width="100%"/>
 </div>
 
 ### How Every Request Flows (6-Stage `v1.5.2` Execution Logic)
@@ -240,9 +240,8 @@ cmake --build build -j$(nproc)
 # Optional: set GPU persistence, 280W PL, performance CPU governor & THP
 sudo ./scripts/hw_tune.sh
 
-# Launch OpenAI / Anthropic / Responses API server (1M context, default uncensored ON)
-HUATENG_UNCENSOR_PATH=/data/adapters/hy41_uncensor_r2_magnus.safetensors \
-  ./scripts/start_huateng.sh /data/models/Hy4.1-flash-INT4 8080 1048576
+# Launch OpenAI / Anthropic / Responses API server (24K Tier-1 VRAM -> 1M Tier-2 UVA, Unchained-v5 locked ON)
+./scripts/start_huateng.sh /data/models/Hy4.1-flash-INT4 8080 24576
 ```
 
 ### 4. Default Uncensored Single-Model Policy & Rank-2 Pack Format
@@ -259,7 +258,7 @@ In production (`--serve`), HuaTeng exposes **one single default uncensored model
 
 ### 5. Verify Health & Query APIs
 ```bash
-# 1. Health check (returns version "1.6.2", cache/watchdog telemetry & capabilities)
+# 1. Health check (returns version "1.6.3", cache/watchdog telemetry & capabilities)
 curl -s http://127.0.0.1:8080/health | jq .
 
 # 2. List exposed model (single default uncensored model: Hy4.1-flash-INT4)

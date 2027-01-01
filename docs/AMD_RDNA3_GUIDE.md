@@ -117,11 +117,11 @@ HuaTeng natively supports exact BF16 Writer Overlays (16 dense output writers ac
 # 1. Lock AMD DPM=high, CPU performance governor, THP=always & verify PCIe 4.0 x16
 sudo ./scripts/hw_tune_amd.sh
 
-# 2. Launch with turnkey recipe launcher (Tier-1 8192 VRAM KV, Tier-2 UVA auto-scales to 1M!):
-./scripts/start_huateng_amd.sh 3 /models/Hy4.1-flash-INT4 8080   # Recipe B: 3x RX 7900 XTX (437.2/512 Elastic Expert-LRU, 98-99% hit)
-./scripts/start_huateng_amd.sh 2 /models/Hy4.1-flash-INT4 8080   # Recipe A: 2x RX 7900 XTX (272/512 Elastic Expert-LRU)
-./scripts/start_huateng_amd.sh 4 /models/Hy4.1-flash-INT4 8080   # Recipe C: 4x RX 7900 XTX (512/512 100% VRAM)
-./scripts/start_huateng_amd.sh auto                            # Auto-detects GPU count!
+# 2. Launch with turnkey recipe launcher (4x auto-selects 64K VRAM KV; 2/3x uses 8K VRAM KV; Tier-2 UVA auto-scales to 1M!):
+./scripts/start_huateng_amd.sh 4 /models/Hy4.1-flash-INT4 8080   # Recipe C: 4x RX 7900 XTX (512/512 VRAM + 64K Tier-1 KV + 1M UVA)
+./scripts/start_huateng_amd.sh 3 /models/Hy4.1-flash-INT4 8080   # Recipe B: 3x RX 7900 XTX (437.2/512 Elastic Expert-LRU + 1M UVA)
+./scripts/start_huateng_amd.sh 2 /models/Hy4.1-flash-INT4 8080   # Recipe A: 2x RX 7900 XTX (272/512 Elastic Expert-LRU + 1M UVA)
+./scripts/start_huateng_amd.sh auto                            # Auto-detects GPU count & optimal Tier-1 VRAM!
 ```
 
 ### Step 4: Run Full Parity & Benchmark Suite

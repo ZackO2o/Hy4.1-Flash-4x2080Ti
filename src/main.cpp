@@ -170,6 +170,7 @@ int main(int argc, char** argv) {
             } else if (uncensor_pack.empty() && serve_mode) {
                 const char* candidates[] = {
                     "/models/adapters/hy41_uncensor_v5_writers.safetensors",
+                    "/data/models/adapters/hy41_uncensor_v5_writers.safetensors",
                     "/data/adapters/hy41_uncensor_v5_writers.safetensors",
                     "/data/adapters/hy41_uncensor_v3_writers.safetensors"
                 };
