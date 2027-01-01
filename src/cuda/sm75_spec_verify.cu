@@ -1,3 +1,4 @@
+#include "huateng/gpu_compat.hpp"
 #include "huateng/kernels_spec.hpp"
 #include "huateng/rope_f64.cuh"
 
@@ -617,7 +618,8 @@ __device__ __forceinline__ void dp4a_dot_nt_amd(
                 }
             }
         }
-    } else if constexpr (M_STATIC <= 7) {
+    }
+    if constexpr (M_STATIC <= 7 || M_STATIC > 8) {
         for (; i + 32 < K16; i += 64) {
             int4 wvs[2] = {__ldcs(&w16[i]), __ldcs(&w16[i + 32])};
             #pragma unroll
@@ -626,6 +628,7 @@ __device__ __forceinline__ void dp4a_dot_nt_amd(
                 const int32_t g = ii >> 3;
                 #pragma unroll
                 for (int m = 0; m < M_STATIC; ++m) {
+                    if constexpr (M_STATIC > 8) { if (m >= M_rt) continue; }
                     const int4* x16 = reinterpret_cast<const int4*>(X_i8 + static_cast<size_t>(m) * K);
                     int4 xv = __ldg(&x16[ii]);
                     int32_t d = __dp4a(wvs[t].w, xv.w, __dp4a(wvs[t].z, xv.z, __dp4a(wvs[t].y, xv.y, __dp4a(wvs[t].x, xv.x, 0))));
@@ -813,14 +816,14 @@ __global__ void __launch_bounds__(512) ihc_pre_fused_f16_quant_kernel(
         s_red[0][warp] = sq; s_red[1][warp] = d0; s_red[2][warp] = d1; s_red[3][warp] = d2;
         s_red[4][warp] = d3; s_red[5][warp] = d4; s_red[6][warp] = d5; s_red[7][warp] = d6; s_red[8][warp] = d7;
     }
-    __syncthreads();
+    ht_lds_sync();
     if (tid < 9) {
         float sum = 0.0f;
         #pragma unroll
         for (int w = 0; w < 16; ++w) sum += s_red[tid][w];
         s_red[tid][0] = sum;
     }
-    __syncthreads();
+    ht_lds_sync();
     if (tid == 0) {
         const float inv_rms = rsqrtf(s_red[0][0] / static_cast<float>(total) + hc_eps);
         const float sc_pre = hc_scale_2[0], sc_post = hc_scale_2[1];
@@ -831,7 +834,7 @@ __global__ void __launch_bounds__(512) ihc_pre_fused_f16_quant_kernel(
             out_h_post_M4[m * 4 + r] = 2.0f / (1.0f + __expf(-p_post));
         }
     }
-    __syncthreads();
+    ht_lds_sync();
 
     const float* st = streams_M4D + static_cast<size_t>(m) * total;
     const float4* s0_4 = reinterpret_cast<const float4*>(st + 0 * D);
@@ -856,14 +859,14 @@ __global__ void __launch_bounds__(512) ihc_pre_fused_f16_quant_kernel(
     }
     hsq = warp_sum_f(hsq);
     if (lane == 0) s_red[0][warp] = hsq;
-    __syncthreads();
+    ht_lds_sync();
     if (tid == 0) {
         float t = 0.0f;
         #pragma unroll
         for (int w = 0; w < 16; ++w) t += s_red[0][w];
         s_red[0][0] = rsqrtf(t / static_cast<float>(D) + rms_eps);
     }
-    __syncthreads();
+    ht_lds_sync();
 
     const float inv = s_red[0][0];
     const float4* w4 = reinterpret_cast<const float4*>(rms_w_D);
@@ -1309,6 +1312,41 @@ __global__ void __launch_bounds__(128) sm75_dp4a_moe_pre_fused_smallM_tpl(
         float acc[M_STATIC];
         #pragma unroll
         for (int m = 0; m < M_STATIC; ++m) acc[m] = 0.0f;
+#if defined(__HIP_PLATFORM_AMD__)
+        auto eval_rtr = [&](uint4 wv, int32_t ii) {
+            const half2* wh = reinterpret_cast<const half2*>(&wv);
+            float2 wf0 = __half22float2(wh[0]), wf1 = __half22float2(wh[1]);
+            float2 wf2 = __half22float2(wh[2]), wf3 = __half22float2(wh[3]);
+            #pragma unroll
+            for (int m = 0; m < M_STATIC; ++m) {
+                if constexpr (M_STATIC > 8) { if (m >= M_rt) continue; }
+                const uint4 xv = __ldg(reinterpret_cast<const uint4*>(X_f16 + static_cast<size_t>(m) * K) + ii);
+                const half2* xh = reinterpret_cast<const half2*>(&xv);
+                float2 xf0 = __half22float2(xh[0]), xf1 = __half22float2(xh[1]);
+                float2 xf2 = __half22float2(xh[2]), xf3 = __half22float2(xh[3]);
+                acc[m] += fmaf(wf0.x, xf0.x, fmaf(wf0.y, xf0.y,
+                          fmaf(wf1.x, xf1.x, fmaf(wf1.y, xf1.y,
+                          fmaf(wf2.x, xf2.x, fmaf(wf2.y, xf2.y,
+                          fmaf(wf3.x, xf3.x, wf3.y * xf3.y)))))));
+            }
+        };
+        int32_t i = lane;
+        if constexpr (M_STATIC <= 4 || M_STATIC > 8) {
+            for (; i + 96 < K8; i += 128) {
+                uint4 ws[4] = {__ldcs(&w8[i]), __ldcs(&w8[i + 32]), __ldcs(&w8[i + 64]), __ldcs(&w8[i + 96])};
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) eval_rtr(ws[t], i + t * 32);
+            }
+        }
+        if constexpr (M_STATIC <= 7 || M_STATIC > 8) {
+            for (; i + 32 < K8; i += 64) {
+                uint4 ws[2] = {__ldcs(&w8[i]), __ldcs(&w8[i + 32])};
+                #pragma unroll
+                for (int t = 0; t < 2; ++t) eval_rtr(ws[t], i + t * 32);
+            }
+        }
+        for (; i < K8; i += 32) eval_rtr(__ldcs(&w8[i]), i);
+#else
         uint4 wv = (lane < K8) ? __ldcs(&w8[lane]) : make_uint4(0, 0, 0, 0);
         for (int32_t i = lane; i < K8; i += 32) {
             const uint4 wv_next = (i + 32 < K8) ? __ldcs(&w8[i + 32]) : make_uint4(0, 0, 0, 0);
@@ -1332,6 +1370,7 @@ __global__ void __launch_bounds__(128) sm75_dp4a_moe_pre_fused_smallM_tpl(
             }
             wv = wv_next;
         }
+#endif
         #pragma unroll
         for (int m = 0; m < M_STATIC; ++m) {
             if constexpr (M_STATIC > 8) {
@@ -2743,7 +2782,7 @@ __global__ void __launch_bounds__(128) mla_verify_step2_swa_wmma16_rdna3_kernel(
         s_m[tid] = init_sink ? sink_param_H[tid] : -1e30f;
         s_l[tid] = init_sink ? 1.0f : 0.0f;
     }
-    __syncthreads();
+    ht_lds_sync();
 
     // 4 warps split D=512 output columns -> 128 cols/warp = 8 WMMA 16x16 tiles in registers!
     ht_f32x8 o_w[8] = {};
@@ -2776,7 +2815,7 @@ __global__ void __launch_bounds__(128) mla_verify_step2_swa_wmma16_rdna3_kernel(
                 *reinterpret_cast<uint4*>(&sKV[kr * LD + c8]) = make_uint4(0, 0, 0, 0);
             }
         }
-        __syncthreads();
+        ht_lds_sync();
 
         // 3. 4-Way K-Split RDNA 3 FP16 WMMA QK^T (9 WMMA ops/warp, dual accumulators!)
         {
@@ -2812,7 +2851,7 @@ __global__ void __launch_bounds__(128) mla_verify_step2_swa_wmma16_rdna3_kernel(
                 sp[(i * 2 + half_w) * 16 + idx16] = acc0[i] + acc1[i];
             }
         }
-        __syncthreads();
+        ht_lds_sync();
 
         // 4. 2-Pass Parallel 16-Lane DPP Online Softmax (16 heads x 16 keys across 128 threads!)
         {
@@ -2842,7 +2881,7 @@ __global__ void __launch_bounds__(128) mla_verify_step2_swa_wmma16_rdna3_kernel(
                 }
             }
         }
-        __syncthreads();
+        ht_lds_sync();
 
         // 5. Native RDNA 3 FP16 WMMA PV (8 tiles/warp -> 128 dims/warp, direct FP32 accumulation!)
         #pragma unroll
@@ -2865,7 +2904,7 @@ __global__ void __launch_bounds__(128) mla_verify_step2_swa_wmma16_rdna3_kernel(
             }
             o_w[ni] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, vb, o_w[ni]);
         }
-        __syncthreads();
+        ht_lds_sync();
     }
 
     // 6. Store to c_out_MH512 (short ctx) or split_co/split_ml (start_pos >= 128 -> existing reduce kernel!)
@@ -3010,6 +3049,9 @@ __global__ void __launch_bounds__(128) mla_verify_step3_wv_lg_fused_smallM_tpl(
     int32_t H_loc, int32_t K) {
     __shared__ alignas(16) int8_t s_ci8[M_STATIC][512];
     __shared__ float s_csc[M_STATIC];
+#if defined(__HIP_PLATFORM_AMD__)
+    __shared__ float s_vout[4][M_STATIC];
+#endif
     const int h    = blockIdx.y;
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
@@ -3038,7 +3080,7 @@ __global__ void __launch_bounds__(128) mla_verify_step3_wv_lg_fused_smallM_tpl(
         };
         *reinterpret_cast<uint4*>(&s_ci8[m][lane * 16]) = make_uint4(pack4(v0), pack4(v1), pack4(v2), pack4(v3));
     }
-    __syncthreads();
+    ht_lds_sync();
 
     const int row = (blockIdx.x * blockDim.x + tid) >> 5;
     if (row >= 256) return;
@@ -3048,6 +3090,15 @@ __global__ void __launch_bounds__(128) mla_verify_step3_wv_lg_fused_smallM_tpl(
     const int4 wv = __ldcs(&w16[lane]);
     const float wsc = (lane == 0) ? __ldg(&w_v_sc_H256[grow]) : 0.0f;
 
+#if defined(__HIP_PLATFORM_AMD__)
+    #pragma unroll
+    for (int m = 0; m < M_STATIC; ++m) {
+        int4 cv = *reinterpret_cast<const int4*>(&s_ci8[m][lane * 16]);
+        int32_t acc = __dp4a(wv.w, cv.w, __dp4a(wv.z, cv.z, __dp4a(wv.y, cv.y, __dp4a(wv.x, cv.x, 0))));
+        acc = warp_sum_i(acc);
+        if (lane == 0) s_vout[warp][m] = static_cast<float>(acc) * (s_csc[m] * wsc);
+    }
+#else
     float v_out[M_STATIC];
     #pragma unroll
     for (int m = 0; m < M_STATIC; ++m) {
@@ -3056,6 +3107,7 @@ __global__ void __launch_bounds__(128) mla_verify_step3_wv_lg_fused_smallM_tpl(
         acc = warp_sum_i(acc);
         v_out[m] = (lane == 0) ? (static_cast<float>(acc) * (s_csc[m] * wsc)) : 0.0f;
     }
+#endif
 
     // Immediately stream linear_gate[grow, K] x X_i8[m, K] in the SAME warp (0 attn_out HBM roundtrip!)
     const int32_t K16 = K >> 4;
@@ -3065,6 +3117,9 @@ __global__ void __launch_bounds__(128) mla_verify_step3_wv_lg_fused_smallM_tpl(
     #pragma unroll
     for (int m = 0; m < M_STATIC; ++m) gacc[m] = 0.0f;
 
+#if defined(__HIP_PLATFORM_AMD__)
+    dp4a_dot_nt_amd<M_STATIC>(lg16, x_i8_MK, x_sc_MG, gacc, K, K16, num_g, lane, M_STATIC);
+#else
     int4 lv = (lane < K16) ? __ldcs(&lg16[lane]) : make_int4(0, 0, 0, 0);
     for (int32_t i = lane; i < K16; i += 32) {
         const int4 lv_next = (i + 32 < K16) ? __ldcs(&lg16[i + 32]) : make_int4(0, 0, 0, 0);
@@ -3078,13 +3133,18 @@ __global__ void __launch_bounds__(128) mla_verify_step3_wv_lg_fused_smallM_tpl(
         }
         lv = lv_next;
     }
+#endif
     const float lgsc = (lane == 0) ? __ldg(&w_lg_sc[grow]) : 0.0f;
     #pragma unroll
     for (int m = 0; m < M_STATIC; ++m) {
         float gsum = warp_sum_f(gacc[m]);
         if (lane == 0) {
             const float sig = 1.0f / (1.0f + __expf(-(gsum * lgsc)));
+#if defined(__HIP_PLATFORM_AMD__)
+            out_all_MH256[(static_cast<size_t>(m) * H_loc + h) * 256 + row] = __float2half(__half2float(__float2half(s_vout[warp][m])) * sig);
+#else
             out_all_MH256[(static_cast<size_t>(m) * H_loc + h) * 256 + row] = __float2half(__half2float(__float2half(v_out[m])) * sig);
+#endif
         }
     }
 }
@@ -3478,6 +3538,77 @@ __global__ void __launch_bounds__(256, 4) spec_moe_gu_w4a8_csr_kernel(
         return;
     }
 
+#if defined(__HIP_PLATFORM_AMD__)
+    // Silicon-tuned RDNA 3 fast paths for rcnt == 3 (6-NT -> 768 GB/s, 1.56x) & rcnt == 4 (3-NT -> 1.22x)!
+    if ((rcnt == 3 || rcnt == 4) && num_groups == 12) {
+        int32_t ms[4], slots[4];
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            int32_t mk = (c < rcnt) ? route_tok[roff + c] : 0;
+            ms[c] = mk >> 8;
+            slots[c] = ms[c] * 16 + (mk & 0xFF);
+        }
+        float ga_r[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float ua_r[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        auto step_r34 = [&](uint32_t wg, uint32_t wu, int32_t g, int n_c) {
+            int32_t g0, g1, u0, u1;
+            unpack_u4_to_i8x4_noborrow(wg, g0, g1);
+            unpack_u4_to_i8x4_noborrow(wu, u0, u1);
+            float sg = __half2float(__ldg(&S_gate[s_off + g]));
+            float su = __half2float(__ldg(&S_up[s_off + g]));
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                if (c < n_c) {
+                    const int32_t m = ms[c];
+                    const int32_t* xp = x_packed + ((static_cast<size_t>(m) * 12 + g) * 16 + j) * 2;
+                    int32_t x0 = __ldg(&xp[0]), x1 = __ldg(&xp[1]);
+                    int32_t dg = __dp4a(g1, x1, __dp4a(g0, x0, 0));
+                    int32_t du = __dp4a(u1, x1, __dp4a(u0, x0, 0));
+                    if (j == 0) { int32_t sb = __ldg(&x_sum8[m * 12 + g]); dg -= sb; du -= sb; }
+                    float xs = __ldg(&x_sc[m * 12 + g]);
+                    ga_r[c] = fmaf(static_cast<float>(dg), sg * xs, ga_r[c]);
+                    ua_r[c] = fmaf(static_cast<float>(du), su * xs, ua_r[c]);
+                }
+            }
+        };
+        if (rcnt == 3) {
+            uint32_t wgv[6], wuv[6];
+            #pragma unroll
+            for (int it = 0; it < 6; ++it) {
+                const int32_t g = hw + it * 2;
+                wgv[it] = __ldcs(&W_gate[w_off + (g << 4) + j]);
+                wuv[it] = __ldcs(&W_up[w_off + (g << 4) + j]);
+            }
+            #pragma unroll
+            for (int it = 0; it < 6; ++it) step_r34(wgv[it], wuv[it], hw + it * 2, 3);
+        } else {
+            #pragma unroll
+            for (int b = 0; b < 2; ++b) {
+                uint32_t wgv[3], wuv[3];
+                #pragma unroll
+                for (int it = 0; it < 3; ++it) {
+                    const int32_t g = hw + (b * 3 + it) * 2;
+                    wgv[it] = __ldcs(&W_gate[w_off + (g << 4) + j]);
+                    wuv[it] = __ldcs(&W_up[w_off + (g << 4) + j]);
+                }
+                #pragma unroll
+                for (int it = 0; it < 3; ++it) step_r34(wgv[it], wuv[it], hw + (b * 3 + it) * 2, 4);
+            }
+        }
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            if (c < rcnt) {
+                float gv = warp_sum_f(ga_r[c]), uv = warp_sum_f(ua_r[c]);
+                if (lane == 0) {
+                    float v = fminf(fmaxf((gv / (1.0f + __expf(-gv))) * uv, -swiglu_limit), swiglu_limit);
+                    mid_compact[static_cast<size_t>(slots[c]) * inter_local + row] = __float2half(v);
+                }
+            }
+        }
+        return;
+    }
+#endif
+
     // Zero-stack-frame general rcnt >= 3 path in registers (chunks of 8 -> 0 spills even at B=16!)
     for (int c0 = 0; c0 < rcnt; c0 += 8) {
         int c_lim = min(8, rcnt - c0);
@@ -3569,13 +3700,17 @@ __global__ void __launch_bounds__(256, 4) spec_moe_dn_w4a8_csr_noatomic_kernel(
     const half*     S_down = reinterpret_cast<const half*>(base + down_s_off)
                            + static_cast<size_t>(row) * NG;
 
+    uint32_t w_arr[NG];
     float sc_arr[NG];
     int32_t qa[NG], qb[NG];
     #pragma unroll
     for (int g = 0; g < NG; ++g) {
-        uint32_t w = __ldcs(&W_down[g * 16 + j]);
+        w_arr[g]  = __ldcs(&W_down[g * 16 + j]);
         sc_arr[g] = __half2float(__ldg(&S_down[g]));
-        unpack_u4_to_i8x4_noborrow(w, qa[g], qb[g]);
+    }
+    #pragma unroll
+    for (int g = 0; g < NG; ++g) {
+        unpack_u4_to_i8x4_noborrow(w_arr[g], qa[g], qb[g]);
     }
 
     for (int c = 0; c < rcnt; ++c) {

@@ -1,3 +1,4 @@
+#include "huateng/gpu_compat.hpp"
 #include "huateng/kernels_prefill.hpp"
 #include "huateng/rope_f64.cuh"
 
@@ -406,7 +407,7 @@ __global__ void __launch_bounds__(256, 2) batched_ihc_mt_fused_kernel(
                 s_inv_post[warp] = 1.0f;
             }
         }
-        __syncthreads();
+        ht_lds_sync();
     }
 
     float my_hc_sq = 0.0f;
@@ -464,7 +465,7 @@ __global__ void __launch_bounds__(256, 2) batched_ihc_mt_fused_kernel(
             my_hc_sq = fmaf(vA.x, vA.x, fmaf(vA.y, vA.y, fmaf(vA.z, vA.z, fmaf(vA.w, vA.w, my_hc_sq))));
             my_hc_sq = fmaf(vB.x, vB.x, fmaf(vB.y, vB.y, fmaf(vB.z, vB.z, fmaf(vB.w, vB.w, my_hc_sq))));
         }
-        __syncthreads();
+        ht_lds_sync();
 
         #pragma unroll
         for (int pass = 0; pass < 2; ++pass) {
@@ -478,14 +479,14 @@ __global__ void __launch_bounds__(256, 2) batched_ihc_mt_fused_kernel(
                 }
             }
         }
-        __syncthreads();
+        ht_lds_sync();
     }
 
     if (warp < t_cnt) {
         float sq = warp_sum(my_hc_sq);
         if (lane == 0) s_inv_hc[warp] = rsqrtf(sq / static_cast<float>(total) + hc_eps);
     }
-    __syncthreads();
+    ht_lds_sync();
 
     {
         const float base_w = __ldg(&hc_base_8[warp]);
@@ -505,7 +506,7 @@ __global__ void __launch_bounds__(256, 2) batched_ihc_mt_fused_kernel(
             }
         }
     }
-    __syncthreads();
+    ht_lds_sync();
 
     // Zero-3rd-Read 2-Token-Coop Phase-3 (-8.26 GB HBM traffic across 82 sublayers, 0-ULP FP32 exact!)
     //   All 8 warps cooperate on 2 tokens at a time (4 warps = 128 threads/token -> 6 float4 iters/thread!)
@@ -551,7 +552,7 @@ __global__ void __launch_bounds__(256, 2) batched_ihc_mt_fused_kernel(
                     s_p3_mx[grp][sub_w] = raw_mx;
                 }
             }
-            __syncthreads();
+            ht_lds_sync();
 
             if (active) {
                 const int m = m0 + t;
@@ -585,7 +586,7 @@ __global__ void __launch_bounds__(256, 2) batched_ihc_mt_fused_kernel(
                                  (static_cast<uint32_t>(q3 & 0xFF) << 24);
                 }
             }
-            __syncthreads();
+            ht_lds_sync();
         }
     }
 }
@@ -613,13 +614,13 @@ __global__ void __launch_bounds__(256) batched_rmsnorm_fp32_to_int8_kernel(
     }
     sq = warp_sum(sq);
     if (lane == 0) s_red[warp] = sq;
-    __syncthreads();
+    ht_lds_sync();
     if (warp == 0) {
         float t = (lane < 8) ? s_red[lane] : 0.0f;
         t = warp_sum(t);
         if (lane == 0) s_red[0] = rsqrtf(t / static_cast<float>(dim) + eps);
     }
-    __syncthreads();
+    ht_lds_sync();
     const float inv = s_red[0];
 
     float4* sn4 = reinterpret_cast<float4*>(s_norm);
@@ -633,7 +634,7 @@ __global__ void __launch_bounds__(256) batched_rmsnorm_fp32_to_int8_kernel(
     }
     mx = warp_max(mx);
     if (lane == 0) s_red[warp] = mx;
-    __syncthreads();
+    ht_lds_sync();
     if (warp == 0) {
         float t = (lane < 8) ? s_red[lane] : 1e-8f;
         t = warp_max(t);
@@ -643,7 +644,7 @@ __global__ void __launch_bounds__(256) batched_rmsnorm_fp32_to_int8_kernel(
             out_scales_M[m] = sc;
         }
     }
-    __syncthreads();
+    ht_lds_sync();
     const float inv_q = s_red[0];
     uint32_t* dst4 = reinterpret_cast<uint32_t*>(out_i8_MD + static_cast<size_t>(m) * dim);
     for (int i = tid; i < dim4; i += blockDim.x) {
@@ -699,13 +700,13 @@ __global__ void __launch_bounds__(256) batched_rmsnorm_ihc_post_add_kernel(
         }
         sq = warp_sum(sq);
         if (lane == 0) s_red[warp] = sq;
-        __syncthreads();
+        ht_lds_sync();
         if (warp == 0) {
             float t = (lane < 8) ? s_red[lane] : 0.0f;
             t = warp_sum(t);
             if (lane == 0) s_red[0] = rsqrtf(t / static_cast<float>(D) + rms_eps);
         }
-        __syncthreads();
+        ht_lds_sync();
         inv = s_red[0];
     }
 
@@ -747,13 +748,13 @@ __global__ void __launch_bounds__(256) batched_rmsnorm_fp32_to_fp16_kernel(
     for (int i = tid; i < dim; i += blockDim.x) { float v = xm[i]; sq = fmaf(v, v, sq); }
     sq = warp_sum(sq);
     if (lane == 0) s_red[warp] = sq;
-    __syncthreads();
+    ht_lds_sync();
     if (warp == 0) {
         float t = (lane < 8) ? s_red[lane] : 0.0f;
         t = warp_sum(t);
         if (lane == 0) s_red[0] = rsqrtf(t / static_cast<float>(dim) + eps);
     }
-    __syncthreads();
+    ht_lds_sync();
     float inv = s_red[0];
     for (int i = tid; i < dim; i += blockDim.x) {
         ym[i] = __float2half(xm[i] * inv * __ldg(&weight[i]));
@@ -820,13 +821,13 @@ __global__ void __launch_bounds__(256) batched_kv_norm_mrope_store_kernel(
     float sq = v0 * v0 + v1 * v1;
     sq = warp_sum(sq);
     if (lane == 0) s_red[warp] = sq;
-    __syncthreads();
+    ht_lds_sync();
     if (warp == 0) {
         float t = (lane < 8) ? s_red[lane] : 0.0f;
         t = warp_sum(t);
         if (lane == 0) s_red[0] = rsqrtf(t * (1.0f / 512.0f) + rms_eps);
     }
-    __syncthreads();
+    ht_lds_sync();
     const float inv = s_red[0];
     const half h0 = __float2half(v0 * inv * __ldg(&kv_a_norm_w[tid]));
     const half h1 = __float2half(v1 * inv * __ldg(&kv_a_norm_w[tid + 256]));
@@ -972,13 +973,13 @@ __global__ void __launch_bounds__(256) quant_fp16_to_int8_per_token_kernel(
     }
     mx = warp_max(mx);
     if (lane == 0) s_max[warp] = mx;
-    __syncthreads();
+    ht_lds_sync();
     if (warp == 0) {
         float t = (lane < 8) ? s_max[lane] : 1e-8f;
         t = warp_max(t);
         if (lane == 0) { s_max[0] = t / 127.0f; x_scales[m] = t / 127.0f; }
     }
-    __syncthreads();
+    ht_lds_sync();
     const float inv = 1.0f / s_max[0];
     for (int i = tid; i < K8; i += blockDim.x) {
         uint4 v = src8[i];
@@ -1112,7 +1113,7 @@ __global__ void __launch_bounds__(256, 2) sm75_w8a8_imma_gemm_128_kernel(
             *reinterpret_cast<uint4*>(&sA[r1][c16_s1]) = *reinterpret_cast<const uint4*>(pA1 + k0);
             *reinterpret_cast<uint4*>(&sB[r0][c16_s0]) = *reinterpret_cast<const uint4*>(pB0 + k0);
             *reinterpret_cast<uint4*>(&sB[r1][c16_s1]) = *reinterpret_cast<const uint4*>(pB1 + k0);
-            __syncthreads();
+            ht_lds_sync();
             #pragma unroll
             for (int kk = 0; kk < BK; kk += 16) {
                 const int ksw = kk ^ sw_m;
@@ -1125,7 +1126,7 @@ __global__ void __launch_bounds__(256, 2) sm75_w8a8_imma_gemm_128_kernel(
                     acc_w[mi][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b1, acc_w[mi][1], false);
                 }
             }
-            __syncthreads();
+            ht_lds_sync();
         }
     }
 #else
@@ -1133,7 +1134,7 @@ __global__ void __launch_bounds__(256, 2) sm75_w8a8_imma_gemm_128_kernel(
     *reinterpret_cast<uint4*>(&sA[r1][c16_s1]) = *reinterpret_cast<const uint4*>(pA1);
     *reinterpret_cast<uint4*>(&sB[r0][c16_s0]) = *reinterpret_cast<const uint4*>(pB0);
     *reinterpret_cast<uint4*>(&sB[r1][c16_s1]) = *reinterpret_cast<const uint4*>(pB1);
-    __syncthreads();
+    ht_lds_sync();
 
     for (int k0 = 0; k0 < K; k0 += BK) {
         const bool has_next = (k0 + BK < K);
@@ -1168,12 +1169,12 @@ __global__ void __launch_bounds__(256, 2) sm75_w8a8_imma_gemm_128_kernel(
             }
         }
         if (has_next) {
-            __syncthreads();
+            ht_lds_sync();
             *reinterpret_cast<uint4*>(&sA[r0][c16_s0]) = gA0;
             *reinterpret_cast<uint4*>(&sA[r1][c16_s1]) = gA1;
             *reinterpret_cast<uint4*>(&sB[r0][c16_s0]) = gB0;
             *reinterpret_cast<uint4*>(&sB[r1][c16_s1]) = gB1;
-            __syncthreads();
+            ht_lds_sync();
         }
     }
 #endif
@@ -1386,7 +1387,7 @@ __global__ void __launch_bounds__(128, 4) sm75_w8a8_imma_dual_gemm_64_kernel(
         *reinterpret_cast<uint4*>(&sA[r1][c16_s1]) = *reinterpret_cast<const uint4*>(pA1);
         *reinterpret_cast<uint4*>(&sB[r0][c16_s0]) = *reinterpret_cast<const uint4*>(pB0);
         *reinterpret_cast<uint4*>(&sB[r1][c16_s1]) = *reinterpret_cast<const uint4*>(pB1);
-        __syncthreads();
+        ht_lds_sync();
         const int idx16 = lane & 15;
         const int sw_m = ((idx16 >> 1) & 3) << 4;
         for (int k0 = 0; k0 < K; k0 += BK) {
@@ -1412,12 +1413,12 @@ __global__ void __launch_bounds__(128, 4) sm75_w8a8_imma_dual_gemm_64_kernel(
                 acc_w[1][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, acc_w[1][1], false);
             }
             if (has_next) {
-                __syncthreads();
+                ht_lds_sync();
                 *reinterpret_cast<uint4*>(&sA[r0][c16_s0]) = gA0;
                 *reinterpret_cast<uint4*>(&sA[r1][c16_s1]) = gA1;
                 *reinterpret_cast<uint4*>(&sB[r0][c16_s0]) = gB0;
                 *reinterpret_cast<uint4*>(&sB[r1][c16_s1]) = gB1;
-                __syncthreads();
+                ht_lds_sync();
             }
         }
     }
@@ -1426,7 +1427,7 @@ __global__ void __launch_bounds__(128, 4) sm75_w8a8_imma_dual_gemm_64_kernel(
     *reinterpret_cast<uint4*>(&sA[r1][c16_s1]) = *reinterpret_cast<const uint4*>(pA1);
     *reinterpret_cast<uint4*>(&sB[r0][c16_s0]) = *reinterpret_cast<const uint4*>(pB0);
     *reinterpret_cast<uint4*>(&sB[r1][c16_s1]) = *reinterpret_cast<const uint4*>(pB1);
-    __syncthreads();
+    ht_lds_sync();
 
     for (int k0 = 0; k0 < K; k0 += BK) {
         const bool has_next = (k0 + BK < K);
@@ -1453,12 +1454,12 @@ __global__ void __launch_bounds__(128, 4) sm75_w8a8_imma_dual_gemm_64_kernel(
             }
         }
         if (has_next) {
-            __syncthreads();
+            ht_lds_sync();
             *reinterpret_cast<uint4*>(&sA[r0][c16_s0]) = gA0;
             *reinterpret_cast<uint4*>(&sA[r1][c16_s1]) = gA1;
             *reinterpret_cast<uint4*>(&sB[r0][c16_s0]) = gB0;
             *reinterpret_cast<uint4*>(&sB[r1][c16_s1]) = gB1;
-            __syncthreads();
+            ht_lds_sync();
         }
     }
 #endif
@@ -1585,7 +1586,7 @@ __global__ void __launch_bounds__(128, 4) sm75_w8a8_imma_gemm_64_kernel(
             *reinterpret_cast<uint4*>(&sB[r0][c16_s0]) = make_uint4(0, 0, 0, 0);
             *reinterpret_cast<uint4*>(&sB[r1][c16_s1]) = make_uint4(0, 0, 0, 0);
         }
-        __syncthreads();
+        ht_lds_sync();
 
 #if defined(HUATENG_RDNA3_WMMA)
         const int idx16 = lane & 15;
@@ -1616,7 +1617,7 @@ __global__ void __launch_bounds__(128, 4) sm75_w8a8_imma_gemm_64_kernel(
                     mma_s8_m8n8k16(acc[mi][ni][0], acc[mi][ni][1], a[mi], b[ni], acc[mi][ni][0], acc[mi][ni][1]);
         }
 #endif
-        __syncthreads();
+        ht_lds_sync();
     }
 
 #if defined(HUATENG_RDNA3_WMMA)
@@ -1776,7 +1777,7 @@ __global__ void __launch_bounds__(BN_TILE, 1) sm75_w8a8_shared_gate_up_swiglu_qu
                 *reinterpret_cast<uint4*>(&sB[r][c16_s]) =
                     *reinterpret_cast<const uint4*>(W_gate_i8 + static_cast<size_t>(col_base + r) * K + k0 + c16);
             }
-            __syncthreads();
+            ht_lds_sync();
 
             #pragma unroll
             for (int kk = 0; kk < BK; kk += 16) {
@@ -1787,7 +1788,7 @@ __global__ void __launch_bounds__(BN_TILE, 1) sm75_w8a8_shared_gate_up_swiglu_qu
                 accG[0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b0, accG[0], false);
                 accG[1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b1, accG[1], false);
             }
-            __syncthreads();
+            ht_lds_sync();
 
             #pragma unroll
             for (int t = 0; t < 4; ++t) {
@@ -1798,7 +1799,7 @@ __global__ void __launch_bounds__(BN_TILE, 1) sm75_w8a8_shared_gate_up_swiglu_qu
                 *reinterpret_cast<uint4*>(&sB[r][c16_s]) =
                     *reinterpret_cast<const uint4*>(W_up_i8 + static_cast<size_t>(col_base + r) * K + k0 + c16);
             }
-            __syncthreads();
+            ht_lds_sync();
 
             #pragma unroll
             for (int kk = 0; kk < BK; kk += 16) {
@@ -1809,7 +1810,7 @@ __global__ void __launch_bounds__(BN_TILE, 1) sm75_w8a8_shared_gate_up_swiglu_qu
                 accU[0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b0, accU[0], false);
                 accU[1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b1, accU[1], false);
             }
-            __syncthreads();
+            ht_lds_sync();
         }
 
         const int c0 = col_base + wn + idx16;
@@ -1838,7 +1839,7 @@ __global__ void __launch_bounds__(BN_TILE, 1) sm75_w8a8_shared_gate_up_swiglu_qu
         float tmax = halfwarp16_max(local_max_w[i]);
         if (idx16 == 0) s_rmax[i * 2 + half_w][warp] = tmax;
     }
-    __syncthreads();
+    ht_lds_sync();
 
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -1892,7 +1893,7 @@ __global__ void __launch_bounds__(BN_TILE, 1) sm75_w8a8_shared_gate_up_swiglu_qu
                 *reinterpret_cast<uint4*>(&sB[r][c16_s]) =
                     *reinterpret_cast<const uint4*>(W_gate_i8 + static_cast<size_t>(col_base + r) * K + k0 + c16);
             }
-            __syncthreads();
+            ht_lds_sync();
 
             #pragma unroll
             for (int kk = 0; kk < BK; kk += 16) {
@@ -1908,7 +1909,7 @@ __global__ void __launch_bounds__(BN_TILE, 1) sm75_w8a8_shared_gate_up_swiglu_qu
                 mma_s8_m8n8k16(accG[0][3][0], accG[0][3][1], a0, b3, accG[0][3][0], accG[0][3][1]);
                 mma_s8_m8n8k16(accG[1][3][0], accG[1][3][1], a1, b3, accG[1][3][0], accG[1][3][1]);
             }
-            __syncthreads();
+            ht_lds_sync();
 
             #pragma unroll
             for (int t = 0; t < 4; ++t) {
@@ -1919,7 +1920,7 @@ __global__ void __launch_bounds__(BN_TILE, 1) sm75_w8a8_shared_gate_up_swiglu_qu
                 *reinterpret_cast<uint4*>(&sB[r][c16_s]) =
                     *reinterpret_cast<const uint4*>(W_up_i8 + static_cast<size_t>(col_base + r) * K + k0 + c16);
             }
-            __syncthreads();
+            ht_lds_sync();
 
             #pragma unroll
             for (int kk = 0; kk < BK; kk += 16) {
@@ -1935,7 +1936,7 @@ __global__ void __launch_bounds__(BN_TILE, 1) sm75_w8a8_shared_gate_up_swiglu_qu
                 mma_s8_m8n8k16(accU[0][3][0], accU[0][3][1], a0, b3, accU[0][3][0], accU[0][3][1]);
                 mma_s8_m8n8k16(accU[1][3][0], accU[1][3][1], a1, b3, accU[1][3][0], accU[1][3][1]);
             }
-            __syncthreads();
+            ht_lds_sync();
         }
 
         float sg0[4], sg1[4], su0[4], su1[4];
@@ -1974,7 +1975,7 @@ __global__ void __launch_bounds__(BN_TILE, 1) sm75_w8a8_shared_gate_up_swiglu_qu
         tmax = fmaxf(tmax, __shfl_xor_sync(0xFFFFFFFFu, tmax, 2));
         if (tig == 0) s_rmax[mi * 8 + groupID][warp] = tmax;
     }
-    __syncthreads();
+    ht_lds_sync();
 
     #pragma unroll
     for (int mi = 0; mi < 2; ++mi) {
@@ -2065,7 +2066,7 @@ __global__ void __launch_bounds__(128, 4) sm75_fp16_tc_gemm_kernel(
             *reinterpret_cast<uint4*>(&sA[r][c8_s]) = *reinterpret_cast<const uint4*>(X_fp16 + static_cast<size_t>(ra) * K + k0 + c8);
             *reinterpret_cast<uint4*>(&sB[r][c8_s]) = *reinterpret_cast<const uint4*>(W_fp16 + static_cast<size_t>(rb) * K + k0 + c8);
         }
-        __syncthreads();
+        ht_lds_sync();
 
 #if defined(HUATENG_RDNA3_WMMA)
         auto load_f16x16 = [&](const half* row_ptr, int kk) -> ht_f16x16 {
@@ -2115,7 +2116,7 @@ __global__ void __launch_bounds__(128, 4) sm75_fp16_tc_gemm_kernel(
             }
         }
 #endif
-        __syncthreads();
+        ht_lds_sync();
     }
 
     const int32_t y_ld = (out_stride > 0) ? out_stride : N;
@@ -2244,7 +2245,7 @@ __global__ void __launch_bounds__(128, 4) mla_prefill_step1_qlat_tc_kernel(
                                             static_cast<float>(wb[p * 2 + 1]) * kInv128);
             }
         }
-        __syncthreads();
+        ht_lds_sync();
 
 #if defined(HUATENG_RDNA3_WMMA)
         auto load_f16x16 = [](const half* p) -> ht_f16x16 {
@@ -2285,7 +2286,7 @@ __global__ void __launch_bounds__(128, 4) mla_prefill_step1_qlat_tc_kernel(
                     mma_f16_f16_m16n8k8(acc[mi][ni][0], acc[mi][ni][1], a0[mi], a1[mi], b[ni], acc[mi][ni][0], acc[mi][ni][1]);
         }
 #endif
-        __syncthreads();
+        ht_lds_sync();
     }
 
     const float sc128 = scale * 128.0f;
@@ -2424,7 +2425,7 @@ __global__ void __launch_bounds__(512, 1) mla_prefill_step2_mqa_ptx_kernel(
             s_l[tid] = (sink_param_H && h < H_loc) ? 1.0f : 0.0f;
         }
     }
-    __syncthreads();
+    ht_lds_sync();
 
     // Register-resident O[16, 64] per warp (ONLY 32 floats -> ~60 regs/thread, 0 spills!)
 #if defined(HUATENG_RDNA3_WMMA)
@@ -2480,7 +2481,7 @@ __global__ void __launch_bounds__(512, 1) mla_prefill_step2_mqa_ptx_kernel(
                 }
             }
         }
-        __syncthreads();
+        ht_lds_sync();
 
 #if defined(HUATENG_RDNA3_WMMA)
         // 2. Native RDNA 3 FP16 WMMA 4-Way K-Split QK^T (Dual accumulators hide 8-cycle WMMA RAW latency!)
@@ -2537,7 +2538,7 @@ __global__ void __launch_bounds__(512, 1) mla_prefill_step2_mqa_ptx_kernel(
         *reinterpret_cast<uint32_t*>(&sp[groupID * 16 + n_half * 8 + tig * 2])       = sh0;
         *reinterpret_cast<uint32_t*>(&sp[(groupID + 8) * 16 + n_half * 8 + tig * 2]) = sh1;
 #endif
-        __syncthreads();
+        ht_lds_sync();
 
         // 3. 1-Pass Parallel 32-Half-Warp Online Softmax (ALL 32 rows simultaneously in 1 iteration!)
         {
@@ -2568,7 +2569,7 @@ __global__ void __launch_bounds__(512, 1) mla_prefill_step2_mqa_ptx_kernel(
                 s_alp[r] = alpha;
             }
         }
-        __syncthreads();
+        ht_lds_sync();
 
 #if defined(HUATENG_RDNA3_WMMA)
         // 4. Native RDNA 3 FP16 WMMA PV (4x 16x16x16 tiles per warp, direct FP32 accumulation!)
@@ -2625,7 +2626,7 @@ __global__ void __launch_bounds__(512, 1) mla_prefill_step2_mqa_ptx_kernel(
             o_reg[ni][2] += f1.x; o_reg[ni][3] += f1.y;
         }
 #endif
-        __syncthreads();
+        ht_lds_sync();
     }
 
     // 5. Register-direct normalize & writeout
@@ -2735,7 +2736,7 @@ __global__ void __launch_bounds__(128, 4) mla_prefill_step3_wv_tc_kernel(
                                             static_cast<float>(wb[p * 2 + 1]) * kInv128);
             }
         }
-        __syncthreads();
+        ht_lds_sync();
 
 #if defined(HUATENG_RDNA3_WMMA)
         auto load_f16x16 = [](const half* p) -> ht_f16x16 {
@@ -2776,7 +2777,7 @@ __global__ void __launch_bounds__(128, 4) mla_prefill_step3_wv_tc_kernel(
                     mma_f16_f16_m16n8k8(acc[mi][ni][0], acc[mi][ni][1], a0[mi], a1[mi], b[ni], acc[mi][ni][0], acc[mi][ni][1]);
         }
 #endif
-        __syncthreads();
+        ht_lds_sync();
     }
 
 #if defined(HUATENG_RDNA3_WMMA)
@@ -2848,7 +2849,7 @@ __global__ void __launch_bounds__(256) quant_kv_pool_c_to_i8_kernel(
     float mx = fmaxf(fabsf(f2.x), fabsf(f2.y));
     mx = warp_max(mx);
     if (lane == 0) s_mx[warp] = mx;
-    __syncthreads();
+    ht_lds_sync();
     if (warp == 0) {
         float t = (lane < 8) ? s_mx[lane] : 1e-8f;
         t = warp_max(fmaxf(t, 1e-8f));
@@ -2858,7 +2859,7 @@ __global__ void __launch_bounds__(256) quant_kv_pool_c_to_i8_kernel(
             c_kv_sc[s] = sc;
         }
     }
-    __syncthreads();
+    ht_lds_sync();
     const float inv = s_mx[0];
     int q0 = max(-127, min(127, __float2int_rn(f2.x * inv)));
     int q1 = max(-127, min(127, __float2int_rn(f2.y * inv)));
@@ -2927,7 +2928,7 @@ __global__ void __launch_bounds__(256, 2) mla_prefill_expand_v_imma_kernel(
     *reinterpret_cast<uint4*>(&sA[r0][c16_s0]) = va0 ? *reinterpret_cast<const uint4*>(pA0) : make_uint4(0, 0, 0, 0);
     *reinterpret_cast<uint4*>(&sA[r1][c16_s1]) = va1 ? *reinterpret_cast<const uint4*>(pA1) : make_uint4(0, 0, 0, 0);
     *reinterpret_cast<uint4*>(&sB[r0][c16_s0]) = *reinterpret_cast<const uint4*>(pB0);
-    __syncthreads();
+    ht_lds_sync();
 
     for (int k0 = 0; k0 < 512; k0 += BK) {
         const bool has_next = (k0 + BK < 512);
@@ -2968,11 +2969,11 @@ __global__ void __launch_bounds__(256, 2) mla_prefill_expand_v_imma_kernel(
 #endif
 
         if (has_next) {
-            __syncthreads();
+            ht_lds_sync();
             *reinterpret_cast<uint4*>(&sA[r0][c16_s0]) = gA0;
             *reinterpret_cast<uint4*>(&sA[r1][c16_s1]) = gA1;
             *reinterpret_cast<uint4*>(&sB[r0][c16_s0]) = gB0;
-            __syncthreads();
+            ht_lds_sync();
         }
     }
 
@@ -3125,7 +3126,7 @@ __global__ void __launch_bounds__(256, 2) mla_prefill_expand_kv_kernel(
                 sB[r][d_sub ^ (((r >> 1) & 3) << 3)] = __hmul(__int2half_rn(wb[q]), h_i128);
             }
         }
-        __syncthreads();
+        ht_lds_sync();
 
 #if defined(HUATENG_RDNA3_WMMA)
         auto load_f16x16 = [&](const half* row_ptr, int kk) -> ht_f16x16 {
@@ -3164,7 +3165,7 @@ __global__ void __launch_bounds__(256, 2) mla_prefill_expand_kv_kernel(
             mma_f16_f16_m16n8k8(acc[1][3][0], acc[1][3][1], a2, a3, b3, acc[1][3][0], acc[1][3][1]);
         }
 #endif
-        __syncthreads();
+        ht_lds_sync();
     }
 
     const int32_t out_dim = is_v ? 256 : 192;
@@ -3268,7 +3269,7 @@ __global__ void __launch_bounds__(512, 1) mla_prefill_expanded_fa2_kernel(
         s_m[tid] = sink_param_H ? sink_param_H[h] : -1e30f;
         s_l[tid] = sink_param_H ? 1.0f : 0.0f;
     }
-    __syncthreads();
+    ht_lds_sync();
 
 #if defined(HUATENG_RDNA3_WMMA)
     ht_f32x8 o_w[4] = {};
@@ -3324,7 +3325,7 @@ __global__ void __launch_bounds__(512, 1) mla_prefill_expanded_fa2_kernel(
                 *reinterpret_cast<uint4*>(&sKV[kr * LD + c8]) = make_uint4(0, 0, 0, 0);
             }
         }
-        __syncthreads();
+        ht_lds_sync();
 
 #if defined(HUATENG_RDNA3_WMMA)
         // 2. Native RDNA 3 369-TFLOPS FP16 WMMA QK^T (cg=0 -> K[0..15], cg=1 -> K[16..31]!)
@@ -3363,7 +3364,7 @@ __global__ void __launch_bounds__(512, 1) mla_prefill_expanded_fa2_kernel(
         *reinterpret_cast<uint32_t*>(&sS[(rg * 16 + groupID) * BK + cg * 8 + tig * 2])     = sh0;
         *reinterpret_cast<uint32_t*>(&sS[(rg * 16 + 8 + groupID) * BK + cg * 8 + tig * 2]) = sh1;
 #endif
-        __syncthreads();
+        ht_lds_sync();
 
         // 3. OVERLAPPED 1-Pass 64-Row Online Softmax (sS -> sP[64][40]) + V Load (-> sKV[32][264])!
         {
@@ -3420,7 +3421,7 @@ __global__ void __launch_bounds__(512, 1) mla_prefill_expanded_fa2_kernel(
                 *reinterpret_cast<uint4*>(&sKV[kr * LD + c8]) = make_uint4(0, 0, 0, 0);
             }
         }
-        __syncthreads();
+        ht_lds_sync();
 
 #if defined(HUATENG_RDNA3_WMMA)
         // 4. Native RDNA 3 FP16 WMMA PV (4x 16x16 tiles per warp x 2 K-steps = 8 WMMA ops!)
@@ -3480,7 +3481,7 @@ __global__ void __launch_bounds__(512, 1) mla_prefill_expanded_fa2_kernel(
             o_reg[ni][2] += f1.x; o_reg[ni][3] += f1.y;
         }
 #endif
-        __syncthreads();
+        ht_lds_sync();
     }
 
 #if defined(HUATENG_RDNA3_WMMA)
@@ -3653,7 +3654,7 @@ __global__ void __launch_bounds__(THREADS, (BM_TILE == 64 ? 1 : 2)) sm75_w4a8_mo
     __shared__ float   s_rmax[BM_TILE][4];
 
     if (tid < t_len) s_tok[tid] = sorted_tok[t_start + tid];
-    __syncthreads();
+    ht_lds_sync();
 
     float regG[2][4][2], regU[2][4][2];
     #pragma unroll
@@ -3694,7 +3695,7 @@ __global__ void __launch_bounds__(THREADS, (BM_TILE == 64 ? 1 : 2)) sm75_w4a8_mo
             int u = tid + t * THREADS;
             unpack_int4_uint4_to_smem(pf_w[t], sW[u >> 2], u & 3);
         }
-        __syncthreads();
+        ht_lds_sync();
 
         #pragma unroll
         for (int t = 0; t < kU4Iters; ++t) {
@@ -3736,7 +3737,7 @@ __global__ void __launch_bounds__(THREADS, (BM_TILE == 64 ? 1 : 2)) sm75_w4a8_mo
                 }
             }
         }
-        __syncthreads();
+        ht_lds_sync();
 
         if (tid < 128) s_ws[tid] = __half2float(__ldg(&S_up[static_cast<size_t>(n0 + tid) * num_g + g]));
         #pragma unroll
@@ -3744,7 +3745,7 @@ __global__ void __launch_bounds__(THREADS, (BM_TILE == 64 ? 1 : 2)) sm75_w4a8_mo
             int u = tid + t * THREADS;
             unpack_int4_uint4_to_smem(pf_w[t], sW[u >> 2], u & 3);
         }
-        __syncthreads();
+        ht_lds_sync();
 
         if (g + 1 < num_g) {
             #pragma unroll
@@ -3788,7 +3789,7 @@ __global__ void __launch_bounds__(THREADS, (BM_TILE == 64 ? 1 : 2)) sm75_w4a8_mo
                 }
             }
         }
-        __syncthreads();
+        ht_lds_sync();
     }
 
     if (wm < t_len) {
@@ -3813,7 +3814,7 @@ __global__ void __launch_bounds__(THREADS, (BM_TILE == 64 ? 1 : 2)) sm75_w4a8_mo
             }
         }
     }
-    __syncthreads();
+    ht_lds_sync();
 
     #pragma unroll
     for (int mi = 0; mi < 2; ++mi) {
@@ -3858,7 +3859,7 @@ __global__ void moe_det_gather_fp32_to_fp16_kernel(
         s_sr[tid] = tok_slot_map[static_cast<size_t>(tk) * topk + tid];
         s_wt[tid] = topk_weights[static_cast<size_t>(tk) * topk + tid];
     }
-    __syncthreads();
+    ht_lds_sync();
 
     const int dim2 = dim >> 1; // 768 = 3 * 256
     const half2* src2 = reinterpret_cast<const half2*>(sorted_down_fp16);
@@ -3985,7 +3986,7 @@ __global__ void __launch_bounds__(THREADS, 2) sm75_w4a8_moe_down_kernel(
             int u = tid + t * THREADS;
             unpack_int4_uint4_to_smem(pf_w[t], sW[u >> 2], u & 3);
         }
-        __syncthreads();
+        ht_lds_sync();
 
         if (g + 1 < mid_groups) {
             #pragma unroll
@@ -4029,7 +4030,7 @@ __global__ void __launch_bounds__(THREADS, 2) sm75_w4a8_moe_down_kernel(
                 }
             }
         }
-        __syncthreads();
+        ht_lds_sync();
     }
 
     #pragma unroll
@@ -4125,7 +4126,7 @@ __global__ void __launch_bounds__(256, 2) sm75_w4a8_moe_gate_up_v17_kernel(
     float*   s_rmax = s_ws + 128;                                // [64][4]    =  1,024 B (Total = 26,624 B!)
 
     if (tid < t_len) s_tok[tid] = sorted_tok[t_start + tid];
-    __syncthreads();
+    ht_lds_sync();
 
 #if defined(HUATENG_RDNA3_WMMA)
     float regG_w[2][2][8] = {};
@@ -4178,7 +4179,7 @@ __global__ void __launch_bounds__(256, 2) sm75_w4a8_moe_gate_up_v17_kernel(
             unpack_int4_uint4_to_smem_xor128(pf_w0, &sW[wr0 * 128], wr0 & 7, wj4);
             unpack_int4_uint4_to_smem_xor128(pf_w1, &sW[(wr0 + 64) * 128], (wr0 + 64) & 7, wj4);
         }
-        __syncthreads();
+        ht_lds_sync();
 
         // Overlap streaming HBM fetch of W_up[g] behind Gate Tensor Core MMA!
         {
@@ -4252,7 +4253,7 @@ __global__ void __launch_bounds__(256, 2) sm75_w4a8_moe_gate_up_v17_kernel(
             }
 #endif
         }
-        __syncthreads();
+        ht_lds_sync();
 
         {
             if (tid < 128) s_ws[tid] = __half2float(__ldg(&S_up[static_cast<size_t>(n0 + tid) * num_g + g]));
@@ -4261,7 +4262,7 @@ __global__ void __launch_bounds__(256, 2) sm75_w4a8_moe_gate_up_v17_kernel(
             unpack_int4_uint4_to_smem_xor128(pf_w0, &sW[wr0 * 128], wr0 & 7, wj4);
             unpack_int4_uint4_to_smem_xor128(pf_w1, &sW[(wr0 + 64) * 128], (wr0 + 64) & 7, wj4);
         }
-        __syncthreads();
+        ht_lds_sync();
 
         if (g + 1 < num_g) {
             const int wr0 = tid >> 2;
@@ -4334,7 +4335,7 @@ __global__ void __launch_bounds__(256, 2) sm75_w4a8_moe_gate_up_v17_kernel(
             }
 #endif
         }
-        __syncthreads();
+        ht_lds_sync();
     }
 
 #if defined(HUATENG_RDNA3_WMMA)
@@ -4356,7 +4357,7 @@ __global__ void __launch_bounds__(256, 2) sm75_w4a8_moe_gate_up_v17_kernel(
             }
         }
     }
-    __syncthreads();
+    ht_lds_sync();
 
     if (wm < t_len) {
         const int32_t mid_groups = inter_local >> 7;
@@ -4405,7 +4406,7 @@ __global__ void __launch_bounds__(256, 2) sm75_w4a8_moe_gate_up_v17_kernel(
             }
         }
     }
-    __syncthreads();
+    ht_lds_sync();
 
     if (wm < t_len) {
         #pragma unroll
@@ -4548,7 +4549,7 @@ __global__ void __launch_bounds__(256, 2) sm75_w4a8_moe_down_v17_kernel(
         if (tid < 64)  s_xs[tid] = xs_f;
         unpack_int4_uint4_to_smem_xor128(pf_w0, &sW[wr0 * 128], wr0_x7, wj4);
         unpack_int4_uint4_to_smem_xor128(pf_w1, &sW[wr1 * 128], wr1_x7, wj4);
-        __syncthreads();
+        ht_lds_sync();
 
         if (g + 1 < mid_groups) {
             const size_t gn_w = static_cast<size_t>(g + 1) << 4;
@@ -4615,7 +4616,7 @@ __global__ void __launch_bounds__(256, 2) sm75_w4a8_moe_down_v17_kernel(
             }
 #endif
         }
-        __syncthreads();
+        ht_lds_sync();
     }
 
     if (wm < t_len) {
@@ -4737,7 +4738,7 @@ __global__ void __launch_bounds__(512, 1) sm75_w4a8_moe_gate_up_bm128_v17_kernel
     float*   s_rmax = s_ws + 128;                                // [128][4]   =  2,048 B (Total = 36,352 B!)
 
     if (tid < t_len) s_tok[tid] = sorted_tok[t_start + tid];
-    __syncthreads();
+    ht_lds_sync();
 
 #if defined(HUATENG_RDNA3_WMMA)
     const int idx16  = lane & 15;
@@ -4787,7 +4788,7 @@ __global__ void __launch_bounds__(512, 1) sm75_w4a8_moe_gate_up_bm128_v17_kernel
             const int wr = tid >> 2;
             unpack_int4_uint4_to_smem_xor128(pf_w, &sW[wr * 128], wr & 7, tid & 3);
         }
-        __syncthreads();
+        ht_lds_sync();
 
         {
             const int wr = tid >> 2;
@@ -4852,14 +4853,14 @@ __global__ void __launch_bounds__(512, 1) sm75_w4a8_moe_gate_up_bm128_v17_kernel
             }
 #endif
         }
-        __syncthreads();
+        ht_lds_sync();
 
         {
             if (tid < 128) s_ws[tid] = __half2float(__ldg(&S_up[static_cast<size_t>(n0 + tid) * num_g + g]));
             const int wr = tid >> 2;
             unpack_int4_uint4_to_smem_xor128(pf_w, &sW[wr * 128], wr & 7, tid & 3);
         }
-        __syncthreads();
+        ht_lds_sync();
 
         if (g + 1 < num_g) {
             const int wr = tid >> 2;
@@ -4924,7 +4925,7 @@ __global__ void __launch_bounds__(512, 1) sm75_w4a8_moe_gate_up_bm128_v17_kernel
             }
 #endif
         }
-        __syncthreads();
+        ht_lds_sync();
     }
 
 #if defined(HUATENG_RDNA3_WMMA)
@@ -4946,7 +4947,7 @@ __global__ void __launch_bounds__(512, 1) sm75_w4a8_moe_gate_up_bm128_v17_kernel
             }
         }
     }
-    __syncthreads();
+    ht_lds_sync();
 
     if (wm < t_len) {
         const int32_t mid_groups = inter_local >> 7;
@@ -4995,7 +4996,7 @@ __global__ void __launch_bounds__(512, 1) sm75_w4a8_moe_gate_up_bm128_v17_kernel
             }
         }
     }
-    __syncthreads();
+    ht_lds_sync();
 
     if (wm < t_len) {
         #pragma unroll
@@ -5132,7 +5133,7 @@ __global__ void __launch_bounds__(512, 1) sm75_w4a8_moe_down_bm128_v17_kernel(
             s_xs[tid] = xs_f;
         }
         unpack_int4_uint4_to_smem_xor128(pf_w, &sW[wr * 128], wr_x7, wj4);
-        __syncthreads();
+        ht_lds_sync();
 
         if (g + 1 < mid_groups) {
             const size_t gn_w = static_cast<size_t>(g + 1) << 4;
@@ -5198,7 +5199,7 @@ __global__ void __launch_bounds__(512, 1) sm75_w4a8_moe_down_bm128_v17_kernel(
             }
 #endif
         }
-        __syncthreads();
+        ht_lds_sync();
     }
 
     if (wm < t_len) {
@@ -5553,7 +5554,7 @@ __global__ void __launch_bounds__(128, 4) sm75_fp16_tc_gemm_bm32_bk64_kernel(
                 ? __ldcs(reinterpret_cast<const uint4*>(W_fp16 + static_cast<size_t>(bn + r) * K + k0 + c8))
                 : make_uint4(0, 0, 0, 0);
         }
-        __syncthreads();
+        ht_lds_sync();
 
 #if defined(HUATENG_RDNA3_WMMA)
         auto load_f16x16 = [&](const half* row_ptr, int kk) -> ht_f16x16 {
@@ -5590,7 +5591,7 @@ __global__ void __launch_bounds__(128, 4) sm75_fp16_tc_gemm_bm32_bk64_kernel(
             acc[ni][2] += f1.x; acc[ni][3] += f1.y;
         }
 #endif
-        __syncthreads();
+        ht_lds_sync();
     }
 
     const int32_t y_ld = (out_stride > 0) ? out_stride : N;

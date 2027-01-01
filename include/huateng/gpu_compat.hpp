@@ -335,9 +335,25 @@ __device__ __forceinline__ void hip_mma_f16_f16_m16n8k8(
     d1 = *reinterpret_cast<const uint32_t*>(&h1);
 }
 
+// LDS-only workgroup barrier on RDNA 3/4: avoids draining unrelated in-flight global HBM loads (vmcnt(0))
+__device__ __forceinline__ void ht_lds_sync() {
+#if defined(__GFX11__) || defined(__GFX12__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+
 #endif // __HIPCC__
 
 #else
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#if defined(__CUDACC__)
+static __device__ __forceinline__ void ht_lds_sync() {
+    __syncthreads();
+}
+#endif
 #endif
