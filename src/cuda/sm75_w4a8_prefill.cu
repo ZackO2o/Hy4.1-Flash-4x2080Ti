@@ -1099,20 +1099,25 @@ __global__ void __launch_bounds__(256, 2) sm75_w8a8_imma_gemm_128_kernel(
     const int sw_mask = ((lane >> 1) & 3) << 4;
 
 #if defined(HUATENG_RDNA3_WMMA)
-    // Branchless clamped 4-way uint4 staging: 0 scratch spills, ~119 VGPR -> higher wave occupancy on RDNA3!
+    // Software-pipelined branchless 4-way uint4 staging: overlaps next K-tile HBM loads behind 32 WMMA ops!
     {
         const int idx16 = lane & 15;
         const int sw_m = ((idx16 >> 1) & 3) << 4;
+        *reinterpret_cast<uint4*>(&sA[r0][c16_s0]) = *reinterpret_cast<const uint4*>(pA0);
+        *reinterpret_cast<uint4*>(&sA[r1][c16_s1]) = *reinterpret_cast<const uint4*>(pA1);
+        *reinterpret_cast<uint4*>(&sB[r0][c16_s0]) = *reinterpret_cast<const uint4*>(pB0);
+        *reinterpret_cast<uint4*>(&sB[r1][c16_s1]) = *reinterpret_cast<const uint4*>(pB1);
+        __syncthreads();
         for (int k0 = 0; k0 < K; k0 += BK) {
-            uint4 gA0 = *reinterpret_cast<const uint4*>(pA0 + k0);
-            uint4 gA1 = *reinterpret_cast<const uint4*>(pA1 + k0);
-            uint4 gB0 = *reinterpret_cast<const uint4*>(pB0 + k0);
-            uint4 gB1 = *reinterpret_cast<const uint4*>(pB1 + k0);
-            *reinterpret_cast<uint4*>(&sA[r0][c16_s0]) = gA0;
-            *reinterpret_cast<uint4*>(&sA[r1][c16_s1]) = gA1;
-            *reinterpret_cast<uint4*>(&sB[r0][c16_s0]) = gB0;
-            *reinterpret_cast<uint4*>(&sB[r1][c16_s1]) = gB1;
-            __syncthreads();
+            const bool has_next = (k0 + BK < K);
+            uint4 gA0, gA1, gB0, gB1;
+            if (has_next) {
+                const int kn = k0 + BK;
+                gA0 = *reinterpret_cast<const uint4*>(pA0 + kn);
+                gA1 = *reinterpret_cast<const uint4*>(pA1 + kn);
+                gB0 = *reinterpret_cast<const uint4*>(pB0 + kn);
+                gB1 = *reinterpret_cast<const uint4*>(pB1 + kn);
+            }
             #pragma unroll
             for (int kk = 0; kk < BK; kk += 16) {
                 const int ksw = kk ^ sw_m;
@@ -1125,7 +1130,14 @@ __global__ void __launch_bounds__(256, 2) sm75_w8a8_imma_gemm_128_kernel(
                     acc_w[mi][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b1, acc_w[mi][1], false);
                 }
             }
-            __syncthreads();
+            if (has_next) {
+                __syncthreads();
+                *reinterpret_cast<uint4*>(&sA[r0][c16_s0]) = gA0;
+                *reinterpret_cast<uint4*>(&sA[r1][c16_s1]) = gA1;
+                *reinterpret_cast<uint4*>(&sB[r0][c16_s0]) = gB0;
+                *reinterpret_cast<uint4*>(&sB[r1][c16_s1]) = gB1;
+                __syncthreads();
+            }
         }
     }
 #else
@@ -2483,24 +2495,38 @@ __global__ void __launch_bounds__(512, 1) mla_prefill_step2_mqa_ptx_kernel(
         __syncthreads();
 
 #if defined(HUATENG_RDNA3_WMMA)
-        // 2. Native RDNA 3 FP16 WMMA 4-Way K-Split QK^T (ONLY 9 WMMA ops per active warp!)
+        // 2. Native RDNA 3 FP16 WMMA 4-Way K-Split QK^T (Dual accumulators hide 8-cycle WMMA RAW latency!)
         if (cg < 4) {
-            ht_f32x8 acc_s = {};
+            ht_f32x8 acc_s0 = {}, acc_s1 = {};
             const half* q_row = sQ  + (rg * 16 + idx16) * LD;
             const half* k_row = sKV + idx16 * LD;
-            #pragma unroll 3
-            for (int kk = d_begin; kk < d_end; kk += 16) {
+            #pragma unroll
+            for (int kk = d_begin; kk < d_end - 16; kk += 32) {
+                ht_f16x16 qa0, kb0, qa1, kb1;
+                *reinterpret_cast<uint4*>(&qa0)       = *reinterpret_cast<const uint4*>(q_row + kk);
+                *(reinterpret_cast<uint4*>(&qa0) + 1) = *reinterpret_cast<const uint4*>(q_row + kk + 8);
+                *reinterpret_cast<uint4*>(&kb0)       = *reinterpret_cast<const uint4*>(k_row + kk);
+                *(reinterpret_cast<uint4*>(&kb0) + 1) = *reinterpret_cast<const uint4*>(k_row + kk + 8);
+                *reinterpret_cast<uint4*>(&qa1)       = *reinterpret_cast<const uint4*>(q_row + kk + 16);
+                *(reinterpret_cast<uint4*>(&qa1) + 1) = *reinterpret_cast<const uint4*>(q_row + kk + 24);
+                *reinterpret_cast<uint4*>(&kb1)       = *reinterpret_cast<const uint4*>(k_row + kk + 16);
+                *(reinterpret_cast<uint4*>(&kb1) + 1) = *reinterpret_cast<const uint4*>(k_row + kk + 24);
+                acc_s0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa0, kb0, acc_s0);
+                acc_s1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa1, kb1, acc_s1);
+            }
+            {
+                const int kk = d_end - 16;
                 ht_f16x16 qa, kb;
                 *reinterpret_cast<uint4*>(&qa)       = *reinterpret_cast<const uint4*>(q_row + kk);
                 *(reinterpret_cast<uint4*>(&qa) + 1) = *reinterpret_cast<const uint4*>(q_row + kk + 8);
                 *reinterpret_cast<uint4*>(&kb)       = *reinterpret_cast<const uint4*>(k_row + kk);
                 *(reinterpret_cast<uint4*>(&kb) + 1) = *reinterpret_cast<const uint4*>(k_row + kk + 8);
-                acc_s = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa, kb, acc_s);
+                acc_s0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa, kb, acc_s0);
             }
             half* sp = sPart + (rg * 4 + cg) * 256;
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                sp[(i * 2 + half_w) * 16 + idx16] = __float2half(acc_s[i]);
+                sp[(i * 2 + half_w) * 16 + idx16] = __float2half(acc_s0[i] + acc_s1[i]);
             }
         }
 #else
@@ -4177,27 +4203,30 @@ __global__ void __launch_bounds__(256, 2) sm75_w4a8_moe_gate_up_v17_kernel(
 
         if (wm < t_len) {
 #if defined(HUATENG_RDNA3_WMMA)
+            // Merged 2x2 WMMA tile: shares b0/b1 across mh=0,1 (2x less LDS reads + 4-way WMMA ILP!)
             const float ws0 = s_ws[wn + idx16];
             const float ws1 = s_ws[wn + 16 + idx16];
+            ht_i32x8 d[2][2] = {};
+            #pragma unroll 2
+            for (int kk = 0; kk < 8; ++kk) {
+                const int ksw = (kk ^ idx_x7) << 4;
+                ht_i32x4 a0 = *reinterpret_cast<const ht_i32x4*>(&sX[(wm + idx16) * 128 + ksw]);
+                ht_i32x4 a1 = *reinterpret_cast<const ht_i32x4*>(&sX[(wm + 16 + idx16) * 128 + ksw]);
+                ht_i32x4 b0 = *reinterpret_cast<const ht_i32x4*>(&sW[(wn + idx16) * 128 + ksw]);
+                ht_i32x4 b1 = *reinterpret_cast<const ht_i32x4*>(&sW[(wn + 16 + idx16) * 128 + ksw]);
+                d[0][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, d[0][0], false);
+                d[0][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b1, d[0][1], false);
+                d[1][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b0, d[1][0], false);
+                d[1][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, d[1][1], false);
+            }
             #pragma unroll
             for (int mh = 0; mh < 2; ++mh) {
                 const int wm_sub = wm + mh * 16;
-                if (wm_sub >= t_len) break;
-                ht_i32x8 d0 = {}, d1 = {};
-                #pragma unroll 2
-                for (int kk = 0; kk < 8; ++kk) {
-                    const int ksw = (kk ^ idx_x7) << 4;
-                    ht_i32x4 a  = *reinterpret_cast<const ht_i32x4*>(&sX[(wm_sub + idx16) * 128 + ksw]);
-                    ht_i32x4 b0 = *reinterpret_cast<const ht_i32x4*>(&sW[(wn + idx16) * 128 + ksw]);
-                    ht_i32x4 b1 = *reinterpret_cast<const ht_i32x4*>(&sW[(wn + 16 + idx16) * 128 + ksw]);
-                    d0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b0, d0, false);
-                    d1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b1, d1, false);
-                }
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     const float xs = s_xs[wm_sub + i * 2 + half_w];
-                    regG_w[mh][0][i] = fmaf(static_cast<float>(d0[i]), xs * ws0, regG_w[mh][0][i]);
-                    regG_w[mh][1][i] = fmaf(static_cast<float>(d1[i]), xs * ws1, regG_w[mh][1][i]);
+                    regG_w[mh][0][i] = fmaf(static_cast<float>(d[mh][0][i]), xs * ws0, regG_w[mh][0][i]);
+                    regG_w[mh][1][i] = fmaf(static_cast<float>(d[mh][1][i]), xs * ws1, regG_w[mh][1][i]);
                 }
             }
 #else
@@ -4256,27 +4285,30 @@ __global__ void __launch_bounds__(256, 2) sm75_w4a8_moe_gate_up_v17_kernel(
 
         if (wm < t_len) {
 #if defined(HUATENG_RDNA3_WMMA)
+            // Merged 2x2 WMMA tile: shares b0/b1 across mh=0,1 (2x less LDS reads + 4-way WMMA ILP!)
             const float ws0 = s_ws[wn + idx16];
             const float ws1 = s_ws[wn + 16 + idx16];
+            ht_i32x8 d[2][2] = {};
+            #pragma unroll 2
+            for (int kk = 0; kk < 8; ++kk) {
+                const int ksw = (kk ^ idx_x7) << 4;
+                ht_i32x4 a0 = *reinterpret_cast<const ht_i32x4*>(&sX[(wm + idx16) * 128 + ksw]);
+                ht_i32x4 a1 = *reinterpret_cast<const ht_i32x4*>(&sX[(wm + 16 + idx16) * 128 + ksw]);
+                ht_i32x4 b0 = *reinterpret_cast<const ht_i32x4*>(&sW[(wn + idx16) * 128 + ksw]);
+                ht_i32x4 b1 = *reinterpret_cast<const ht_i32x4*>(&sW[(wn + 16 + idx16) * 128 + ksw]);
+                d[0][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, d[0][0], false);
+                d[0][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b1, d[0][1], false);
+                d[1][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b0, d[1][0], false);
+                d[1][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, d[1][1], false);
+            }
             #pragma unroll
             for (int mh = 0; mh < 2; ++mh) {
                 const int wm_sub = wm + mh * 16;
-                if (wm_sub >= t_len) break;
-                ht_i32x8 d0 = {}, d1 = {};
-                #pragma unroll 2
-                for (int kk = 0; kk < 8; ++kk) {
-                    const int ksw = (kk ^ idx_x7) << 4;
-                    ht_i32x4 a  = *reinterpret_cast<const ht_i32x4*>(&sX[(wm_sub + idx16) * 128 + ksw]);
-                    ht_i32x4 b0 = *reinterpret_cast<const ht_i32x4*>(&sW[(wn + idx16) * 128 + ksw]);
-                    ht_i32x4 b1 = *reinterpret_cast<const ht_i32x4*>(&sW[(wn + 16 + idx16) * 128 + ksw]);
-                    d0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b0, d0, false);
-                    d1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b1, d1, false);
-                }
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     const float xs = s_xs[wm_sub + i * 2 + half_w];
-                    regU_w[mh][0][i] = fmaf(static_cast<float>(d0[i]), xs * ws0, regU_w[mh][0][i]);
-                    regU_w[mh][1][i] = fmaf(static_cast<float>(d1[i]), xs * ws1, regU_w[mh][1][i]);
+                    regU_w[mh][0][i] = fmaf(static_cast<float>(d[mh][0][i]), xs * ws0, regU_w[mh][0][i]);
+                    regU_w[mh][1][i] = fmaf(static_cast<float>(d[mh][1][i]), xs * ws1, regU_w[mh][1][i]);
                 }
             }
 #else
@@ -4777,27 +4809,30 @@ __global__ void __launch_bounds__(512, 1) sm75_w4a8_moe_gate_up_bm128_v17_kernel
 
         if (wm < t_len) {
 #if defined(HUATENG_RDNA3_WMMA)
+            // Merged 2x2 WMMA tile: shares b0/b1 across mh=0,1 (2x less LDS reads + 4-way WMMA ILP!)
             const float ws0 = s_ws[wn + idx16];
             const float ws1 = s_ws[wn + 16 + idx16];
+            ht_i32x8 d[2][2] = {};
+            #pragma unroll 2
+            for (int kk = 0; kk < 8; ++kk) {
+                const int ksw = (kk ^ idx_x7) << 4;
+                ht_i32x4 a0 = *reinterpret_cast<const ht_i32x4*>(&sX[(wm + idx16) * 128 + ksw]);
+                ht_i32x4 a1 = *reinterpret_cast<const ht_i32x4*>(&sX[(wm + 16 + idx16) * 128 + ksw]);
+                ht_i32x4 b0 = *reinterpret_cast<const ht_i32x4*>(&sW[(wn + idx16) * 128 + ksw]);
+                ht_i32x4 b1 = *reinterpret_cast<const ht_i32x4*>(&sW[(wn + 16 + idx16) * 128 + ksw]);
+                d[0][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, d[0][0], false);
+                d[0][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b1, d[0][1], false);
+                d[1][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b0, d[1][0], false);
+                d[1][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, d[1][1], false);
+            }
             #pragma unroll
             for (int mh = 0; mh < 2; ++mh) {
                 const int wm_sub = wm + mh * 16;
-                if (wm_sub >= t_len) break;
-                ht_i32x8 d0 = {}, d1 = {};
-                #pragma unroll 2
-                for (int kk = 0; kk < 8; ++kk) {
-                    const int ksw = (kk ^ idx_x7) << 4;
-                    ht_i32x4 a  = *reinterpret_cast<const ht_i32x4*>(&sX[(wm_sub + idx16) * 128 + ksw]);
-                    ht_i32x4 b0 = *reinterpret_cast<const ht_i32x4*>(&sW[(wn + idx16) * 128 + ksw]);
-                    ht_i32x4 b1 = *reinterpret_cast<const ht_i32x4*>(&sW[(wn + 16 + idx16) * 128 + ksw]);
-                    d0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b0, d0, false);
-                    d1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b1, d1, false);
-                }
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     const float xs = s_xs[wm_sub + i * 2 + half_w];
-                    regG_w[mh][0][i] = fmaf(static_cast<float>(d0[i]), xs * ws0, regG_w[mh][0][i]);
-                    regG_w[mh][1][i] = fmaf(static_cast<float>(d1[i]), xs * ws1, regG_w[mh][1][i]);
+                    regG_w[mh][0][i] = fmaf(static_cast<float>(d[mh][0][i]), xs * ws0, regG_w[mh][0][i]);
+                    regG_w[mh][1][i] = fmaf(static_cast<float>(d[mh][1][i]), xs * ws1, regG_w[mh][1][i]);
                 }
             }
 #else
@@ -4846,27 +4881,30 @@ __global__ void __launch_bounds__(512, 1) sm75_w4a8_moe_gate_up_bm128_v17_kernel
 
         if (wm < t_len) {
 #if defined(HUATENG_RDNA3_WMMA)
+            // Merged 2x2 WMMA tile: shares b0/b1 across mh=0,1 (2x less LDS reads + 4-way WMMA ILP!)
             const float ws0 = s_ws[wn + idx16];
             const float ws1 = s_ws[wn + 16 + idx16];
+            ht_i32x8 d[2][2] = {};
+            #pragma unroll 2
+            for (int kk = 0; kk < 8; ++kk) {
+                const int ksw = (kk ^ idx_x7) << 4;
+                ht_i32x4 a0 = *reinterpret_cast<const ht_i32x4*>(&sX[(wm + idx16) * 128 + ksw]);
+                ht_i32x4 a1 = *reinterpret_cast<const ht_i32x4*>(&sX[(wm + 16 + idx16) * 128 + ksw]);
+                ht_i32x4 b0 = *reinterpret_cast<const ht_i32x4*>(&sW[(wn + idx16) * 128 + ksw]);
+                ht_i32x4 b1 = *reinterpret_cast<const ht_i32x4*>(&sW[(wn + 16 + idx16) * 128 + ksw]);
+                d[0][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, d[0][0], false);
+                d[0][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b1, d[0][1], false);
+                d[1][0] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b0, d[1][0], false);
+                d[1][1] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, d[1][1], false);
+            }
             #pragma unroll
             for (int mh = 0; mh < 2; ++mh) {
                 const int wm_sub = wm + mh * 16;
-                if (wm_sub >= t_len) break;
-                ht_i32x8 d0 = {}, d1 = {};
-                #pragma unroll 2
-                for (int kk = 0; kk < 8; ++kk) {
-                    const int ksw = (kk ^ idx_x7) << 4;
-                    ht_i32x4 a  = *reinterpret_cast<const ht_i32x4*>(&sX[(wm_sub + idx16) * 128 + ksw]);
-                    ht_i32x4 b0 = *reinterpret_cast<const ht_i32x4*>(&sW[(wn + idx16) * 128 + ksw]);
-                    ht_i32x4 b1 = *reinterpret_cast<const ht_i32x4*>(&sW[(wn + 16 + idx16) * 128 + ksw]);
-                    d0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b0, d0, false);
-                    d1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b1, d1, false);
-                }
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     const float xs = s_xs[wm_sub + i * 2 + half_w];
-                    regU_w[mh][0][i] = fmaf(static_cast<float>(d0[i]), xs * ws0, regU_w[mh][0][i]);
-                    regU_w[mh][1][i] = fmaf(static_cast<float>(d1[i]), xs * ws1, regU_w[mh][1][i]);
+                    regU_w[mh][0][i] = fmaf(static_cast<float>(d[mh][0][i]), xs * ws0, regU_w[mh][0][i]);
+                    regU_w[mh][1][i] = fmaf(static_cast<float>(d[mh][1][i]), xs * ws1, regU_w[mh][1][i]);
                 }
             }
 #else

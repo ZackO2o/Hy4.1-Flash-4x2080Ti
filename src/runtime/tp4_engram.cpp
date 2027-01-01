@@ -13,7 +13,7 @@
 #ifdef HUATENG_HAS_NUMA
 #include <numa.h>
 #endif
-#if defined(__AVX512F__) && defined(__AVX512BW__)
+#if defined(__AVX512F__) || defined(__AVX2__) || defined(__SSE__)
 #include <immintrin.h>
 #endif
 
@@ -85,7 +85,7 @@ void lookup_one_token_raw(const uint16_t* emb_bf16,
         const int64_t mix = (h < 8) ? mix2 : mix3;
         const int64_t row = (mix % head_primes[h]) + head_offsets[h];
         head_ptrs[h] = emb_bf16 + static_cast<size_t>(row) * 96;
-#if defined(__AVX512F__)
+#if defined(__SSE__) || defined(__AVX2__) || defined(__AVX512F__)
         if (h < 4) {
             const char* p = reinterpret_cast<const char*>(head_ptrs[h]);
             _mm_prefetch(p, _MM_HINT_T0);
@@ -96,7 +96,7 @@ void lookup_one_token_raw(const uint16_t* emb_bf16,
     }
 
     for (int h = 0; h < 16; ++h) {
-#if defined(__AVX512F__)
+#if defined(__SSE__) || defined(__AVX2__) || defined(__AVX512F__)
         if (h + 4 < 16) {
             const char* np = reinterpret_cast<const char*>(head_ptrs[h + 4]);
             _mm_prefetch(np, _MM_HINT_T0);
@@ -124,6 +124,34 @@ void lookup_one_token_raw(const uint16_t* emb_bf16,
                 __m512 vn = _mm512_mul_ps(_mm512_mul_ps(v[k], vinv), _mm512_loadu_ps(nw + k * 16));
                 __m256i h16 = _mm512_cvtps_ph(vn, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
                 _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_u16 + k * 16), h16);
+            }
+            continue;
+        }
+#elif defined(__AVX2__) && defined(__F16C__)
+        if (!do_fp8_rt) {
+            __m256 v[12];
+            __m256 vsq0 = _mm256_setzero_ps();
+            __m256 vsq1 = _mm256_setzero_ps();
+            for (int k = 0; k < 12; ++k) {
+                __m128i raw16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + k * 8));
+                __m256i u32 = _mm256_slli_epi32(_mm256_cvtepu16_epi32(raw16), 16);
+                v[k] = _mm256_castsi256_ps(u32);
+                if (k & 1) vsq1 = _mm256_fmadd_ps(v[k], v[k], vsq1);
+                else       vsq0 = _mm256_fmadd_ps(v[k], v[k], vsq0);
+            }
+            __m256 vsq = _mm256_add_ps(vsq0, vsq1);
+            __m128 lo = _mm256_castps256_ps128(vsq);
+            __m128 hi = _mm256_extractf128_ps(vsq, 1);
+            __m128 s4 = _mm_add_ps(lo, hi);
+            s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+            s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+            const float sq = _mm_cvtss_f32(s4);
+            const __m256 vinv = _mm256_set1_ps(1.0f / std::sqrt(sq * (1.0f / 96.0f) + rms_eps));
+            uint16_t* dst_u16 = reinterpret_cast<uint16_t*>(dst);
+            for (int k = 0; k < 12; ++k) {
+                __m256 vn = _mm256_mul_ps(_mm256_mul_ps(v[k], vinv), _mm256_loadu_ps(nw + k * 8));
+                __m128i h16 = _mm256_cvtps_ph(vn, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_u16 + k * 8), h16);
             }
             continue;
         }
@@ -261,10 +289,13 @@ Status Hy41Tp4Runner::load_engram_tp4(TieredMemoryManager& mem) {
         eh.total_rows = (mt_emb->shape.size() >= 1) ? mt_emb->shape[0] : 0;
         if (mt_emb->shard_idx >= 0) keep_engram_shards.push_back(mt_emb->shard_idx);
 
-        // Advise kernel for random 192B lookups so page cache doesn't waste readahead bandwidth
+        // Advise kernel for random 192B lookups + 2 MiB Transparent Huge Pages (512x fewer TLB misses!)
         const uintptr_t addr = reinterpret_cast<uintptr_t>(mt_emb->host_ptr);
         const uintptr_t aligned = addr & ~static_cast<uintptr_t>(4095);
         (void)madvise(reinterpret_cast<void*>(aligned), mt_emb->nbytes + (addr - aligned), MADV_RANDOM);
+#ifdef MADV_HUGEPAGE
+        (void)madvise(reinterpret_cast<void*>(aligned), mt_emb->nbytes + (addr - aligned), MADV_HUGEPAGE);
+#endif
 
         const size_t lut_n = mt_lut->nbytes / sizeof(int32_t);
         eh.lut.resize(lut_n);
@@ -386,10 +417,25 @@ Status Hy41Tp4Runner::load_engram_tp4(TieredMemoryManager& mem) {
     }
 
     engram_loaded_ = true;
-    const size_t freed_non_engram = (std::getenv("HUATENG_KEEP_PAGE_CACHE") != nullptr)
-        ? 0 : loader_.release_unused_shards(keep_engram_shards);
-    std::printf("[HuaTeng Engram] Loaded 4-Layer 63.5B Engram (118.2 GiB mmap DDR4 + ~38.0 MiB/GPU Replicated-Value TP=4, 0 main_sig AR, fp8_rt=%d | reclaimed %.2f GiB dead GPU-shard page cache)!\n",
-                engram_fp8_rt_ ? 1 : 0, static_cast<double>(freed_non_engram) / (1024.0 * 1024.0 * 1024.0));
+    size_t mem_total_kb = 0;
+    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), f)) {
+            if (std::strncmp(line, "MemTotal:", 9) == 0) {
+                std::sscanf(line + 9, "%zu", &mem_total_kb);
+                break;
+            }
+        }
+        std::fclose(f);
+    }
+    const char* drop_pc_env = std::getenv("HUATENG_DROP_PAGE_CACHE");
+    const bool keep_pc = (std::getenv("HUATENG_KEEP_PAGE_CACHE") != nullptr) ||
+                         (mem_total_kb >= 240ULL * 1024ULL * 1024ULL &&
+                          !(drop_pc_env && std::atoi(drop_pc_env) != 0));
+    const size_t freed_non_engram = keep_pc ? 0 : loader_.release_unused_shards(keep_engram_shards);
+    std::printf("[HuaTeng Engram] Loaded 4-Layer 63.5B Engram (118.2 GiB mmap DDR4 + ~38.0 MiB/GPU Replicated-Value TP=4, 0 main_sig AR, fp8_rt=%d | %s %.2f GiB GPU-shard page cache)!\n",
+                engram_fp8_rt_ ? 1 : 0, keep_pc ? "preserved" : "reclaimed",
+                static_cast<double>(freed_non_engram) / (1024.0 * 1024.0 * 1024.0));
 
     // Background async DDR4 Page-Cache prewarm (eliminates cold NVMe page faults forever!)
     const char* no_pw = std::getenv("HUATENG_NO_ENGRAM_PREWARM");

@@ -16,7 +16,8 @@
 
 namespace huateng {
 
-void Hy41Tp4Runner::record_dfly_stage1_on_rank(int32_t r, int32_t M, bool use_lc) {
+void Hy41Tp4Runner::record_dfly_stage1_on_rank(int32_t r, int32_t M, bool use_lc,
+                                               bool swap_lc, bool normed_h_lc) {
     auto& sp = spec_[r];
     const auto& df = dfly_[r];
     auto stream = streams_[r];
@@ -138,6 +139,14 @@ void Hy41Tp4Runner::record_dfly_stage1_on_rank(int32_t r, int32_t M, bool use_lc
             d_spec_state_[r]->dfly_top4_val[r][0], d_spec_state_[r]->dfly_top4_idx[r][0], stream,
             &d_spec_state_[r]->dfly_top4_sum_exp[r][0],
             use_hot ? df.d_hot_id_map : nullptr);
+        // Precompute hidden half of LC-Head (W_gate_h*h, W_up_h*h) ONCE across all M-1 slots into dead sp.q_lat/c_out!
+        if (M >= 2) {
+            cuda_ops::launch_dfly_lc_precompute_hidden_half(
+                sp.h_MD, sp.normed_MD, df.lc_hidden_norm,
+                df.lc_gate_i4, df.lc_gate_i4_s, df.lc_up_i4, df.lc_up_i4_s,
+                sp.concat_M6144, sp.q_lat, sp.c_out, sp.moe_ws,
+                M - 1, df.lc_inter_loc, D, df.rms_eps, swap_lc, normed_h_lc, stream);
+        }
     } else {
         cuda_ops::launch_local_gumbel_argmax_batched_indirect(
             sp.local_logits, M, vocab_cnt_[r], vocab_off_[r], d_spos, d_temp, d_seed,
@@ -180,15 +189,14 @@ Status Hy41Tp4Runner::capture_dfly_lc_graphs(bool swap_lc, bool normed_h_lc, boo
         float* scratch0 = sp.local_logits + static_cast<size_t>(7) * eff_v;
         float* scratch1 = sp.local_logits + static_cast<size_t>(8) * eff_v;
 
-        // M=1 Single-Branch Graphed TP=N Native INT4 LC (+ FR-Spec Hot-Vocab!)
+        // M=1 Single-Branch Graphed TP=N Native INT4 Half-Split LC (+ FR-Spec Hot-Vocab!)
         cudaError_t err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed);
         if (err != cudaSuccess) return Status::Error(cudaGetErrorString(err));
-        cuda_ops::launch_dfly_lc_concat_indirect(
-            d_embed_ptr_[r], &ds->lc_tok0, &ds->lc_slot, sp.h_MD, sp.normed_MD,
-            df.lc_embed_norm, df.lc_hidden_norm, sp.concat_M6144, D, df.rms_eps, swap_lc, normed_h_lc, stream);
-        cuda_ops::launch_sm75_w4a8_gate_up_swiglu_smallM(
-            df.lc_gate_i4, df.lc_gate_i4_s, df.lc_up_i4, df.lc_up_i4_s,
-            sp.concat_M6144, sp.mlp_mid, sp.moe_ws, 1, df.lc_inter_loc, 2 * D, 1e6f, stream);
+        cuda_ops::launch_dfly_lc_embed_half_swiglu_indirect(
+            d_embed_ptr_[r], &ds->lc_tok0, nullptr, &ds->lc_slot,
+            df.lc_embed_norm, df.lc_gate_i4, df.lc_gate_i4_s, df.lc_up_i4, df.lc_up_i4_s,
+            sp.q_lat, sp.c_out, sp.concat_M6144, sp.mlp_mid, sp.moe_ws,
+            1, df.lc_inter_loc, D, df.rms_eps, 1e6f, swap_lc, stream);
         cuda_ops::launch_sm75_w4a8_gemm_smallM(
             df.lc_down_i4, df.lc_down_i4_s, sp.mlp_mid, sp.lc_down_fp32, sp.moe_ws,
             1, df.lc_rank, df.lc_inter_loc, stream);
@@ -211,15 +219,14 @@ Status Hy41Tp4Runner::capture_dfly_lc_graphs(bool swap_lc, bool normed_h_lc, boo
         err = cudaGraphInstantiate(&dfly_lc_m1_graph_execs_[r], dfly_lc_m1_graphs_[r], nullptr, nullptr, 0);
         if (err != cudaSuccess) return Status::Error(cudaGetErrorString(err));
 
-        // M=2 Sibling-Pair Graphed TP=N Native INT4 LC
+        // M=2 Sibling-Pair Graphed TP=N Native INT4 Half-Split LC
         err = cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed);
         if (err != cudaSuccess) return Status::Error(cudaGetErrorString(err));
-        cuda_ops::launch_dfly_lc_concat_pair_indirect(
-            d_embed_ptr_[r], &ds->lc_tok0, &ds->lc_tok1, &ds->lc_slot, sp.h_MD, sp.normed_MD,
-            df.lc_embed_norm, df.lc_hidden_norm, sp.concat_M6144, D, df.rms_eps, swap_lc, normed_h_lc, stream);
-        cuda_ops::launch_sm75_w4a8_gate_up_swiglu_smallM(
-            df.lc_gate_i4, df.lc_gate_i4_s, df.lc_up_i4, df.lc_up_i4_s,
-            sp.concat_M6144, sp.mlp_mid, sp.moe_ws, 2, df.lc_inter_loc, 2 * D, 1e6f, stream);
+        cuda_ops::launch_dfly_lc_embed_half_swiglu_indirect(
+            d_embed_ptr_[r], &ds->lc_tok0, &ds->lc_tok1, &ds->lc_slot,
+            df.lc_embed_norm, df.lc_gate_i4, df.lc_gate_i4_s, df.lc_up_i4, df.lc_up_i4_s,
+            sp.q_lat, sp.c_out, sp.concat_M6144, sp.mlp_mid, sp.moe_ws,
+            2, df.lc_inter_loc, D, df.rms_eps, 1e6f, swap_lc, stream);
         cuda_ops::launch_sm75_w4a8_gemm_smallM(
             df.lc_down_i4, df.lc_down_i4_s, sp.mlp_mid, sp.lc_down_fp32, sp.moe_ws,
             2, df.lc_rank, df.lc_inter_loc, stream);
@@ -249,9 +256,12 @@ Status Hy41Tp4Runner::capture_dfly_lc_graphs(bool swap_lc, bool normed_h_lc, boo
     return Status::OK();
 }
 
-Status Hy41Tp4Runner::capture_dfly_graphs(int32_t M, bool use_lc) {
+Status Hy41Tp4Runner::capture_dfly_graphs(int32_t M, bool use_lc, bool swap_lc, bool normed_h_lc) {
     if (M < 1 || M > 7) return Status::Error("Invalid DFly M");
-    if (dfly_graphs_captured_[M] && dfly_graphs_use_lc_[M] == use_lc) return Status::OK();
+    if (dfly_graphs_captured_[M] && dfly_graphs_use_lc_[M] == use_lc &&
+        (!use_lc || (dfly_graphs_swap_lc_[M] == swap_lc && dfly_graphs_normed_h_lc_[M] == normed_h_lc))) {
+        return Status::OK();
+    }
     for (int r = 0; r < num_ranks_; ++r) {
         cudaSetDevice(r);
         cudaStreamSynchronize(streams_[r]);
@@ -262,14 +272,16 @@ Status Hy41Tp4Runner::capture_dfly_graphs(int32_t M, bool use_lc) {
         cudaSetDevice(r);
         cudaError_t err = cudaStreamBeginCapture(streams_[r], cudaStreamCaptureModeRelaxed);
         if (err != cudaSuccess) return Status::Error(cudaGetErrorString(err));
-        record_dfly_stage1_on_rank(r, M, use_lc);
+        record_dfly_stage1_on_rank(r, M, use_lc, swap_lc, normed_h_lc);
         err = cudaStreamEndCapture(streams_[r], &dfly_graphs_[M][r]);
         if (err != cudaSuccess) return Status::Error(cudaGetErrorString(err));
         err = cudaGraphInstantiate(&dfly_graph_execs_[M][r], dfly_graphs_[M][r], nullptr, nullptr, 0);
         if (err != cudaSuccess) return Status::Error(cudaGetErrorString(err));
     }
-    dfly_graphs_captured_[M] = true;
-    dfly_graphs_use_lc_[M] = use_lc;
+    dfly_graphs_captured_[M]    = true;
+    dfly_graphs_use_lc_[M]      = use_lc;
+    dfly_graphs_swap_lc_[M]     = swap_lc;
+    dfly_graphs_normed_h_lc_[M] = normed_h_lc;
     return Status::OK();
 }
 
@@ -519,13 +531,16 @@ void Hy41Tp4Runner::propose_dfly_tp4(int32_t anchor_tok, int32_t anchor_pos, int
     const int32_t lc_start = 1;
 
     // Stage 1: Static CUDA Graph 5-layer DFly2.1 forward + shared TP=4 LM Head
-    if (!dfly_graphs_captured_[M] || dfly_graphs_use_lc_[M] != use_lc) {
-        auto st = capture_dfly_graphs(M, use_lc);
+    const bool s1_match = dfly_graphs_captured_[M] && dfly_graphs_use_lc_[M] == use_lc &&
+                          (!use_lc || (dfly_graphs_swap_lc_[M] == swap_lc && dfly_graphs_normed_h_lc_[M] == normed_h_lc));
+    if (!s1_match) {
+        auto st = capture_dfly_graphs(M, use_lc, swap_lc, normed_h_lc);
         if (!st) {
             std::fprintf(stderr, "[HuaTeng] DFly graph capture M=%d warn: %s\n", M, st.message.c_str());
         }
     }
-    if (dfly_graphs_captured_[M] && dfly_graphs_use_lc_[M] == use_lc) {
+    if (dfly_graphs_captured_[M] && dfly_graphs_use_lc_[M] == use_lc &&
+        (!use_lc || (dfly_graphs_swap_lc_[M] == swap_lc && dfly_graphs_normed_h_lc_[M] == normed_h_lc))) {
         for (int r = 0; r < num_ranks_; ++r) {
             cudaSetDevice(r);
             cudaGraphLaunch(dfly_graph_execs_[M][r], streams_[r]);
@@ -540,7 +555,7 @@ void Hy41Tp4Runner::propose_dfly_tp4(int32_t anchor_tok, int32_t anchor_pos, int
         for (int r = 0; r < num_ranks_; ++r) {
             ths.emplace_back([&, r]() {
                 cudaSetDevice(r);
-                record_dfly_stage1_on_rank(r, M, use_lc);
+                record_dfly_stage1_on_rank(r, M, use_lc, swap_lc, normed_h_lc);
                 cudaStreamSynchronize(streams_[r]);
             });
         }
@@ -1275,14 +1290,17 @@ void Hy41Tp4Runner::propose_dfly_tree_tp4(int32_t anchor_tok, int32_t anchor_pos
     const bool normed_h_lc = (fuse_mode == 3 || fuse_mode == 4);
     const bool use_conf    = dfly_[0].has_conf_head;
 
-    if (!dfly_graphs_captured_[M_stage1] || dfly_graphs_use_lc_[M_stage1] != use_lc) {
-        (void)capture_dfly_graphs(M_stage1, use_lc);
+    const bool s1_match = dfly_graphs_captured_[M_stage1] && dfly_graphs_use_lc_[M_stage1] == use_lc &&
+                          (!use_lc || (dfly_graphs_swap_lc_[M_stage1] == swap_lc && dfly_graphs_normed_h_lc_[M_stage1] == normed_h_lc));
+    if (!s1_match) {
+        (void)capture_dfly_graphs(M_stage1, use_lc, swap_lc, normed_h_lc);
     }
     if (use_lc && (!dfly_lc_graphs_captured_ || dfly_lc_graphs_swap_ != swap_lc ||
                    dfly_lc_graphs_normed_ != normed_h_lc || dfly_lc_graphs_conf_ != use_conf)) {
         (void)capture_dfly_lc_graphs(swap_lc, normed_h_lc, use_conf);
     }
-    if (dfly_graphs_captured_[M_stage1] && dfly_graphs_use_lc_[M_stage1] == use_lc) {
+    if (dfly_graphs_captured_[M_stage1] && dfly_graphs_use_lc_[M_stage1] == use_lc &&
+        (!use_lc || (dfly_graphs_swap_lc_[M_stage1] == swap_lc && dfly_graphs_normed_h_lc_[M_stage1] == normed_h_lc))) {
         for (int r = 0; r < num_ranks_; ++r) {
             cudaSetDevice(r);
             cudaGraphLaunch(dfly_graph_execs_[M_stage1][r], streams_[r]);
@@ -1290,7 +1308,7 @@ void Hy41Tp4Runner::propose_dfly_tree_tp4(int32_t anchor_tok, int32_t anchor_pos
     } else {
         for (int r = 0; r < num_ranks_; ++r) {
             cudaSetDevice(r);
-            record_dfly_stage1_on_rank(r, M_stage1, use_lc);
+            record_dfly_stage1_on_rank(r, M_stage1, use_lc, swap_lc, normed_h_lc);
         }
     }
     // Overlap Root Token (Slot 0) 4-layer Engram lookup on Xeon CPU behind 1.0 ms DFly Stage-1 GPU draft!
@@ -1867,7 +1885,7 @@ void Hy41Tp4Runner::warmup_decode_graphs() {
         const bool normed_h_lc = (dfly_fuse_mode_ == 3 || dfly_fuse_mode_ == 4);
         const bool use_conf    = dfly_[0].has_conf_head;
         for (int32_t m : {1, 2, 3, 4, 5, 6}) {
-            if (!dfly_graphs_captured_[m]) (void)capture_dfly_graphs(m, use_lc);
+            if (!dfly_graphs_captured_[m]) (void)capture_dfly_graphs(m, use_lc, swap_lc, normed_h_lc);
         }
         if (use_lc && !dfly_lc_graphs_captured_) {
             (void)capture_dfly_lc_graphs(swap_lc, normed_h_lc, use_conf);

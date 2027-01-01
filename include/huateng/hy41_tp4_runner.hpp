@@ -679,8 +679,10 @@ private:
                           int32_t fuse_mode, float temperature, uint64_t seed,
                           std::vector<int32_t>& out_draft,
                           std::vector<float>* out_confs = nullptr);
-    void record_dfly_stage1_on_rank(int32_t r, int32_t M, bool use_lc);
-    Status capture_dfly_graphs(int32_t M, bool use_lc);
+    void record_dfly_stage1_on_rank(int32_t r, int32_t M, bool use_lc,
+                                    bool swap_lc = false, bool normed_h_lc = false);
+    Status capture_dfly_graphs(int32_t M, bool use_lc,
+                               bool swap_lc = false, bool normed_h_lc = false);
     // Multi-Sequence Batched DFly2.1 K=1 Drafter (C = 2..8 -> +40-60% concurrent throughput, TVD=0!)
     void record_dfly_batch_k1_on_rank(int32_t r, int32_t B);
     Status capture_dfly_batch_graphs(int32_t B);
@@ -807,7 +809,7 @@ private:
         cached_mm_kv_end_pos_ = 0;
     }
 
-    // Tier-3 Multi-Slot Pinned DDR4 Prefix Cache (8 LRU slots -> ~10 ms H2D DMA restore).
+    // Tier-3 Multi-Slot Zero-TTM Host DDR4 Prefix Cache (auto-scales up to 96 GiB / 128 slots on 256 GB RAM!).
     struct Tier3PrefixEntry {
         std::vector<int32_t> tokens;
         std::string adapter_key;
@@ -820,13 +822,13 @@ private:
         std::string pin_label;        // Optional named TTL prefix pin
         int64_t pin_expire_unix = 0;  // 0 = unpinned, >0 = epoch seconds expiration
         size_t uva_slab_bytes = 0;
-        // Single contiguous pinned host slab shared by all 4 TP4 ranks (1 ioctl instead of 54!).
-        void* pinned_slab = nullptr;
-        std::vector<void*> layer_kv_pinned;   // [42] slices into pinned_slab
-        std::vector<size_t> layer_kv_bytes;   // [42] byte sizes
-        std::vector<void*> layer_idx_pinned;  // [42] slices into pinned_slab (DSA layers only)
-        std::vector<size_t> layer_idx_bytes;  // [42]
-        // Multi-Slot Long-Context DDR4 UVA Prefix Pool (pageable DDR4, 0 pinned bloat, >1M tok/s replay!)
+        // Single contiguous pageable DDR4 slab shared by all TP ranks (0 B locked TTM, 0 B VRAM!).
+        std::vector<uint8_t> host_vram_slab;
+        std::vector<size_t>  layer_kv_vram_off;  // [42] offsets into host_vram_slab
+        std::vector<size_t>  layer_kv_bytes;     // [42] byte sizes
+        std::vector<size_t>  layer_idx_vram_off; // [42] offsets into host_vram_slab (DSA layers only)
+        std::vector<size_t>  layer_idx_bytes;    // [42]
+        // Multi-Slot Long-Context DDR4 UVA Prefix Pool (pageable DDR4, 0 pinned bloat, AVX2/AVX-512 replay!)
         std::vector<uint8_t> uva_host_slab;
         std::vector<size_t>  layer_kv_uva_off;  // [42] offsets into uva_host_slab (DSA layers when is_uva)
         std::vector<size_t>  layer_idx_uva_off; // [42] offsets into uva_host_slab (DSA indexer when is_uva)
@@ -838,9 +840,11 @@ private:
         Tier3PrefixEntry(Tier3PrefixEntry&& o) noexcept;
         Tier3PrefixEntry& operator=(Tier3PrefixEntry&& o) noexcept;
     };
-    static constexpr size_t  kMaxTier3Slots          = 12;
-    static constexpr size_t  kMaxTier3UvaBytes       = 16ULL * 1024 * 1024 * 1024; // 16 GiB DDR4 long-prefix budget
-    static constexpr int32_t kMaxTier3UvaTokens      = 393216;                     // Hybrid-INT8: up to 384K/slot!
+    static constexpr size_t  kMaxTier3Slots          = 128;                        // Upper bound for high-RAM hosts
+    static constexpr size_t  kMaxTier3UvaBytes       = 96ULL * 1024 * 1024 * 1024; // Up to 96 GiB on 256 GB DDR4
+    static constexpr int32_t kMaxTier3UvaTokens      = 524288;                     // Hybrid-INT8: up to 512K/slot!
+    size_t tier3_max_slots_                          = 24;                         // Auto-sized from MemAvailable
+    size_t tier3_max_bytes_                          = 16ULL * 1024 * 1024 * 1024; // Auto-sized (HUATENG_TIER3_GB)
     static constexpr int32_t kInitUvaSeqLen          = 131072;  // 128K startup UVA pool (~7.2 GiB / 384 GiB RAM -> 0 cold 100K realloc stall!)
     static constexpr int32_t kMaxUvaSeqLen           = 1048576; // 1M native context (aligned to config.json!)
     int32_t max_uva_seq_len_                         = kMaxUvaSeqLen; // Runtime-safe ceiling (HUATENG_MAX_UVA_TOKENS)
@@ -986,6 +990,13 @@ private:
     void save_tier3_prefix(const std::vector<int32_t>& tokens, const std::string& adp_key, int32_t next_tok);
     bool restore_tier3_prefix(const std::vector<int32_t>& ids, const std::string& adp_key,
                               int32_t& out_matched, int32_t& out_next_tok);
+    // Multi-slot continuous-batching Tier-3 RAM prefix reuse (zero VRAM bloat, exact SWA-512 Rewind parity!)
+    bool restore_tier3_prefix_to_slot(const std::vector<int32_t>& ids, const std::string& adp_key,
+                                      int32_t slot_id, bool slot_in_uva, int32_t slot_stride,
+                                      int32_t& out_matched);
+    void save_tier3_prefix_from_slot(const std::vector<int32_t>& tokens, const std::string& adp_key,
+                                     int32_t slot_id, bool slot_in_uva, int32_t slot_stride,
+                                     int32_t next_tok);
     static bool detect_repetition_loop(const std::vector<int32_t>& gen, bool in_thinking = false,
                                        size_t phase_start = 0, const BpeTokenizer* tok_opt = nullptr);
 
@@ -1183,6 +1194,8 @@ private:
     cudaGraphExec_t dfly_graph_execs_[8][kMaxRanks] = {};
     bool            dfly_graphs_captured_[8] = {};
     bool            dfly_graphs_use_lc_[8] = {};
+    bool            dfly_graphs_swap_lc_[8] = {};
+    bool            dfly_graphs_normed_h_lc_[8] = {};
 
     // Captured static CUDA Graphs for DFly2.1 LC (M=1 single & M=2 sibling pair, 0 ungraphed launches!)
     cudaGraph_t     dfly_lc_m1_graphs_[kMaxRanks] = {};

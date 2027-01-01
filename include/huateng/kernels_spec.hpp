@@ -351,6 +351,29 @@ void launch_dfly_lc_concat_pair_indirect(
     const float* embed_norm_w, const float* hidden_norm_w,
     half* out_concat_2x6144, int32_t D, float rms_eps, bool swap_eh, bool use_normed_h, cudaStream_t stream);
 
+// Algebraic Half-Split DFly2.1 LC-Head:
+//   1. Precompute hidden half W_gate_h*norm(h[1..M-1]) & W_up_h*norm(h[1..M-1]) ONCE in Stage 1 (0 extra weight VRAM!)
+//   2. Sequential LC steps only normalize embed(prev_tok) & read embed half (K: 6144 -> 3072, -50% LC bandwidth!)
+void launch_dfly_lc_precompute_hidden_half(
+    const float* dfly_h_MD, const half* dfly_normed_MD, const float* hidden_norm_w,
+    const uint32_t* W_gate_i4, const half* S_gate_i4,
+    const uint32_t* W_up_i4,   const half* S_up_i4,
+    half* tmp_norm_MD, float* out_pre_gate_MN, float* out_pre_up_MN,
+    SpecMoeWorkspace& ws,
+    int32_t num_slots, int32_t N, int32_t D, float rms_eps,
+    bool swap_eh, bool use_normed_h, cudaStream_t stream);
+
+void launch_dfly_lc_embed_half_swiglu_indirect(
+    const half* embed_table, const int32_t* d_tok0, const int32_t* d_tok1_opt, const int32_t* d_lc_slot,
+    const float* embed_norm_w,
+    const uint32_t* W_gate_i4, const half* S_gate_i4,
+    const uint32_t* W_up_i4,   const half* S_up_i4,
+    const float* pre_gate_MN, const float* pre_up_MN,
+    half* tmp_embed_MD, half* out_mid_MN,
+    SpecMoeWorkspace& ws,
+    int32_t M_step, int32_t N, int32_t D, float rms_eps, float swiglu_limit,
+    bool swap_eh, cudaStream_t stream);
+
 void launch_dfly_confidence_head_indirect(
     const float* dfly_h_MD, const half* dfly_normed_MD, const int32_t* d_lc_slot,
     const float* lc_down_128, const float* conf_w_3200, float conf_bias, bool use_normed_h,

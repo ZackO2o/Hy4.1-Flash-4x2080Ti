@@ -1210,6 +1210,25 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
             sl.cur_tok = cfg_.eos_token_id;
             sl.cur_pos = 0;
             sl.unc_flag = resolve_uncensor(cand->uncensor_override) ? 1 : 0;
+            // Multi-Slot Tier-3 DDR4 Prefix Reuse (0 B VRAM, exact SWA-512 Rewind parity!)
+            if (sl.prompt_ids.size() >= 128 && !tier3_cache_.empty()) {
+                std::string b_key;
+                const std::string& eff_ten = !cand->sp.tenant_scope.empty() ? cand->sp.tenant_scope : current_tenant_scope_;
+                if (!eff_ten.empty()) {
+                    char tbuf[24];
+                    std::snprintf(tbuf, sizeof(tbuf), "T:%016llx;",
+                                  static_cast<unsigned long long>(compute_tenant_isolation_tag(eff_ten)));
+                    b_key += tbuf;
+                }
+                b_key += (sl.unc_flag != 0) ? "U:1;" : "U:0;";
+                int32_t matched_t3 = 0;
+                const int32_t eff_stride = sl.in_uva ? cur_uva_stride : cur_vram_stride;
+                if (restore_tier3_prefix_to_slot(sl.prompt_ids, b_key, sl.slot_id, sl.in_uva, eff_stride, matched_t3) &&
+                    matched_t3 >= 64) {
+                    sl.pf_off = matched_t3;
+                    sl.cur_pos = matched_t3;
+                }
+            }
             sl.in_thinking = cand->sp.enable_thinking;
             sl.think_toks = 0;
             sl.phase_tok_start = 0;
@@ -1370,6 +1389,20 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                         sl.pf_done = true;
                         sl.t_dec_start = std::chrono::steady_clock::now();
                         sl.dec_started = true;
+                        // Snapshot completed >= 512-tok batch prompts into Tier-3 DDR4 for subsequent concurrent users!
+                        if (psize >= 512) {
+                            std::string b_key;
+                            const std::string& eff_ten = !sl.req->sp.tenant_scope.empty() ? sl.req->sp.tenant_scope : current_tenant_scope_;
+                            if (!eff_ten.empty()) {
+                                char tbuf[24];
+                                std::snprintf(tbuf, sizeof(tbuf), "T:%016llx;",
+                                              static_cast<unsigned long long>(compute_tenant_isolation_tag(eff_ten)));
+                                b_key += tbuf;
+                            }
+                            b_key += (sl.unc_flag != 0) ? "U:1;" : "U:0;";
+                            save_tier3_prefix_from_slot(sl.prompt_ids, b_key, sl.slot_id, sl.in_uva,
+                                                        sl.in_uva ? cur_uva_stride : cur_vram_stride, tok);
+                        }
                         sl.spec_mem = std::make_unique<SpecMemDrafter>();
                         sl.spec_mem->reset_sequence(sl.prompt_ids);
                         if (!sl.req->sp.prediction_text.empty()) {

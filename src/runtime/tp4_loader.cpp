@@ -9,7 +9,7 @@
 #include <cstring>
 #include <thread>
 #include <unistd.h>
-#if defined(HUATENG_HAS_AVX512)
+#if defined(HUATENG_HAS_AVX512) || (defined(__AVX2__) && defined(__F16C__))
 #include <immintrin.h>
 #endif
 
@@ -49,6 +49,35 @@ inline void pack_fp16_row_to_hybrid_i8(const uint16_t* row_f16, uint8_t* out_656
     }
     std::memcpy(out_656 + 512, row_f16 + 512, 64 * sizeof(uint16_t));
     std::memcpy(out_656 + 640, &sc, sizeof(float));
+#elif defined(__AVX2__) && defined(__F16C__)
+    __m256 vmax = _mm256_set1_ps(1e-8f);
+    const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    float vals[512];
+    for (int i = 0; i < 512; i += 8) {
+        __m128i h8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row_f16 + i));
+        __m256 f8  = _mm256_cvtph_ps(h8);
+        _mm256_storeu_ps(vals + i, f8);
+        vmax = _mm256_max_ps(vmax, _mm256_and_ps(f8, abs_mask));
+    }
+    __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
+    m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+    m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
+    const float mx = _mm_cvtss_f32(m4);
+    const float sc = mx * (1.0f / 127.0f);
+    const __m256 vinv = _mm256_set1_ps(1.0f / sc);
+    const __m256 vhi  = _mm256_set1_ps(127.0f);
+    const __m256 vlo  = _mm256_set1_ps(-127.0f);
+    for (int i = 0; i < 512; i += 16) {
+        __m256 f0  = _mm256_min_ps(vhi, _mm256_max_ps(vlo, _mm256_mul_ps(_mm256_loadu_ps(vals + i),     vinv)));
+        __m256 f1  = _mm256_min_ps(vhi, _mm256_max_ps(vlo, _mm256_mul_ps(_mm256_loadu_ps(vals + i + 8), vinv)));
+        __m256i q0 = _mm256_cvtps_epi32(f0);
+        __m256i q1 = _mm256_cvtps_epi32(f1);
+        __m128i p0 = _mm_packs_epi32(_mm256_castsi256_si128(q0), _mm256_extracti128_si256(q0, 1));
+        __m128i p1 = _mm_packs_epi32(_mm256_castsi256_si128(q1), _mm256_extracti128_si256(q1, 1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_656 + i), _mm_packs_epi16(p0, p1));
+    }
+    std::memcpy(out_656 + 512, row_f16 + 512, 64 * sizeof(uint16_t));
+    std::memcpy(out_656 + 640, &sc, sizeof(float));
 #else
     float vals[512];
     float mx = 1e-8f;
@@ -82,6 +111,16 @@ inline void unpack_hybrid_i8_row_to_fp16(const uint8_t* in_656, uint16_t* out_f1
         __m512  f   = _mm512_mul_ps(_mm512_cvtepi32_ps(q32), vsc);
         __m256i h16 = _mm512_cvtps_ph(f, _MM_FROUND_TO_NEAREST_INT);
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_f16 + i), h16);
+    }
+    std::memcpy(out_f16 + 512, in_656 + 512, 64 * sizeof(uint16_t));
+#elif defined(__AVX2__) && defined(__F16C__)
+    const __m256 vsc = _mm256_set1_ps(sc);
+    for (int i = 0; i < 512; i += 8) {
+        __m128i q8  = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(in_656 + i));
+        __m256i q32 = _mm256_cvtepi8_epi32(q8);
+        __m256  f   = _mm256_mul_ps(_mm256_cvtepi32_ps(q32), vsc);
+        __m128i h8  = _mm256_cvtps_ph(f, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_f16 + i), h8);
     }
     std::memcpy(out_f16 + 512, in_656 + 512, 64 * sizeof(uint16_t));
 #else
@@ -1918,6 +1957,41 @@ Status Hy41Tp4Runner::load_model(const std::string& model_dir,
     }
     std::printf("[HuaTeng Tier-2 UVA] Context ceiling: %dK tokens (init=%dK, env HUATENG_MAX_UVA_TOKENS)\n",
                 max_uva_seq_len_ / 1024, kInitUvaSeqLen / 1024);
+
+    // Auto-size Tier-3 Zero-TTM Host DDR4 Prefix Cache from live MemAvailable (up to 96 GiB / 128 slots on 256 GB RAM!)
+    tier3_max_bytes_ = 16ULL * 1024 * 1024 * 1024;
+    tier3_max_slots_ = 32;
+#if defined(__linux__)
+    {
+        size_t mem_avail_b = 0;
+        if (FILE* fp = std::fopen("/proc/meminfo", "r")) {
+            char line[256];
+            while (std::fgets(line, sizeof(line), fp)) {
+                unsigned long long kb = 0;
+                if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                    mem_avail_b = static_cast<size_t>(kb) * 1024ULL;
+                    break;
+                }
+            }
+            std::fclose(fp);
+        }
+        // Keep >= 32 GiB headroom for OS + dynamic Tier-2 UVA growth; use up to 60% of remaining spare DDR4.
+        constexpr size_t kReserveBytes = 32ULL * 1024 * 1024 * 1024;
+        if (mem_avail_b > kReserveBytes + 16ULL * 1024 * 1024 * 1024) {
+            const size_t auto_b = ((mem_avail_b - kReserveBytes) * 6ULL) / 10ULL;
+            tier3_max_bytes_ = std::clamp<size_t>(auto_b, 16ULL * 1024 * 1024 * 1024, kMaxTier3UvaBytes);
+        }
+    }
+#endif
+    if (const char* env_t3 = std::getenv("HUATENG_TIER3_GB"); env_t3 && env_t3[0]) {
+        const long long gb = std::atoll(env_t3);
+        if (gb >= 4) {
+            tier3_max_bytes_ = std::min<size_t>(static_cast<size_t>(gb) * 1024ULL * 1024ULL * 1024ULL, kMaxTier3UvaBytes);
+        }
+    }
+    tier3_max_slots_ = std::clamp<size_t>(tier3_max_bytes_ / (512ULL * 1024ULL * 1024ULL), 24, kMaxTier3Slots);
+    std::printf("[HuaTeng Tier-3 RAM] Auto-sized Zero-TTM Prefix Cache: %.1f GiB / %zu slots (0 B VRAM, 0 B pinned TTM, env HUATENG_TIER3_GB)\n",
+                static_cast<double>(tier3_max_bytes_) / (1024.0 * 1024.0 * 1024.0), tier3_max_slots_);
     loaded_ = true;
     return Status::OK();
 }
@@ -2341,9 +2415,7 @@ void Hy41Tp4Runner::set_uncensor_runtime_flag(bool enabled) {
 // Online Confidence-Calibrated DFly2.1 Gate + Tier-3 Prefix Cache + Loop Guard
 // =============================================================================
 
-Hy41Tp4Runner::Tier3PrefixEntry::~Tier3PrefixEntry() {
-    if (pinned_slab) { cudaFreeHost(pinned_slab); pinned_slab = nullptr; }
-}
+Hy41Tp4Runner::Tier3PrefixEntry::~Tier3PrefixEntry() = default;
 
 Hy41Tp4Runner::Tier3PrefixEntry::Tier3PrefixEntry(Tier3PrefixEntry&& o) noexcept
     : tokens(std::move(o.tokens)),
@@ -2357,24 +2429,20 @@ Hy41Tp4Runner::Tier3PrefixEntry::Tier3PrefixEntry(Tier3PrefixEntry&& o) noexcept
       pin_label(std::move(o.pin_label)),
       pin_expire_unix(o.pin_expire_unix),
       uva_slab_bytes(o.uva_slab_bytes),
-      pinned_slab(o.pinned_slab),
-      layer_kv_pinned(std::move(o.layer_kv_pinned)),
+      host_vram_slab(std::move(o.host_vram_slab)),
+      layer_kv_vram_off(std::move(o.layer_kv_vram_off)),
       layer_kv_bytes(std::move(o.layer_kv_bytes)),
-      layer_idx_pinned(std::move(o.layer_idx_pinned)),
+      layer_idx_vram_off(std::move(o.layer_idx_vram_off)),
       layer_idx_bytes(std::move(o.layer_idx_bytes)),
       uva_host_slab(std::move(o.uva_host_slab)),
       layer_kv_uva_off(std::move(o.layer_kv_uva_off)),
       layer_idx_uva_off(std::move(o.layer_idx_uva_off)),
       target_postnorm_last(std::move(o.target_postnorm_last)) {
-    o.pinned_slab = nullptr;
     o.uva_slab_bytes = 0;
-    o.layer_kv_pinned.clear();
-    o.layer_idx_pinned.clear();
 }
 
 Hy41Tp4Runner::Tier3PrefixEntry& Hy41Tp4Runner::Tier3PrefixEntry::operator=(Tier3PrefixEntry&& o) noexcept {
     if (this != &o) {
-        if (pinned_slab) { cudaFreeHost(pinned_slab); pinned_slab = nullptr; }
         tokens = std::move(o.tokens);
         adapter_key = std::move(o.adapter_key);
         num_tokens = o.num_tokens;
@@ -2386,19 +2454,16 @@ Hy41Tp4Runner::Tier3PrefixEntry& Hy41Tp4Runner::Tier3PrefixEntry::operator=(Tier
         pin_label = std::move(o.pin_label);
         pin_expire_unix = o.pin_expire_unix;
         uva_slab_bytes = o.uva_slab_bytes;
-        pinned_slab = o.pinned_slab;
-        layer_kv_pinned = std::move(o.layer_kv_pinned);
+        host_vram_slab = std::move(o.host_vram_slab);
+        layer_kv_vram_off = std::move(o.layer_kv_vram_off);
         layer_kv_bytes = std::move(o.layer_kv_bytes);
-        layer_idx_pinned = std::move(o.layer_idx_pinned);
+        layer_idx_vram_off = std::move(o.layer_idx_vram_off);
         layer_idx_bytes = std::move(o.layer_idx_bytes);
         uva_host_slab = std::move(o.uva_host_slab);
         layer_kv_uva_off = std::move(o.layer_kv_uva_off);
         layer_idx_uva_off = std::move(o.layer_idx_uva_off);
         target_postnorm_last = std::move(o.target_postnorm_last);
-        o.pinned_slab = nullptr;
         o.uva_slab_bytes = 0;
-        o.layer_kv_pinned.clear();
-        o.layer_idx_pinned.clear();
     }
     return *this;
 }
@@ -2472,9 +2537,9 @@ void Hy41Tp4Runner::save_tier3_prefix(const std::vector<int32_t>& tokens,
     entry.is_uva = use_uva_kv_;
     entry.target_postnorm_last = cached_target_postnorm_last_;
     const int32_t L = cfg_.num_hidden_layers;
-    entry.layer_kv_pinned.assign(L, nullptr);
+    entry.layer_kv_vram_off.assign(L, 0);
     entry.layer_kv_bytes.assign(L, 0);
-    entry.layer_idx_pinned.assign(L, nullptr);
+    entry.layer_idx_vram_off.assign(L, 0);
     entry.layer_idx_bytes.assign(L, 0);
     entry.layer_kv_uva_off.assign(L, 0);
     entry.layer_idx_uva_off.assign(L, 0);
@@ -2482,7 +2547,7 @@ void Hy41Tp4Runner::save_tier3_prefix(const std::vector<int32_t>& tokens,
     // Hybrid Per-Row INT8 c_kv[512] + Lossless FP16 k_rope[64] + FP32 scale (656 B/tok -> 1.76x Tier-3 capacity!)
     constexpr size_t kHybridKvI8RowBytes = 656;
     auto align256 = [](size_t x) { return (x + 255ULL) & ~255ULL; };
-    size_t total_pinned = 0;
+    size_t total_vram_host = 0;
     size_t total_uva = 0;
     for (int32_t l = 0; l < L; ++l) {
         const auto& kv = kv_caches_[0]->layer(l);
@@ -2503,58 +2568,60 @@ void Hy41Tp4Runner::save_tier3_prefix(const std::vector<int32_t>& tokens,
         } else {
             const size_t kv_bytes = static_cast<size_t>(save_toks) * 576 * sizeof(uint16_t);
             entry.layer_kv_bytes[l] = kv_bytes;
-            total_pinned += align256(kv_bytes);
+            entry.layer_kv_vram_off[l] = total_vram_host;
+            total_vram_host += align256(kv_bytes);
             if (!is_swa && kv.indexer_k_vram) {
                 const size_t grps = (static_cast<size_t>(n) + 3) / 4;
                 const size_t idx_bytes = grps * static_cast<size_t>(cfg_.index_head_dim) * sizeof(uint16_t);
                 entry.layer_idx_bytes[l] = idx_bytes;
-                total_pinned += align256(idx_bytes);
+                entry.layer_idx_vram_off[l] = total_vram_host;
+                total_vram_host += align256(idx_bytes);
             }
         }
     }
 
-    if (use_uva_kv_ && total_uva > 0) {
-        if (total_uva > kMaxTier3UvaBytes) return;
-        auto cur_uva_bytes = [&]() {
-            size_t s = 0;
-            for (const auto& e : tier3_cache_) s += e.uva_slab_bytes;
-            return s;
-        };
-        while (cur_uva_bytes() + total_uva > kMaxTier3UvaBytes) {
-            int oldest = -1;
-            for (size_t i = 0; i < tier3_cache_.size(); ++i) {
-                if (tier3_cache_[i].is_uva && (oldest < 0 || tier3_cache_[i].lru_tick < tier3_cache_[oldest].lru_tick)) {
-                    oldest = static_cast<int>(i);
-                }
+    const size_t entry_total_bytes = total_vram_host + total_uva;
+    if (entry_total_bytes > tier3_max_bytes_) return;
+    auto cur_total_bytes = [&]() {
+        size_t s = 0;
+        for (const auto& e : tier3_cache_) s += e.host_vram_slab.size() + e.uva_slab_bytes;
+        return s;
+    };
+    while (cur_total_bytes() + entry_total_bytes > tier3_max_bytes_) {
+        int oldest = -1;
+        for (size_t i = 0; i < tier3_cache_.size(); ++i) {
+            if (oldest < 0 || tier3_cache_[i].lru_tick < tier3_cache_[oldest].lru_tick) {
+                oldest = static_cast<int>(i);
             }
-            if (oldest < 0) break;
-            tier3_cache_.erase(tier3_cache_.begin() + oldest);
         }
-        try {
+        if (oldest < 0) break;
+        tier3_cache_.erase(tier3_cache_.begin() + oldest);
+    }
+    try {
+        if (total_vram_host > 0) entry.host_vram_slab.resize(total_vram_host);
+        if (use_uva_kv_ && total_uva > 0) {
             entry.uva_host_slab.resize(total_uva);
-        } catch (...) {
-            return;
+            entry.uva_slab_bytes = total_uva;
         }
-        entry.uva_slab_bytes = total_uva;
+    } catch (...) {
+        return;
     }
 
     cudaSetDevice(0);
-    if (cudaHostAlloc(&entry.pinned_slab, total_pinned, cudaHostAllocDefault) != cudaSuccess) return;
-    uint8_t* cursor = static_cast<uint8_t*>(entry.pinned_slab);
     cudaError_t cerr = cudaSuccess;
     for (int32_t l = 0; l < L; ++l) {
         const auto& kv = kv_caches_[0]->layer(l);
         const bool is_swa = (kv.type == LayerAttnType::SLIDING_SWA);
         if (use_uva_kv_ && !is_swa) continue;
-        entry.layer_kv_pinned[l] = cursor;
-        cerr = cudaMemcpyAsync(cursor, kv.kv_latent_vram, entry.layer_kv_bytes[l], cudaMemcpyDeviceToHost, streams_[0]);
-        if (cerr != cudaSuccess) break;
-        cursor += align256(entry.layer_kv_bytes[l]);
-        if (entry.layer_idx_bytes[l] > 0 && kv.indexer_k_vram) {
-            entry.layer_idx_pinned[l] = cursor;
-            cerr = cudaMemcpyAsync(cursor, kv.indexer_k_vram, entry.layer_idx_bytes[l], cudaMemcpyDeviceToHost, streams_[0]);
+        if (entry.layer_kv_bytes[l] > 0) {
+            cerr = cudaMemcpyAsync(entry.host_vram_slab.data() + entry.layer_kv_vram_off[l],
+                                   kv.kv_latent_vram, entry.layer_kv_bytes[l], cudaMemcpyDeviceToHost, streams_[0]);
             if (cerr != cudaSuccess) break;
-            cursor += align256(entry.layer_idx_bytes[l]);
+        }
+        if (entry.layer_idx_bytes[l] > 0 && kv.indexer_k_vram) {
+            cerr = cudaMemcpyAsync(entry.host_vram_slab.data() + entry.layer_idx_vram_off[l],
+                                   kv.indexer_k_vram, entry.layer_idx_bytes[l], cudaMemcpyDeviceToHost, streams_[0]);
+            if (cerr != cudaSuccess) break;
         }
     }
     if (cerr == cudaSuccess) {
@@ -2562,7 +2629,7 @@ void Hy41Tp4Runner::save_tier3_prefix(const std::vector<int32_t>& tokens,
     }
     if (cerr != cudaSuccess) {
         check_cuda_watchdog(cerr, "tier3_save_snapshot", 0);
-        return; // ~Tier3PrefixEntry frees pinned_slab; never publish a partial/corrupt KV snapshot!
+        return; // Never publish a partial/corrupt KV snapshot!
     }
 
     if (use_uva_kv_ && !entry.uva_host_slab.empty()) {
@@ -2665,7 +2732,7 @@ void Hy41Tp4Runner::save_tier3_prefix(const std::vector<int32_t>& tokens,
         return best;
     };
 
-    if (tier3_cache_.size() >= kMaxTier3Slots) {
+    if (tier3_cache_.size() >= tier3_max_slots_) {
         int vidx = pick_tier3_victim(false);
         if (vidx >= 0) {
             tier3_cache_[static_cast<size_t>(vidx)] = std::move(entry);
@@ -2757,9 +2824,9 @@ bool Hy41Tp4Runner::restore_tier3_prefix(const std::vector<int32_t>& ids,
                 cudaSetDevice(r);
                 for (int32_t l = 0; l < L; ++l) {
                     auto& kv = kv_caches_[r]->layer(l);
-                    if (kv.type == LayerAttnType::SLIDING_SWA && e.layer_kv_pinned[l] && e.layer_kv_bytes[l] > 0) {
-                        cudaMemcpyAsync(kv.kv_latent_vram, e.layer_kv_pinned[l], e.layer_kv_bytes[l],
-                                        cudaMemcpyHostToDevice, streams_[r]);
+                    if (kv.type == LayerAttnType::SLIDING_SWA && !e.host_vram_slab.empty() && e.layer_kv_bytes[l] > 0) {
+                        cudaMemcpyAsync(kv.kv_latent_vram, e.host_vram_slab.data() + e.layer_kv_vram_off[l],
+                                        e.layer_kv_bytes[l], cudaMemcpyHostToDevice, streams_[r]);
                     }
                 }
             }
@@ -2824,18 +2891,18 @@ bool Hy41Tp4Runner::restore_tier3_prefix(const std::vector<int32_t>& ids,
                 auto& kv = kv_caches_[r]->layer(l);
                 const bool is_swa = (kv.type == LayerAttnType::SLIDING_SWA);
                 if (is_swa && best_need_swa_rebuild) continue;
-                if (e.layer_kv_pinned[l] && e.layer_kv_bytes[l] > 0) {
+                if (!e.host_vram_slab.empty() && e.layer_kv_bytes[l] > 0) {
                     const size_t nbytes = is_swa
                         ? e.layer_kv_bytes[l]
                         : std::min(e.layer_kv_bytes[l], static_cast<size_t>(best_match) * 576 * sizeof(uint16_t));
-                    cudaMemcpyAsync(kv.kv_latent_vram, e.layer_kv_pinned[l], nbytes,
+                    cudaMemcpyAsync(kv.kv_latent_vram, e.host_vram_slab.data() + e.layer_kv_vram_off[l], nbytes,
                                     cudaMemcpyHostToDevice, streams_[r]);
                 }
-                if (!is_swa && e.layer_idx_pinned[l] && e.layer_idx_bytes[l] > 0 && kv.indexer_k_vram) {
+                if (!is_swa && !e.host_vram_slab.empty() && e.layer_idx_bytes[l] > 0 && kv.indexer_k_vram) {
                     const size_t ibytes = std::min(e.layer_idx_bytes[l],
                         (static_cast<size_t>(best_match) / 4) * static_cast<size_t>(cfg_.index_head_dim) * sizeof(uint16_t));
                     if (ibytes > 0) {
-                        cudaMemcpyAsync(kv.indexer_k_vram, e.layer_idx_pinned[l], ibytes,
+                        cudaMemcpyAsync(kv.indexer_k_vram, e.host_vram_slab.data() + e.layer_idx_vram_off[l], ibytes,
                                         cudaMemcpyHostToDevice, streams_[r]);
                     }
                 }
@@ -2860,6 +2927,242 @@ bool Hy41Tp4Runner::restore_tier3_prefix(const std::vector<int32_t>& ids,
     out_matched = best_match;
     out_next_tok = e.next_tok;
     return true;
+}
+
+bool Hy41Tp4Runner::restore_tier3_prefix_to_slot(const std::vector<int32_t>& ids,
+                                                 const std::string& adp_key,
+                                                 int32_t slot_id,
+                                                 bool slot_in_uva,
+                                                 int32_t slot_stride,
+                                                 int32_t& out_matched) {
+    out_matched = 0;
+    if (tier3_cache_.empty() || slot_id < 0 || slot_stride <= 0 || ids.size() < 128) return false;
+    const int32_t swa_ring = cfg_.sliding_window + 16;
+    const int32_t max_usable = std::min<int32_t>(static_cast<int32_t>(ids.size()) - 1, slot_stride - 1);
+    if (max_usable < 64) return false;
+
+    int best_idx = -1;
+    int32_t best_match = 0;
+    bool best_need_swa_rebuild = false;
+    for (size_t i = 0; i < tier3_cache_.size(); ++i) {
+        const auto& e = tier3_cache_[i];
+        if (e.tainted || e.adapter_key != adp_key) continue;
+        const int32_t lim = std::min<int32_t>(e.num_tokens, max_usable);
+        int32_t m = 0;
+        while (m < lim && e.tokens[static_cast<size_t>(m)] == ids[static_cast<size_t>(m)]) ++m;
+        if (m < 64) continue;
+        const int32_t ring_valid_lo = std::max(0, e.num_tokens - swa_ring);
+        const int32_t need_lo = std::max(0, m - cfg_.sliding_window + 1);
+        bool need_swa_rebuild = false;
+        if (need_lo < ring_valid_lo) {
+            m -= cfg_.sliding_window;
+            if (m < 64) continue;
+            need_swa_rebuild = true;
+        }
+        if (m > best_match) {
+            best_match = m;
+            best_idx = static_cast<int>(i);
+            best_need_swa_rebuild = need_swa_rebuild;
+        }
+    }
+    if (best_idx < 0) return false;
+
+    auto& e = tier3_cache_[static_cast<size_t>(best_idx)];
+    e.lru_tick = ++tier3_clock_;
+    const int32_t L = cfg_.num_hidden_layers;
+    constexpr size_t kRowElems = 576;
+    constexpr size_t kRowBytesFp16 = kRowElems * sizeof(uint16_t);
+    constexpr size_t kHybridKvI8RowBytes = 656;
+
+    // Temporary FP16 buffer only if restoring a Hybrid-INT8 UVA entry into a VRAM batch slot
+    std::vector<uint16_t> tmp_fp16;
+    if (e.is_uva && !slot_in_uva) {
+        tmp_fp16.resize(static_cast<size_t>(best_match) * kRowElems);
+    }
+
+    for (int32_t l = 0; l < L; ++l) {
+        const auto& kv0 = kv_caches_[0]->layer(l);
+        const bool is_swa = (kv0.type == LayerAttnType::SLIDING_SWA);
+        if (is_swa) {
+            if (best_need_swa_rebuild || e.host_vram_slab.empty() || e.layer_kv_bytes[l] == 0) continue;
+            const size_t swa_slot_off = static_cast<size_t>(slot_id) * static_cast<size_t>(kv0.slot_stride) * kRowBytesFp16;
+            const size_t nbytes = std::min(e.layer_kv_bytes[l], static_cast<size_t>(kv0.slot_stride) * kRowBytesFp16);
+            for (int r = 0; r < num_ranks_; ++r) {
+                cudaSetDevice(r);
+                auto& kv = kv_caches_[r]->layer(l);
+                cudaMemcpyAsync(static_cast<uint8_t*>(kv.kv_latent_vram) + swa_slot_off,
+                                e.host_vram_slab.data() + e.layer_kv_vram_off[l],
+                                nbytes, cudaMemcpyHostToDevice, streams_[r]);
+            }
+            continue;
+        }
+        // MLA layer: copy [0..best_match) into slot_id's VRAM or UVA partition on all ranks!
+        const size_t dst_tok_off = static_cast<size_t>(slot_id) * static_cast<size_t>(slot_stride);
+        const size_t dst_bytes   = static_cast<size_t>(best_match) * kRowBytesFp16;
+        if (!e.is_uva) {
+            if (e.host_vram_slab.empty() || e.layer_kv_bytes[l] < dst_bytes) continue;
+            const uint8_t* src_p = e.host_vram_slab.data() + e.layer_kv_vram_off[l];
+            for (int r = 0; r < num_ranks_; ++r) {
+                auto& kv = kv_caches_[r]->layer(l);
+                if (slot_in_uva) {
+                    if (kv.kv_latent_uva_host) {
+                        std::memcpy(static_cast<uint8_t*>(kv.kv_latent_uva_host) + dst_tok_off * kRowBytesFp16,
+                                    src_p, dst_bytes);
+                    }
+                } else {
+                    cudaSetDevice(r);
+                    cudaMemcpyAsync(static_cast<uint8_t*>(kv.kv_latent_vram) + dst_tok_off * kRowBytesFp16,
+                                    src_p, dst_bytes, cudaMemcpyHostToDevice, streams_[r]);
+                }
+            }
+        } else {
+            if (e.uva_host_slab.empty() || e.layer_kv_bytes[l] < static_cast<size_t>(best_match) * kHybridKvI8RowBytes) continue;
+            const uint8_t* src_b = e.uva_host_slab.data() + e.layer_kv_uva_off[l];
+            if (slot_in_uva) {
+                if (kv0.kv_latent_uva_host) {
+                    uint16_t* dst0 = static_cast<uint16_t*>(kv0.kv_latent_uva_host) + dst_tok_off * kRowElems;
+                    #pragma omp parallel for schedule(static) if(best_match >= 256)
+                    for (int32_t t = 0; t < best_match; ++t) {
+                        unpack_hybrid_i8_row_to_fp16(src_b + static_cast<size_t>(t) * kHybridKvI8RowBytes,
+                                                     dst0 + static_cast<size_t>(t) * kRowElems);
+                    }
+                    for (int r = 1; r < num_ranks_; ++r) {
+                        auto& kvr = kv_caches_[r]->layer(l);
+                        if (kvr.kv_latent_uva_host) {
+                            std::memcpy(static_cast<uint16_t*>(kvr.kv_latent_uva_host) + dst_tok_off * kRowElems,
+                                        dst0, dst_bytes);
+                        }
+                    }
+                }
+            } else {
+                #pragma omp parallel for schedule(static) if(best_match >= 256)
+                for (int32_t t = 0; t < best_match; ++t) {
+                    unpack_hybrid_i8_row_to_fp16(src_b + static_cast<size_t>(t) * kHybridKvI8RowBytes,
+                                                 tmp_fp16.data() + static_cast<size_t>(t) * kRowElems);
+                }
+                for (int r = 0; r < num_ranks_; ++r) {
+                    cudaSetDevice(r);
+                    auto& kv = kv_caches_[r]->layer(l);
+                    cudaMemcpyAsync(static_cast<uint8_t*>(kv.kv_latent_vram) + dst_tok_off * kRowBytesFp16,
+                                    tmp_fp16.data(), dst_bytes, cudaMemcpyHostToDevice, streams_[r]);
+                }
+                // Sync before next layer reuses tmp_fp16!
+                for (int r = 0; r < num_ranks_; ++r) {
+                    cudaSetDevice(r);
+                    check_cuda_watchdog(cudaStreamSynchronize(streams_[r]), "tier3_batch_unpack_sync", r);
+                }
+            }
+        }
+    }
+    for (int r = 0; r < num_ranks_; ++r) {
+        cudaSetDevice(r);
+        check_cuda_watchdog(cudaStreamSynchronize(streams_[r]), "tier3_batch_restore_sync", r);
+    }
+    out_matched = best_match;
+    prefix_cache_hits_telemetry_.fetch_add(1, std::memory_order_relaxed);
+    prefix_tokens_saved_telemetry_.fetch_add(static_cast<uint64_t>(best_match), std::memory_order_relaxed);
+    return true;
+}
+
+void Hy41Tp4Runner::save_tier3_prefix_from_slot(const std::vector<int32_t>& tokens,
+                                                const std::string& adp_key,
+                                                int32_t slot_id,
+                                                bool slot_in_uva,
+                                                int32_t slot_stride,
+                                                int32_t next_tok) {
+    const int32_t n = static_cast<int32_t>(tokens.size());
+    if (!kv_caches_[0] || slot_id < 0 || n < 512 || n > slot_stride) return;
+    for (auto& e : tier3_cache_) {
+        if (!e.is_uva && e.adapter_key == adp_key && e.num_tokens == n && e.tokens == tokens) {
+            e.lru_tick = ++tier3_clock_;
+            return;
+        }
+    }
+
+    Tier3PrefixEntry entry;
+    entry.tokens = tokens;
+    entry.adapter_key = adp_key;
+    entry.num_tokens = n;
+    entry.next_tok = next_tok;
+    entry.lru_tick = ++tier3_clock_;
+    entry.is_uva = false;
+    const int32_t L = cfg_.num_hidden_layers;
+    entry.layer_kv_vram_off.assign(L, 0);
+    entry.layer_kv_bytes.assign(L, 0);
+    entry.layer_idx_vram_off.assign(L, 0);
+    entry.layer_idx_bytes.assign(L, 0);
+    entry.layer_kv_uva_off.assign(L, 0);
+    entry.layer_idx_uva_off.assign(L, 0);
+
+    constexpr size_t kRowBytesFp16 = 576 * sizeof(uint16_t);
+    auto align256 = [](size_t x) { return (x + 255ULL) & ~255ULL; };
+    size_t total_bytes = 0;
+    for (int32_t l = 0; l < L; ++l) {
+        const auto& kv = kv_caches_[0]->layer(l);
+        const bool is_swa = (kv.type == LayerAttnType::SLIDING_SWA);
+        const int32_t save_toks = is_swa ? kv.slot_stride : n;
+        const size_t kv_bytes = static_cast<size_t>(save_toks) * kRowBytesFp16;
+        entry.layer_kv_bytes[l] = kv_bytes;
+        entry.layer_kv_vram_off[l] = total_bytes;
+        total_bytes += align256(kv_bytes);
+    }
+    if (total_bytes > tier3_max_bytes_) return;
+    auto cur_total_bytes = [&]() {
+        size_t s = 0;
+        for (const auto& e : tier3_cache_) s += e.host_vram_slab.size() + e.uva_slab_bytes;
+        return s;
+    };
+    while (cur_total_bytes() + total_bytes > tier3_max_bytes_) {
+        int oldest = -1;
+        for (size_t i = 0; i < tier3_cache_.size(); ++i) {
+            if (oldest < 0 || tier3_cache_[i].lru_tick < tier3_cache_[oldest].lru_tick) oldest = static_cast<int>(i);
+        }
+        if (oldest < 0) break;
+        tier3_cache_.erase(tier3_cache_.begin() + oldest);
+    }
+    try {
+        entry.host_vram_slab.resize(total_bytes);
+    } catch (...) {
+        return;
+    }
+
+    cudaSetDevice(0);
+    cudaError_t cerr = cudaSuccess;
+    for (int32_t l = 0; l < L; ++l) {
+        const auto& kv = kv_caches_[0]->layer(l);
+        const bool is_swa = (kv.type == LayerAttnType::SLIDING_SWA);
+        uint8_t* dst = entry.host_vram_slab.data() + entry.layer_kv_vram_off[l];
+        if (is_swa) {
+            const size_t off = static_cast<size_t>(slot_id) * static_cast<size_t>(kv.slot_stride) * kRowBytesFp16;
+            cerr = cudaMemcpyAsync(dst, static_cast<const uint8_t*>(kv.kv_latent_vram) + off,
+                                   entry.layer_kv_bytes[l], cudaMemcpyDeviceToHost, streams_[0]);
+            if (cerr != cudaSuccess) break;
+        } else if (slot_in_uva) {
+            if (!kv.kv_latent_uva_host) return;
+            const size_t off = static_cast<size_t>(slot_id) * static_cast<size_t>(slot_stride) * kRowBytesFp16;
+            std::memcpy(dst, static_cast<const uint8_t*>(kv.kv_latent_uva_host) + off, entry.layer_kv_bytes[l]);
+        } else {
+            const size_t off = static_cast<size_t>(slot_id) * static_cast<size_t>(slot_stride) * kRowBytesFp16;
+            cerr = cudaMemcpyAsync(dst, static_cast<const uint8_t*>(kv.kv_latent_vram) + off,
+                                   entry.layer_kv_bytes[l], cudaMemcpyDeviceToHost, streams_[0]);
+            if (cerr != cudaSuccess) break;
+        }
+    }
+    if (cerr == cudaSuccess) cerr = cudaStreamSynchronize(streams_[0]);
+    if (cerr != cudaSuccess) {
+        check_cuda_watchdog(cerr, "tier3_batch_save_sync", 0);
+        return;
+    }
+    if (tier3_cache_.size() >= tier3_max_slots_) {
+        int oldest = 0;
+        for (size_t i = 1; i < tier3_cache_.size(); ++i) {
+            if (tier3_cache_[i].lru_tick < tier3_cache_[static_cast<size_t>(oldest)].lru_tick) oldest = static_cast<int>(i);
+        }
+        tier3_cache_[static_cast<size_t>(oldest)] = std::move(entry);
+    } else {
+        tier3_cache_.push_back(std::move(entry));
+    }
+    tier3_count_telemetry_.store(static_cast<int32_t>(tier3_cache_.size()));
 }
 
 
@@ -3043,10 +3346,11 @@ Status Hy41Tp4Runner::grow_uva_pool_all_ranks(int32_t target_uva, int32_t preser
         }
         std::fclose(tf);
     }
-    const size_t old_uva_bytes = (prev_cap > 0)
+    const size_t old_uva_bytes = (prev_cap > 0 && preserve_tokens > 0)
         ? (total_new_bytes * static_cast<size_t>(prev_cap)) / static_cast<size_t>(target_uva)
         : 0;
-    // Atomic allocation temporarily holds old + new UVA; require <= 75% of TTM limit (leaving room for LRU/ViT/Engram)
+    // When preserve_tokens == 0 (cold long prompt!), we free old slabs BEFORE allocating target_uva,
+    // eliminating the old+new double-peak GTT spike (e.g. 85.5 GiB -> 57.0 GiB at 1M!).
     if (ttm_limit_b > 0 && (total_new_bytes + old_uva_bytes) > (ttm_limit_b * 3) / 4) {
         return Status::Error("Tier-2 UVA growth to " + std::to_string(target_uva / 1024) +
                              "K rejected: peak GTT (" +
@@ -3057,7 +3361,14 @@ Status Hy41Tp4Runner::grow_uva_pool_all_ranks(int32_t target_uva, int32_t preser
 #endif
 #endif
 
-    // Step 3: Allocate across ranks (serial on HIP to avoid KFD amdgpu_vm_ptes_update races; parallel on CUDA).
+    // Step 3: When preserve_tokens == 0, drop old slabs first so peak pinned RAM/TTM is strictly 1x target_uva!
+    if (preserve_tokens <= 0 && prev_cap > 0) {
+        for (int r = 0; r < num_ranks_; ++r) {
+            (void)kv_caches_[r]->trim_uva_pool(cfg_, r, 0);
+        }
+    }
+
+    // Step 4: Allocate across ranks (serial on HIP to avoid KFD amdgpu_vm_ptes_update races; parallel on CUDA).
     std::array<Status, kMaxRanks> usts;
     for (int r = 0; r < num_ranks_; ++r) usts[r] = Status::OK();
 #if defined(HUATENG_USE_HIP)
@@ -3067,8 +3378,14 @@ Status Hy41Tp4Runner::grow_uva_pool_all_ranks(int32_t target_uva, int32_t preser
         if (!usts[r]) { failed_rank = r; break; }
     }
     if (failed_rank >= 0) {
-        for (int r = 0; r < failed_rank; ++r) {
-            (void)kv_caches_[r]->trim_uva_pool(cfg_, r, prev_cap);
+        const int32_t recover_cap = (preserve_tokens > 0) ? prev_cap : std::min(prev_cap, kInitUvaSeqLen);
+        for (int r = 0; r < num_ranks_; ++r) {
+            (void)kv_caches_[r]->trim_uva_pool(cfg_, r, 0);
+        }
+        if (recover_cap > 0) {
+            for (int r = 0; r < num_ranks_; ++r) {
+                (void)kv_caches_[r]->ensure_uva_pool(cfg_, r, recover_cap, 0);
+            }
         }
         return usts[failed_rank];
     }
