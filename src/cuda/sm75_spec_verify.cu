@@ -6213,29 +6213,79 @@ void launch_compact_tree_kv_path(
 // Fast 1-or-2-CTA Top-4 Local Logit Extractor (<12 us) + Exact Local Partition Sum!
 //   When temperature <= 1e-5f and out_sum_exp != nullptr: computes exact sum_{i=0..V_loc-1} exp(logits[i] - fv[0])
 //   in the SAME single HBM pass (0 extra memory reads!) -> exact full-vocab Z_global across all 120,832 tokens!
-__global__ void __launch_bounds__(256) local_topk4_single_kernel(
+// Shared clean-room raw Top-16 + exact local sum_exp extractor (vectorized float4 + ht_lds_sync):
+// Extracts unperturbed raw logits so the host can apply exact global Top-K / Top-P nucleus cutoff
+// BEFORE bit-identical FP64 Coupled Gumbel-Max (eliminating 120K vocab tail hijacking at T > 0!).
+__device__ __forceinline__ void insert_top4_reg(float sc, int32_t gid, float bv[4], int32_t bi[4]) {
+    if (sc > bv[3]) {
+        if (sc > bv[0]) {
+            bv[3] = bv[2]; bi[3] = bi[2]; bv[2] = bv[1]; bi[2] = bi[1];
+            bv[1] = bv[0]; bi[1] = bi[0]; bv[0] = sc;    bi[0] = gid;
+        } else if (sc > bv[1]) {
+            bv[3] = bv[2]; bi[3] = bi[2]; bv[2] = bv[1]; bi[2] = bi[1];
+            bv[1] = sc;    bi[1] = gid;
+        } else if (sc > bv[2]) {
+            bv[3] = bv[2]; bi[3] = bi[2]; bv[2] = sc;    bi[2] = gid;
+        } else {
+            bv[3] = sc;    bi[3] = gid;
+        }
+    }
+}
+
+__device__ __forceinline__ void local_raw_topk16_cta(
     const float* __restrict__ logits_V,
     int32_t local_vocab, int32_t vocab_offset,
-    int32_t abs_pos, float temperature, uint64_t seed,
-    float* __restrict__ out_val4, int32_t* __restrict__ out_idx4,
-    float* __restrict__ out_sum_exp = nullptr) {
-    const int row = blockIdx.x;
-    logits_V += static_cast<size_t>(row) * local_vocab;
-    out_val4 += static_cast<size_t>(row) * 4;
-    out_idx4 += static_cast<size_t>(row) * 4;
-    const int tid = threadIdx.x;
+    float* __restrict__ out_val16,
+    int32_t* __restrict__ out_idx16,
+    float* __restrict__ out_sum_exp_slot,
+    const int32_t* __restrict__ d_hot_id_map) {
+    const int tid  = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
+    const bool want_sum = (out_sum_exp_slot != nullptr);
 
     float   bv[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
     int32_t bi[4] = {0, 0, 0, 0};
     float   loc_m = -1e30f;
     float   loc_s = 0.0f;
-    const bool want_sum = (out_sum_exp != nullptr && temperature <= 1e-5f);
 
-    for (int i = tid; i < local_vocab; i += 256) {
-        float sc = logits_V[i];
-        int32_t gid = vocab_offset + i;
+    const bool vec4_ok = ((reinterpret_cast<uintptr_t>(logits_V) & 15u) == 0u) &&
+                         (!d_hot_id_map || ((reinterpret_cast<uintptr_t>(d_hot_id_map) & 15u) == 0u));
+    int i_start = 0;
+    if (vec4_ok) {
+        const int n4 = local_vocab >> 2;
+        const float4* __restrict__ logits4 = reinterpret_cast<const float4*>(logits_V);
+        const int4*   __restrict__ idmap4  = d_hot_id_map ? reinterpret_cast<const int4*>(d_hot_id_map) : nullptr;
+        for (int i4 = tid; i4 < n4; i4 += 256) {
+            const float4 lv = logits4[i4];
+            const float m4 = fmaxf(fmaxf(lv.x, lv.y), fmaxf(lv.z, lv.w));
+            if (want_sum) {
+                if (m4 > loc_m) {
+                    loc_s = loc_s * __expf(loc_m - m4);
+                    loc_m = m4;
+                }
+                loc_s += __expf(lv.x - loc_m) + __expf(lv.y - loc_m)
+                       + __expf(lv.z - loc_m) + __expf(lv.w - loc_m);
+            }
+            if (m4 > bv[3]) {
+                int32_t g0, g1, g2, g3;
+                if (idmap4) {
+                    const int4 iv = __ldg(&idmap4[i4]);
+                    g0 = iv.x; g1 = iv.y; g2 = iv.z; g3 = iv.w;
+                } else {
+                    const int32_t base = vocab_offset + (i4 << 2);
+                    g0 = base; g1 = base + 1; g2 = base + 2; g3 = base + 3;
+                }
+                insert_top4_reg(lv.x, g0, bv, bi);
+                insert_top4_reg(lv.y, g1, bv, bi);
+                insert_top4_reg(lv.z, g2, bv, bi);
+                insert_top4_reg(lv.w, g3, bv, bi);
+            }
+        }
+        i_start = n4 << 2;
+    }
+    for (int i = i_start + tid; i < local_vocab; i += 256) {
+        const float sc = logits_V[i];
         if (want_sum) {
             if (sc > loc_m) {
                 loc_s = loc_s * __expf(loc_m - sc) + 1.0f;
@@ -6244,40 +6294,17 @@ __global__ void __launch_bounds__(256) local_topk4_single_kernel(
                 loc_s += __expf(sc - loc_m);
             }
         }
-        if (temperature > 1e-5f) {
-            uint64_t z = seed ^ (static_cast<uint64_t>(abs_pos) * 0x9E3779B97F4A7C15ULL)
-                              ^ (static_cast<uint64_t>(gid)     * 0xBF58476D1CE4E5B9ULL);
-            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-            z = z ^ (z >> 31);
-            float u = fmaxf(1e-7f, fminf(1.0f - 1e-7f, static_cast<float>(z >> 40) * (1.0f / 16777216.0f)));
-            sc = sc / temperature - __logf(-__logf(u));
-        }
         if (sc > bv[3]) {
-            if (sc > bv[0]) {
-                bv[3] = bv[2]; bi[3] = bi[2];
-                bv[2] = bv[1]; bi[2] = bi[1];
-                bv[1] = bv[0]; bi[1] = bi[0];
-                bv[0] = sc;    bi[0] = gid;
-            } else if (sc > bv[1]) {
-                bv[3] = bv[2]; bi[3] = bi[2];
-                bv[2] = bv[1]; bi[2] = bi[1];
-                bv[1] = sc;    bi[1] = gid;
-            } else if (sc > bv[2]) {
-                bv[3] = bv[2]; bi[3] = bi[2];
-                bv[2] = sc;    bi[2] = gid;
-            } else {
-                bv[3] = sc;    bi[3] = gid;
-            }
+            const int32_t gid = d_hot_id_map ? __ldg(&d_hot_id_map[i]) : (vocab_offset + i);
+            insert_top4_reg(sc, gid, bv, bi);
         }
     }
 
-    __shared__ float   s_wv[8][4];
-    __shared__ int32_t s_wi[8][4];
+    __shared__ float   s_wv[8][16];
+    __shared__ int32_t s_wi[8][16];
     __shared__ float   s_wm[8];
     __shared__ float   s_ws[8];
-    // Warp-level Top-4 selection (4 passes of warp-max!)
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < 16; ++k) {
         float   mv = bv[0];
         int32_t mi = bi[0];
         #pragma unroll
@@ -6302,46 +6329,58 @@ __global__ void __launch_bounds__(256) local_topk4_single_kernel(
         ws = warp_sum_f(ws);
         if (lane == 0) { s_wm[warp] = wm; s_ws[warp] = ws; }
     }
-    __syncthreads();
+    ht_lds_sync();
 
     if (tid == 0) {
-        float   fv[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
-        int32_t fi[4] = {0, 0, 0, 0};
-        for (int w = 0; w < 8; ++w) {
-            for (int k = 0; k < 4; ++k) {
-                float sc = s_wv[w][k];
-                int32_t gid = s_wi[w][k];
-                if (sc > fv[3]) {
-                    if (sc > fv[0]) {
-                        fv[3] = fv[2]; fi[3] = fi[2]; fv[2] = fv[1]; fi[2] = fi[1];
-                        fv[1] = fv[0]; fi[1] = fi[0]; fv[0] = sc;    fi[0] = gid;
-                    } else if (sc > fv[1]) {
-                        fv[3] = fv[2]; fi[3] = fi[2]; fv[2] = fv[1]; fi[2] = fi[1];
-                        fv[1] = sc;    fi[1] = gid;
-                    } else if (sc > fv[2]) {
-                        fv[3] = fv[2]; fi[3] = fi[2]; fv[2] = sc;    fi[2] = gid;
-                    } else {
-                        fv[3] = sc;    fi[3] = gid;
+        int ptr[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (int k = 0; k < 16; ++k) {
+            float   best_v = -1e30f;
+            int32_t best_i = 0;
+            int     best_w = 0;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const int p = ptr[w];
+                if (p < 16) {
+                    const float   v = s_wv[w][p];
+                    const int32_t i = s_wi[w][p];
+                    if (v > best_v || (v == best_v && i < best_i)) {
+                        best_v = v;
+                        best_i = i;
+                        best_w = w;
                     }
                 }
             }
+            out_val16[k] = best_v;
+            out_idx16[k] = best_i;
+            ptr[best_w]++;
         }
-        for (int k = 0; k < 4; ++k) {
-            out_val4[k] = fv[k];
-            out_idx4[k] = fi[k];
-        }
-        if (out_sum_exp) {
-            if (want_sum) {
-                float tot_s = 0.0f;
-                for (int w = 0; w < 8; ++w) {
-                    if (s_ws[w] > 0.0f) tot_s += s_ws[w] * __expf(s_wm[w] - fv[0]);
-                }
-                out_sum_exp[row] = tot_s;
-            } else {
-                out_sum_exp[row] = 0.0f;
+        if (want_sum) {
+            float tot_s = 0.0f;
+            const float gmax = out_val16[0];
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                if (s_ws[w] > 0.0f) tot_s += s_ws[w] * __expf(s_wm[w] - gmax);
             }
+            *out_sum_exp_slot = tot_s;
         }
     }
+}
+
+__global__ void __launch_bounds__(256) local_topk4_single_kernel(
+    const float* __restrict__ logits_V,
+    int32_t local_vocab, int32_t vocab_offset,
+    int32_t abs_pos, float temperature, uint64_t seed,
+    float* __restrict__ out_val16, int32_t* __restrict__ out_idx16,
+    float* __restrict__ out_sum_exp = nullptr) {
+    (void)abs_pos; (void)temperature; (void)seed;
+    const int row = blockIdx.x;
+    local_raw_topk16_cta(
+        logits_V + static_cast<size_t>(row) * local_vocab,
+        local_vocab, vocab_offset,
+        out_val16 + static_cast<size_t>(row) * 16,
+        out_idx16 + static_cast<size_t>(row) * 16,
+        out_sum_exp ? (out_sum_exp + row) : nullptr,
+        nullptr);
 }
 
 void launch_local_topk4_single(
@@ -7732,127 +7771,19 @@ __global__ void __launch_bounds__(256) local_topk4_indirect_kernel(
     const int32_t*  __restrict__ d_pos_off_opt,
     const float*    __restrict__ d_temperature,
     const uint64_t* __restrict__ d_seed,
-    float*   __restrict__ out_val4,
-    int32_t* __restrict__ out_idx4,
+    float*   __restrict__ out_val16,
+    int32_t* __restrict__ out_idx16,
     float*   __restrict__ out_sum_exp,
     const int32_t* __restrict__ d_hot_id_map = nullptr) {
+    (void)d_start_pos; (void)d_pos_off_opt; (void)d_temperature; (void)d_seed;
     const int row = blockIdx.x;
-    logits_V += static_cast<size_t>(row) * local_vocab;
-    out_val4 += static_cast<size_t>(row) * 4;
-    out_idx4 += static_cast<size_t>(row) * 4;
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-
-    const int32_t abs_pos     = (*d_start_pos) + (d_pos_off_opt ? (*d_pos_off_opt) : 0);
-    const float   temperature = *d_temperature;
-    const uint64_t seed       = *d_seed;
-    const bool want_sum = (out_sum_exp != nullptr && temperature <= 1e-5f);
-
-    float   bv[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
-    int32_t bi[4] = {0, 0, 0, 0};
-    float   loc_m = -1e30f;
-    float   loc_s = 0.0f;
-
-    for (int i = tid; i < local_vocab; i += 256) {
-        float sc = logits_V[i];
-        int32_t gid = d_hot_id_map ? __ldg(&d_hot_id_map[i]) : (vocab_offset + i);
-        if (want_sum) {
-            if (sc > loc_m) {
-                loc_s = loc_s * __expf(loc_m - sc) + 1.0f;
-                loc_m = sc;
-            } else {
-                loc_s += __expf(sc - loc_m);
-            }
-        }
-        if (temperature > 1e-5f) {
-            uint64_t z = seed ^ (static_cast<uint64_t>(abs_pos) * 0x9E3779B97F4A7C15ULL)
-                              ^ (static_cast<uint64_t>(gid)     * 0xBF58476D1CE4E5B9ULL);
-            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-            z = z ^ (z >> 31);
-            float u = fmaxf(1e-7f, fminf(1.0f - 1e-7f, static_cast<float>(z >> 40) * (1.0f / 16777216.0f)));
-            sc = sc / temperature - __logf(-__logf(u));
-        }
-        if (sc > bv[3]) {
-            if (sc > bv[0]) {
-                bv[3] = bv[2]; bi[3] = bi[2]; bv[2] = bv[1]; bi[2] = bi[1];
-                bv[1] = bv[0]; bi[1] = bi[0]; bv[0] = sc;    bi[0] = gid;
-            } else if (sc > bv[1]) {
-                bv[3] = bv[2]; bi[3] = bi[2]; bv[2] = bv[1]; bi[2] = bi[1];
-                bv[1] = sc;    bi[1] = gid;
-            } else if (sc > bv[2]) {
-                bv[3] = bv[2]; bi[3] = bi[2]; bv[2] = sc;    bi[2] = gid;
-            } else {
-                bv[3] = sc;    bi[3] = gid;
-            }
-        }
-    }
-
-    __shared__ float   s_wv[8][4];
-    __shared__ int32_t s_wi[8][4];
-    __shared__ float   s_wm[8];
-    __shared__ float   s_ws[8];
-    for (int k = 0; k < 4; ++k) {
-        float   mv = bv[0];
-        int32_t mi = bi[0];
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            float   ov = __shfl_xor_sync(0xFFFFFFFFu, mv, off);
-            int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, mi, off);
-            if (ov > mv || (ov == mv && oi < mi)) { mv = ov; mi = oi; }
-        }
-        if (lane == 0) { s_wv[warp][k] = mv; s_wi[warp][k] = mi; }
-        if (bi[0] == mi && bv[0] == mv) {
-            bv[0] = bv[1]; bi[0] = bi[1]; bv[1] = bv[2]; bi[1] = bi[2];
-            bv[2] = bv[3]; bi[2] = bi[3]; bv[3] = -1e30f; bi[3] = 0;
-        }
-    }
-    if (want_sum) {
-        float wm = loc_m;
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) wm = fmaxf(wm, __shfl_xor_sync(0xFFFFFFFFu, wm, off));
-        float ws = (loc_s > 0.0f) ? (loc_s * __expf(loc_m - wm)) : 0.0f;
-        ws = warp_sum_f(ws);
-        if (lane == 0) { s_wm[warp] = wm; s_ws[warp] = ws; }
-    }
-    __syncthreads();
-
-    if (tid == 0) {
-        float   fv[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
-        int32_t fi[4] = {0, 0, 0, 0};
-        for (int w = 0; w < 8; ++w) {
-            for (int k = 0; k < 4; ++k) {
-                float sc = s_wv[w][k];
-                int32_t gid = s_wi[w][k];
-                if (sc > fv[3]) {
-                    if (sc > fv[0]) {
-                        fv[3] = fv[2]; fi[3] = fi[2]; fv[2] = fv[1]; fi[2] = fi[1];
-                        fv[1] = fv[0]; fi[1] = fi[0]; fv[0] = sc;    fi[0] = gid;
-                    } else if (sc > fv[1]) {
-                        fv[3] = fv[2]; fi[3] = fi[2]; fv[2] = fv[1]; fi[2] = fi[1];
-                        fv[1] = sc;    fi[1] = gid;
-                    } else if (sc > fv[2]) {
-                        fv[3] = fv[2]; fi[3] = fi[2]; fv[2] = sc;    fi[2] = gid;
-                    } else {
-                        fv[3] = sc;    fi[3] = gid;
-                    }
-                }
-            }
-        }
-        for (int k = 0; k < 4; ++k) { out_val4[k] = fv[k]; out_idx4[k] = fi[k]; }
-        if (out_sum_exp) {
-            if (want_sum) {
-                float tot_s = 0.0f;
-                for (int w = 0; w < 8; ++w) {
-                    if (s_ws[w] > 0.0f) tot_s += s_ws[w] * __expf(s_wm[w] - fv[0]);
-                }
-                out_sum_exp[row] = tot_s;
-            } else {
-                out_sum_exp[row] = 0.0f;
-            }
-        }
-    }
+    local_raw_topk16_cta(
+        logits_V + static_cast<size_t>(row) * local_vocab,
+        local_vocab, vocab_offset,
+        out_val16 + static_cast<size_t>(row) * 16,
+        out_idx16 + static_cast<size_t>(row) * 16,
+        out_sum_exp ? (out_sum_exp + row) : nullptr,
+        d_hot_id_map);
 }
 
 void launch_dfly_lc_concat_indirect(

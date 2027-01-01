@@ -61,9 +61,10 @@ struct alignas(64) Tp4SpecState {
     uint16_t tree_mask[16] = {};       // Ancestor+self visibility bitmask over nodes [0..15]
     uint8_t  use_tree_mask = 0;        // 0 = linear causal chain; 1 = arbitrary tree
     int32_t  tree_path_slots[16] = {}; // Winning tree node indices for <6us KV compaction
-    // Zero-copy pinned per-rank Top-4 DFly2.1 candidates + exact local sum_exp for full-vocab Z_global!
-    alignas(64) float   dfly_top4_val[4][2][4] = {};
-    alignas(64) int32_t dfly_top4_idx[4][2][4] = {};
+    // Zero-copy pinned per-rank raw Top-16 DFly2.1 candidates + exact local sum_exp for full-vocab Z_global!
+    static constexpr int32_t kDflyTopK = 16;
+    alignas(64) float   dfly_top4_val[4][2][kDflyTopK] = {};
+    alignas(64) int32_t dfly_top4_idx[4][2][kDflyTopK] = {};
     alignas(64) float   dfly_top4_sum_exp[4][2] = {};
     // Indirect device args for Static CUDA Graph capture of DFly2.1 LC (M=1 & M=2)!
     int32_t lc_slot = 1;
@@ -668,7 +669,8 @@ private:
     void propose_dfly_tree_tp4(int32_t anchor_tok, int32_t anchor_pos, int32_t max_nodes,
                                int32_t fuse_mode, float temperature, uint64_t seed,
                                const std::vector<int32_t>& mem_branch,
-                               SpecTree& out_tree);
+                               SpecTree& out_tree,
+                               const SamplingParams* sp_opt = nullptr);
     void verify_tree_tp4(const SpecTree& tree, int32_t start_pos,
                          float temperature, uint64_t seed,
                          std::vector<int32_t>& out_target_tokens,
@@ -678,7 +680,8 @@ private:
     void propose_dfly_tp4(int32_t anchor_tok, int32_t anchor_pos, int32_t num_draft,
                           int32_t fuse_mode, float temperature, uint64_t seed,
                           std::vector<int32_t>& out_draft,
-                          std::vector<float>* out_confs = nullptr);
+                          std::vector<float>* out_confs = nullptr,
+                          const SamplingParams* sp_opt = nullptr);
     void record_dfly_stage1_on_rank(int32_t r, int32_t M, bool use_lc,
                                     bool swap_lc = false, bool normed_h_lc = false);
     Status capture_dfly_graphs(int32_t M, bool use_lc,

@@ -516,10 +516,155 @@ void Hy41Tp4Runner::commit_batch_anchor_h_tp4(int32_t count, const int32_t* src_
     }
 }
 
+namespace {
+
+inline double dfly_counter_u01_f64(uint64_t key) {
+    uint64_t z = key;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z ^= (z >> 31);
+    double u = static_cast<double>(z >> 11) * (1.0 / static_cast<double>(1ULL << 53));
+    if (u < 1e-12) u = 1e-12;
+    if (u > 1.0 - 1e-12) u = 1.0 - 1e-12;
+    return u;
+}
+
+// Exact Global Top-K / Top-P Nucleus Coupled Gumbel-Max merge over per-rank raw Top-16 logits:
+//   - T <= 1e-5: exact greedy Top-4 + full-vocab Z_global probabilities.
+//   - T > 1e-5: merges all num_ranks x 16 raw unperturbed logits, applies exact Target Top-K & Top-P
+//     nucleus cutoff BEFORE applying bit-identical FP64 SplitMix64 Coupled Gumbel-Max keyed on
+//     (seed, abs_pos, tid), eliminating 120K vocab tail hijacking and reporting true nucleus hit probs!
+inline void merge_dfly_topk16_coupled_gumbel(
+    const Tp4SpecState* st, int32_t num_ranks, int32_t pair_slot,
+    int32_t abs_pos, float temperature, uint64_t seed,
+    const SamplingParams* sp_opt,
+    std::array<std::pair<float, int32_t>, 4>& top4, float out_p[4]) {
+    constexpr int32_t kK = Tp4SpecState::kDflyTopK;
+    const int32_t n_tot = std::min<int32_t>(num_ranks * kK, 64);
+    std::pair<float, int32_t> all[64];
+    int32_t idx = 0;
+    for (int32_t r = 0; r < num_ranks && idx < 64; ++r) {
+        for (int32_t k = 0; k < kK && idx < 64; ++k) {
+            all[idx++] = {st->dfly_top4_val[r][pair_slot][k],
+                          st->dfly_top4_idx[r][pair_slot][k]};
+        }
+    }
+    auto cmp_raw = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+        const bool af = (a.second >= 0 && std::isfinite(a.first));
+        const bool bf = (b.second >= 0 && std::isfinite(b.first));
+        if (af != bf) return af;
+        if (!af) return a.second < b.second;
+        if (a.first != b.first) return a.first > b.first;
+        return a.second < b.second;
+    };
+
+    if (temperature <= 1e-5f) {
+        std::partial_sort(all, all + std::min<int32_t>(4, n_tot), all + n_tot, cmp_raw);
+        for (int k = 0; k < 4; ++k) top4[k] = (k < n_tot) ? all[k] : std::pair<float, int32_t>{-1e30f, 0};
+        const float gmax = top4[0].first;
+        double z_glob = 0.0;
+        bool has_exact_z = true;
+        for (int32_t r = 0; r < num_ranks; ++r) {
+            const float sr = st->dfly_top4_sum_exp[r][pair_slot];
+            if (!(sr > 0.0f)) { has_exact_z = false; break; }
+            const float mr = st->dfly_top4_val[r][pair_slot][0];
+            z_glob += static_cast<double>(sr) * std::exp(std::max(-40.0, static_cast<double>(mr - gmax)));
+        }
+        if (has_exact_z && z_glob >= 1.0) {
+            const double inv_z = 1.0 / z_glob;
+            for (int k = 0; k < 4; ++k) {
+                out_p[k] = static_cast<float>(std::exp(std::max(-30.0, static_cast<double>(top4[k].first - gmax))) * inv_z);
+            }
+        } else {
+            float s = 0.0f;
+            for (int k = 0; k < 4; ++k) {
+                out_p[k] = std::exp(std::max(-30.0f, top4[k].first - gmax));
+                s += out_p[k];
+            }
+            const float inv = 1.0f / std::max(s, 1e-6f);
+            for (int k = 0; k < 4; ++k) out_p[k] *= inv;
+        }
+        return;
+    }
+
+    std::sort(all, all + n_tot, cmp_raw);
+    int32_t valid_n = 0;
+    while (valid_n < n_tot && all[valid_n].second >= 0 && std::isfinite(all[valid_n].first)) ++valid_n;
+    if (valid_n <= 0) {
+        for (int k = 0; k < 4; ++k) { top4[k] = {-1e30f, 0}; out_p[k] = (k == 0) ? 1.0f : 0.0f; }
+        return;
+    }
+    const int32_t sp_top_k = sp_opt ? sp_opt->top_k : 50;
+    const float   sp_top_p = sp_opt ? sp_opt->top_p : 0.95f;
+    const int32_t k_lim = (sp_top_k > 0 && sp_top_k < valid_n) ? sp_top_k : valid_n;
+    const double temp = std::min<double>(4.0, std::max<double>(0.01, static_cast<double>(temperature)));
+    const double tp = std::isfinite(sp_top_p)
+        ? std::max(0.01, std::min(1.0, static_cast<double>(sp_top_p))) : 1.0;
+    const double max_lg = static_cast<double>(all[0].first);
+
+    double probs[64];
+    double sum_p = 0.0;
+    for (int32_t i = 0; i < k_lim; ++i) {
+        const double p = std::exp((static_cast<double>(all[i].first) - max_lg) / temp);
+        probs[i] = p;
+        sum_p += p;
+    }
+    int32_t keep = 0;
+    if (sum_p > 0.0 && std::isfinite(sum_p)) {
+        double cum = 0.0;
+        const double inv_sum = 1.0 / sum_p;
+        for (int32_t i = 0; i < k_lim; ++i) {
+            cum += probs[i] * inv_sum;
+            ++keep;
+            if (cum >= tp) break;
+        }
+    }
+    if (keep < 1) keep = 1;
+
+    const uint64_t pos_key = seed ^ (static_cast<uint64_t>(static_cast<uint32_t>(abs_pos)) * 0x9E3779B97F4A7C15ULL);
+    std::pair<double, int32_t> gscored[64];
+    for (int32_t i = 0; i < keep; ++i) {
+        const int32_t tid = all[i].second;
+        const uint64_t h = pos_key ^ (static_cast<uint64_t>(static_cast<uint32_t>(tid)) * 0xBF58476D1CE4E5B9ULL);
+        const double u = dfly_counter_u01_f64(h);
+        const double gumbel = -std::log(-std::log(u));
+        const double score = (static_cast<double>(all[i].first) - max_lg) / temp + gumbel;
+        gscored[i] = {score, tid};
+    }
+    std::sort(gscored, gscored + keep, [](const std::pair<double, int32_t>& a, const std::pair<double, int32_t>& b) {
+        if (a.first != b.first) return a.first > b.first;
+        return a.second < b.second;
+    });
+
+    // Scale Gumbel score gaps by 0.50 to account for DFly2.1-vs-Target logit noise (sigma_dz / T ~ 2.0):
+    // prevents overconfident out_p[0] from saturating b0=-2.0 and starving M=3/4/7 sibling branches!
+    const double s0 = gscored[0].first;
+    double gsum = 0.0;
+    for (int32_t i = 0; i < keep; ++i) {
+        gsum += std::exp(std::max(-30.0, 0.50 * (gscored[i].first - s0)));
+    }
+    const double inv_gsum = 1.0 / std::max(gsum, 1e-12);
+    for (int k = 0; k < 4; ++k) {
+        if (k < keep) {
+            top4[k] = {static_cast<float>(gscored[k].first), gscored[k].second};
+            out_p[k] = static_cast<float>(std::exp(std::max(-30.0, 0.50 * (gscored[k].first - s0))) * inv_gsum);
+        } else if (k < valid_n) {
+            top4[k] = {all[k].first, all[k].second};
+            out_p[k] = 0.0f;
+        } else {
+            top4[k] = {-1e30f, 0};
+            out_p[k] = 0.0f;
+        }
+    }
+}
+
+} // namespace
+
 void Hy41Tp4Runner::propose_dfly_tp4(int32_t anchor_tok, int32_t anchor_pos, int32_t num_draft,
                                      int32_t fuse_mode, float temperature, uint64_t seed,
                                      std::vector<int32_t>& out_draft,
-                                     std::vector<float>* out_confs) {
+                                     std::vector<float>* out_confs,
+                                     const SamplingParams* sp_opt) {
     const int32_t M = std::max(1, std::min(num_draft, 7));
     h_spec_state_->tok_ids[0] = anchor_tok;
     for (int i = 1; i < M; ++i) h_spec_state_->tok_ids[i] = dfly_[0].mask_token_id;
@@ -596,13 +741,11 @@ void Hy41Tp4Runner::propose_dfly_tp4(int32_t anchor_tok, int32_t anchor_pos, int
 
     // Stage 2: Predecessor-Conditioned TP=4 Native INT4 Logit Correction + Confidence Head
     {
-        float best_v = -1e30f;
-        int32_t best_i = 0;
-        for (int r = 0; r < num_ranks_; ++r) {
-            float v = h_spec_state_->dfly_top4_val[r][0][0];
-            if (v > best_v) { best_v = v; best_i = h_spec_state_->dfly_top4_idx[r][0][0]; }
-        }
-        out_draft.push_back(best_i);
+        std::array<std::pair<float, int32_t>, 4> top4{};
+        float pr[4] = {};
+        merge_dfly_topk16_coupled_gumbel(h_spec_state_, num_ranks_, 0, anchor_pos,
+                                         temperature, seed, sp_opt, top4, pr);
+        out_draft.push_back(top4[0].second);
         if (out_confs) out_confs->push_back(-1.0f); // Slot 0 uses online p0_ema
     }
     const char* cf_env = std::getenv("HUATENG_DFLY_CONF");
@@ -626,13 +769,11 @@ void Hy41Tp4Runner::propose_dfly_tp4(int32_t anchor_tok, int32_t anchor_pos, int
             cudaStreamSynchronize(streams_[r]);
         }
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        float best_v = -1e30f;
-        int32_t best_i = 0;
-        for (int r = 0; r < num_ranks_; ++r) {
-            float v = h_spec_state_->dfly_top4_val[r][0][0];
-            if (v > best_v) { best_v = v; best_i = h_spec_state_->dfly_top4_idx[r][0][0]; }
-        }
-        out_draft.push_back(best_i);
+        std::array<std::pair<float, int32_t>, 4> top4{};
+        float pr[4] = {};
+        merge_dfly_topk16_coupled_gumbel(h_spec_state_, num_ranks_, 0, anchor_pos + m,
+                                         temperature, seed, sp_opt, top4, pr);
+        out_draft.push_back(top4[0].second);
         if (use_conf) {
             const float raw_p = std::clamp(h_spec_state_->lc_conf_out, 1e-4f, 1.0f - 1e-4f);
             if (out_confs) out_confs->push_back(raw_p);
@@ -1297,7 +1438,8 @@ float Hy41Tp4Runner::compute_embed_cosine_host(int32_t tok_a, int32_t tok_b) con
 void Hy41Tp4Runner::propose_dfly_tree_tp4(int32_t anchor_tok, int32_t anchor_pos, int32_t max_nodes,
                                           int32_t fuse_mode, float temperature, uint64_t seed,
                                           const std::vector<int32_t>& mem_branch,
-                                          SpecTree& out_tree) {
+                                          SpecTree& out_tree,
+                                          const SamplingParams* sp_opt) {
     out_tree.toks.clear();
     out_tree.parent.clear();
     out_tree.depth.clear();
@@ -1349,44 +1491,11 @@ void Hy41Tp4Runner::propose_dfly_tree_tp4(int32_t anchor_tok, int32_t anchor_pos
     // Overlap Root Token (Slot 0) 4-layer Engram lookup on Xeon CPU behind 1.0 ms DFly Stage-1 GPU draft!
     prepare_engram_root_slot0(anchor_tok, anchor_pos);
 
-    // Merge global Top-4 AND exact full-vocab Z_global across all 120,832 tokens!
-    auto merge_rank_top4_exact = [&](int32_t pair_slot, std::array<std::pair<float, int32_t>, 4>& top4, float out_p[4]) {
-        std::pair<float, int32_t> all16[16];
-        for (int r = 0; r < num_ranks_; ++r) {
-            for (int k = 0; k < 4; ++k) {
-                all16[r * 4 + k] = {h_spec_state_->dfly_top4_val[r][pair_slot][k],
-                                    h_spec_state_->dfly_top4_idx[r][pair_slot][k]};
-            }
-        }
-        std::partial_sort(all16, all16 + 4, all16 + num_ranks_ * 4,
-                          [](const auto& a, const auto& b) {
-                              return (a.first > b.first) || (a.first == b.first && a.second < b.second);
-                          });
-        for (int k = 0; k < 4; ++k) top4[k] = all16[k];
-        const float gmax = top4[0].first;
-        double z_glob = 0.0;
-        bool has_exact_z = true;
-        for (int r = 0; r < num_ranks_; ++r) {
-            const float sr = h_spec_state_->dfly_top4_sum_exp[r][pair_slot];
-            if (!(sr > 0.0f)) { has_exact_z = false; break; }
-            const float mr = h_spec_state_->dfly_top4_val[r][pair_slot][0];
-            z_glob += static_cast<double>(sr) * std::exp(std::max(-40.0, static_cast<double>(mr - gmax)));
-        }
-        if (has_exact_z && z_glob >= 1.0) {
-            const double inv_z = 1.0 / z_glob;
-            for (int k = 0; k < 4; ++k) {
-                out_p[k] = static_cast<float>(std::exp(std::max(-30.0, static_cast<double>(top4[k].first - gmax))) * inv_z);
-            }
-        } else {
-            // T > 0 Gumbel-perturbed fallback: top-4 softmax (calibrated online by depth_bias[0] SGD!)
-            float s = 0.0f;
-            for (int k = 0; k < 4; ++k) {
-                out_p[k] = std::exp(std::max(-30.0f, top4[k].first - gmax));
-                s += out_p[k];
-            }
-            const float inv = 1.0f / std::max(s, 1e-6f);
-            for (int k = 0; k < 4; ++k) out_p[k] *= inv;
-        }
+    // Merge global raw Top-16/GPU -> exact full-vocab Z_global (T=0) OR Global Top-K/Top-P Nucleus Coupled Gumbel-Max (T>0)!
+    auto merge_rank_top4_exact = [&](int32_t pair_slot, int32_t abs_pos,
+                                     std::array<std::pair<float, int32_t>, 4>& top4, float out_p[4]) {
+        merge_dfly_topk16_coupled_gumbel(h_spec_state_, num_ranks_, pair_slot, abs_pos,
+                                         temperature, seed, sp_opt, top4, out_p);
     };
 
     // Helper: extract global Top-4 + exact full-vocab Z_global from local_logits row `row_idx` (<12 us!)
@@ -1405,7 +1514,7 @@ void Hy41Tp4Runner::propose_dfly_tree_tp4(int32_t anchor_tok, int32_t anchor_pos
             cudaStreamSynchronize(streams_[r]);
         }
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        merge_rank_top4_exact(0, top4, out_p);
+        merge_rank_top4_exact(0, abs_pos, top4, out_p);
     };
 
     // Helper: Static CUDA Graph TP=4 Native W4A8 INT4 LC (1 launch/GPU, 6.70 MB L2-resident!)
@@ -1430,7 +1539,7 @@ void Hy41Tp4Runner::propose_dfly_tree_tp4(int32_t anchor_tok, int32_t anchor_pos
         }
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (use_conf) out_conf = std::clamp(h_spec_state_->lc_conf_out, 1e-4f, 1.0f - 1e-4f);
-        merge_rank_top4_exact(0, top4, out_p);
+        merge_rank_top4_exact(0, anchor_pos + m, top4, out_p);
     };
 
     // Helper: Static CUDA Graph Batched M=2 TP=4 Native W4A8 INT4 LC (1 launch/GPU, 2 sibling branches!)
@@ -1460,8 +1569,8 @@ void Hy41Tp4Runner::propose_dfly_tree_tp4(int32_t anchor_tok, int32_t anchor_pos
         }
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (use_conf) out_conf0 = std::clamp(h_spec_state_->lc_conf_out, 1e-4f, 1.0f - 1e-4f);
-        merge_rank_top4_exact(0, top4_0, out_p0);
-        merge_rank_top4_exact(1, top4_1, out_p1);
+        merge_rank_top4_exact(0, anchor_pos + m, top4_0, out_p0);
+        merge_rank_top4_exact(1, anchor_pos + m, top4_1, out_p1);
     };
 
     // Root node 0 = anchor_tok
@@ -1495,7 +1604,7 @@ void Hy41Tp4Runner::propose_dfly_tree_tp4(int32_t anchor_tok, int32_t anchor_pos
             cudaStreamSynchronize(streams_[r]);
         }
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        merge_rank_top4_exact(0, r0, pr0);
+        merge_rank_top4_exact(0, anchor_pos, r0, pr0);
     } else {
         extract_top4(0, anchor_pos, r0, pr0);
     }
@@ -1567,7 +1676,9 @@ void Hy41Tp4Runner::propose_dfly_tree_tp4(int32_t anchor_tok, int32_t anchor_pos
         const bool measured_m1_gate = (temperature > 0.05f) && dfly_gate_.single_seen && dfly_gate_.verify_seen[2];
         const bool low_conf_zone = measured_m1_gate ? (cp0 < 0.45) : (cp0 < 0.22 && (cp0 + cp1) < 0.34);
         if (!hot_vram_active_ && mem_branch.empty() && low_conf_zone) {
-            const double rate_m1 = 1.0 / v1;
+            // Sunk-cost accounting: d0_ms has already been paid for DFly Stage-1, so discarding the draft
+            // for M=1 actually costs (d0_ms + v1), NOT v1 (Pre-DFly fast-lane handles true 0-draft skips!).
+            const double rate_m1 = 1.0 / (d0_ms + v1);
             const double rem_r2  = (1.0 + cp0) / (d0_ms + v2);
             const double rem_r3  = sib_ok ? ((1.0 + cp0 + cp1) / (d0_ms + v3_sib_eff)) : 0.0;
             const double rem_r4  = (cap >= 4 && cp2 >= 0.06) ? ((1.0 + cp0 + cp1 + cp2) / (d0_ms + v4)) : 0.0;
@@ -3010,8 +3121,8 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
     if (can_spec) {
         dfly_gate_.begin_sequence();
         const float spec_temp = eff_sp.greedy ? 0.0f : eff_sp.temperature;
-        // Sharpen draft temperature at T>0 (0.7x) for higher acceptance under exact TVD=0 Coupled Gumbel-Max!
-        const float dfly_draft_temp = (spec_temp > 0.05f) ? std::max(0.05f, spec_temp * 0.7f) : spec_temp;
+        // Exact Target temperature under Global Nucleus Coupled Gumbel-Max (optimal TVD=0 coupling!)
+        const float dfly_draft_temp = spec_temp;
         if (!eff_sp.greedy && !exact_prompt_hit) {
             auto cands_copy = first_top256;
             next_tok = TokenSampler::sample_top256_coupled_gumbel(
@@ -3183,9 +3294,11 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                 bool take_fast_m1 = need_v1_probe;
                 if (!take_fast_m1 && can_fast_m1 && win_spec_ms > 1.0 && req_m1_ms > 1.0) {
                     const double actual_spec_rate = static_cast<double>(win_spec_toks) / win_spec_ms;
-                    const double local_m1_ms = req_m1_ms / static_cast<double>(req_m1_steps);
+                    const double req_m1_avg = req_m1_ms / static_cast<double>(req_m1_steps);
+                    const double local_m1_ms = dfly_gate_.single_seen
+                        ? std::min(req_m1_avg, dfly_gate_.single_ms_ema * 1.02) : req_m1_avg;
                     const double m1_rate = 1.0 / std::max(local_m1_ms, 6.0);
-                    take_fast_m1 = (actual_spec_rate < m1_rate * 0.94);
+                    take_fast_m1 = (actual_spec_rate < m1_rate * 0.985);
                 }
                 if (take_fast_m1) {
                     ++prose_m1_streak;
@@ -3197,8 +3310,14 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                     auto s1 = std::chrono::steady_clock::now();
                     const double m1_dt = std::chrono::duration<double, std::milli>(s1 - s0).count();
                     if (was_m1_hot && m1_dt > 2.0 && m1_dt < 45.0) {
-                        ++req_m1_steps;
-                        req_m1_ms += m1_dt;
+                        if (req_m1_steps >= 4) {
+                            // Exponentially forget early cold-probe spikes so local_m1_ms tracks steady-state M=1
+                            req_m1_ms = (req_m1_ms / static_cast<double>(req_m1_steps)) * 3.0 + m1_dt;
+                            req_m1_steps = 4;
+                        } else {
+                            ++req_m1_steps;
+                            req_m1_ms += m1_dt;
+                        }
                         if (pos < 1024) dfly_gate_.observe_single(m1_dt);
                     }
                     continue;
@@ -3223,7 +3342,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                 const int32_t tier_tree_cap = (vram_moe_layers_ <= 24 || (expert_cache_enabled_ && spec_temp > 0.05f)) ? 3 : 7;
                 const int32_t max_tree_nodes = std::min<int32_t>(tier_tree_cap, std::max<int32_t>(2, remaining + 1));
                 propose_dfly_tree_tp4(next_tok, pos, max_tree_nodes, dfly_fuse_mode_, dfly_draft_temp,
-                                      eff_sp.seed, mem_sib, tree);
+                                      eff_sp.seed, mem_sib, tree, &eff_sp);
                 if (vram_moe_layers_ <= 24 && tree.toks.size() > 1 && tree.root_p0 < 0.62f && mem_sib.empty()) {
                     tree.toks.resize(1); // Skip low-conf verify on 2-GPU host-tier -> instant M=1 fast path!
                 }
@@ -3282,7 +3401,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
             } else {
                 const int32_t K_dfly = std::min(K_max, 6);
                 propose_dfly_tp4(next_tok, pos, K_dfly, dfly_fuse_mode_, dfly_draft_temp, eff_sp.seed,
-                                 draft_tokens, &raw_confs);
+                                 draft_tokens, &raw_confs, &eff_sp);
                 if (draft_tokens.size() > 1 && !raw_confs.empty()) {
                     const int32_t k_opt = dfly_gate_.select_verify_depth(
                         raw_confs, static_cast<int32_t>(draft_tokens.size()));

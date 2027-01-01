@@ -1,3 +1,4 @@
+#include "huateng/gpu_compat.hpp"
 #include "huateng/kernels_dsa_vit.hpp"
 #include "huateng/kernels_prefill.hpp"
 #include "huateng/rope_f64.cuh"
@@ -60,12 +61,12 @@ __global__ void __launch_bounds__(128) dsa_token_key_rmsnorm_kernel(
     float v = row[tid];
     float sq = warp_sum_f(v * v);
     if ((tid & 31) == 0) s_red[tid >> 5] = sq;
-    __syncthreads();
+    ht_lds_sync();
     if (tid == 0) {
         float tot = s_red[0] + s_red[1] + s_red[2] + s_red[3];
         s_red[0] = rsqrtf(tot * (1.0f / 128.0f) + rms_eps);
     }
-    __syncthreads();
+    ht_lds_sync();
     row[tid] = v * s_red[0] * __ldg(&norm_w_128[tid]);
 }
 
@@ -94,7 +95,7 @@ __global__ void __launch_bounds__(128) dsa_compress_groups_parallel_kernel(
     for (int j = 0; j < 4; ++j) {
         s_in[j][tid] = ktok_M128[static_cast<size_t>(m_base + j) * 128 + tid];
     }
-    __syncthreads();
+    ht_lds_sync();
 
     const float4* wg4 = reinterpret_cast<const float4*>(key_gate_proj  + static_cast<size_t>(tid) * 128);
     const float4* wv4 = reinterpret_cast<const float4*>(key_value_proj + static_cast<size_t>(tid) * 128);
@@ -122,18 +123,18 @@ __global__ void __launch_bounds__(128) dsa_compress_groups_parallel_kernel(
     float pooled = (w0 * v_val[0] + w1 * v_val[1] + w2 * v_val[2] + w3 * v_val[3]) * inv_w;
 
     s_out[tid] = pooled;
-    __syncthreads();
+    ht_lds_sync();
     float sq = warp_sum_f(pooled * pooled);
     if ((tid & 31) == 0) s_red[tid >> 5] = sq;
-    __syncthreads();
+    ht_lds_sync();
     if (tid == 0) {
         float tot = s_red[0] + s_red[1] + s_red[2] + s_red[3];
         s_red[0] = rsqrtf(tot * (1.0f / 128.0f) + rms_eps);
     }
-    __syncthreads();
+    ht_lds_sync();
     float normed = s_out[tid] * s_red[0] * __ldg(&key_norm_128[tid]);
     s_out[tid] = normed;
-    __syncthreads();
+    ht_lds_sync();
 
     // Official Interleaved RoPE on [64:128] synced to group's first token position (g_id * 4, theta = 1e7)
     float final_v = normed;
@@ -165,13 +166,13 @@ __global__ void __launch_bounds__(128) dsa_compress_groups_kernel(
     __shared__ float s_red[4];
 
     for (int j = 0; j < 4; ++j) s_in[j][tid] = k_tok_ring_4x128[j * 128 + tid];
-    __syncthreads();
+    ht_lds_sync();
 
     for (int m = 0; m < M; ++m) {
         const int32_t pos = start_pos + m;
         const int32_t sub = pos & 3;
         s_in[sub][tid] = ktok_M128[static_cast<size_t>(m) * 128 + tid];
-        __syncthreads();
+        ht_lds_sync();
 
         if (sub == 3) {
             const int32_t g_id = pos >> 2;
@@ -199,18 +200,18 @@ __global__ void __launch_bounds__(128) dsa_compress_groups_kernel(
                 float pooled = (w0 * v_val[0] + w1 * v_val[1] + w2 * v_val[2] + w3 * v_val[3]) * inv_w;
 
                 s_out[tid] = pooled;
-                __syncthreads();
+                ht_lds_sync();
                 float sq = warp_sum_f(pooled * pooled);
                 if ((tid & 31) == 0) s_red[tid >> 5] = sq;
-                __syncthreads();
+                ht_lds_sync();
                 if (tid == 0) {
                     float tot = s_red[0] + s_red[1] + s_red[2] + s_red[3];
                     s_red[0] = rsqrtf(tot * (1.0f / 128.0f) + rms_eps);
                 }
-                __syncthreads();
+                ht_lds_sync();
                 float normed = s_out[tid] * s_red[0] * __ldg(&key_norm_128[tid]);
                 s_out[tid] = normed;
-                __syncthreads();
+                ht_lds_sync();
                 float final_v = normed;
                 if (tid >= 64) {
                     const int pair = (tid - 64) >> 1;
@@ -223,7 +224,7 @@ __global__ void __launch_bounds__(128) dsa_compress_groups_kernel(
                 }
                 indexer_k_vram[static_cast<size_t>(g_id) * 128 + tid] = __float2half(final_v);
             }
-            __syncthreads();
+            ht_lds_sync();
         }
     }
 
@@ -318,7 +319,7 @@ __global__ void __launch_bounds__(128) dsa_indexer_score_groups_kernel(
         sq4[i] = __ldg(&q4[i]);
     }
     if (tid < 16) s_hw[tid] = __ldg(&hw_16[tid]);
-    __syncthreads();
+    ht_lds_sync();
 
     const int g_base = (blockIdx.x * 4 + warp) * 8;
     for (int step = 0; step < 8; ++step) {
@@ -385,16 +386,16 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_top512_kernel(
     }
     s_min_sh[tid] = lmin;
     s_max_sh[tid] = lmax;
-    __syncthreads();
+    ht_lds_sync();
     for (int s = 128; s > 0; s >>= 1) {
         if (tid < s) {
             if (s_min_sh[tid + s] < s_min_sh[tid]) s_min_sh[tid] = s_min_sh[tid + s];
             if (s_max_sh[tid + s] > s_max_sh[tid]) s_max_sh[tid] = s_max_sh[tid + s];
         }
-        __syncthreads();
+        ht_lds_sync();
     }
     if (tid == 0) { s_lo = s_min_sh[0]; s_hi = s_max_sh[0]; }
-    __syncthreads();
+    ht_lds_sync();
 
     for (int it = 0; it < 18; ++it) {
         float mid = 0.5f * (s_lo + s_hi);
@@ -403,16 +404,16 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_top512_kernel(
             if (dsa_eff_score(scores, g, sink_g) >= mid) ++cnt;
         }
         s_cnt_sh[tid] = cnt;
-        __syncthreads();
+        ht_lds_sync();
         for (int s = 128; s > 0; s >>= 1) {
             if (tid < s) s_cnt_sh[tid] += s_cnt_sh[tid + s];
-            __syncthreads();
+            ht_lds_sync();
         }
         if (tid == 0) {
             if (s_cnt_sh[0] >= want_mid) s_lo = mid;
             else                         s_hi = mid;
         }
-        __syncthreads();
+        ht_lds_sync();
     }
 
     const float thresh = s_lo;
@@ -421,7 +422,7 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_top512_kernel(
         for (int j = 0; j < 4; ++j) out_topk_2048[tid * 4 + j] = tid * 4 + j;
     }
     if (tid == 0) s_write_cursor = 0;
-    __syncthreads();
+    ht_lds_sync();
 
     // Pass 1: strictly above threshold
     for (int g = sink_g + tid; g < local_start; g += 256) {
@@ -434,7 +435,7 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_top512_kernel(
             }
         }
     }
-    __syncthreads();
+    ht_lds_sync();
     // Pass 2: ties at threshold (if still < want_mid)
     if (s_write_cursor < want_mid) {
         for (int g = sink_g + tid; g < local_start; g += 256) {
@@ -448,7 +449,7 @@ __global__ void __launch_bounds__(256) dsa_indexer_select_top512_kernel(
             }
         }
     }
-    __syncthreads();
+    ht_lds_sync();
     // Pass 3: fill any remaining slack from most recent unselected groups
     if (tid == 0) {
         int32_t picked = min(s_write_cursor, want_mid);
@@ -486,13 +487,13 @@ __global__ void __launch_bounds__(256) dsa_rmsnorm_single_1024_kernel(
     }
     sq = warp_sum_f(sq);
     if (lane == 0) s_red[warp] = sq;
-    __syncthreads();
+    ht_lds_sync();
     if (warp == 0) {
         float t = (lane < 8) ? s_red[lane] : 0.0f;
         t = warp_sum_f(t);
         if (lane == 0) s_red[0] = rsqrtf(t * (1.0f / 1024.0f) + rms_eps);
     }
-    __syncthreads();
+    ht_lds_sync();
     const float inv = s_red[0];
     for (int i = tid; i < 1024; i += 256) {
         out_1024[i] = __float2half(in_1024[i] * inv * __ldg(&w_1024[i]));
@@ -524,16 +525,16 @@ __global__ void __launch_bounds__(256) dsa_prefill_select_hist_kernel(
     }
     s_min_sh[tid] = lmin;
     s_max_sh[tid] = lmax;
-    __syncthreads();
+    ht_lds_sync();
     for (int s = 128; s > 0; s >>= 1) {
         if (tid < s) {
             if (s_min_sh[tid + s] < s_min_sh[tid]) s_min_sh[tid] = s_min_sh[tid + s];
             if (s_max_sh[tid + s] > s_max_sh[tid]) s_max_sh[tid] = s_max_sh[tid + s];
         }
-        __syncthreads();
+        ht_lds_sync();
     }
     if (tid == 0) { s_lo = s_min_sh[0]; s_hi = s_max_sh[0]; }
-    __syncthreads();
+    ht_lds_sync();
 
     for (int it = 0; it < 18; ++it) {
         float mid = 0.5f * (s_lo + s_hi);
@@ -542,16 +543,16 @@ __global__ void __launch_bounds__(256) dsa_prefill_select_hist_kernel(
             if (dsa_eff_score(scores, g, sink_g) >= mid) ++cnt;
         }
         s_cnt_sh[tid] = cnt;
-        __syncthreads();
+        ht_lds_sync();
         for (int s = 128; s > 0; s >>= 1) {
             if (tid < s) s_cnt_sh[tid] += s_cnt_sh[tid + s];
-            __syncthreads();
+            ht_lds_sync();
         }
         if (tid == 0) {
             if (s_cnt_sh[0] >= want_mid_g) s_lo = mid;
             else                           s_hi = mid;
         }
-        __syncthreads();
+        ht_lds_sync();
     }
 
     const float thresh = s_lo;
@@ -571,13 +572,13 @@ __global__ void __launch_bounds__(256) dsa_prefill_select_hist_kernel(
         }
         s_min_sh[tid] = tot_m;
         s_max_sh[tid] = kept_m;
-        __syncthreads();
+        ht_lds_sync();
         for (int s = 128; s > 0; s >>= 1) {
             if (tid < s) {
                 s_min_sh[tid] += s_min_sh[tid + s];
                 s_max_sh[tid] += s_max_sh[tid + s];
             }
-            __syncthreads();
+            ht_lds_sync();
         }
         if (tid == 0) {
             float denom = s_min_sh[0];
@@ -585,14 +586,14 @@ __global__ void __launch_bounds__(256) dsa_prefill_select_hist_kernel(
             float raw_cap = (denom > 1e-6f) ? fminf(1.0f, s_max_sh[0] / denom) : 1.0f;
             *d_out_capture_ratio = (share > 1e-6f) ? (raw_cap / share) : 10.0f;
         }
-        __syncthreads();
+        ht_lds_sync();
     }
     for (int g = tid; g < sink_g; g += 256) {
         #pragma unroll
         for (int j = 0; j < 4; ++j) out_sel_toks[g * 4 + j] = g * 4 + j;
     }
     if (tid == 0) s_write_cursor = 0;
-    __syncthreads();
+    ht_lds_sync();
 
     for (int g = sink_g + tid; g < local_start; g += 256) {
         if (dsa_eff_score(scores, g, sink_g) > thresh) {
@@ -604,7 +605,7 @@ __global__ void __launch_bounds__(256) dsa_prefill_select_hist_kernel(
             }
         }
     }
-    __syncthreads();
+    ht_lds_sync();
     if (s_write_cursor < want_mid_g) {
         for (int g = sink_g + tid; g < local_start; g += 256) {
             if (dsa_eff_score(scores, g, sink_g) == thresh) {
@@ -617,7 +618,7 @@ __global__ void __launch_bounds__(256) dsa_prefill_select_hist_kernel(
             }
         }
     }
-    __syncthreads();
+    ht_lds_sync();
     if (tid == 0) {
         int32_t picked = min(s_write_cursor, want_mid_g);
         for (int g = local_start - 1; g >= sink_g && picked < want_mid_g; --g) {
@@ -629,7 +630,7 @@ __global__ void __launch_bounds__(256) dsa_prefill_select_hist_kernel(
             }
         }
     }
-    __syncthreads();
+    ht_lds_sync();
 
     const int32_t local_out_base = (sink_g + want_mid_g) * 4;
     for (int i = tid; i < local_g; i += 256) {
@@ -724,7 +725,7 @@ __global__ void __launch_bounds__(256) dsa_finalize_probe_fp16_kernel(
         sq = warp_sum_f(sq);
         if (lane == 0) s_norm[h] = sqrtf(fmaxf(sq, 1e-12f));
     }
-    __syncthreads();
+    ht_lds_sync();
     if (tid == 0) {
         float denom = 1e-6f;
         for (int h = 0; h < 16; ++h) denom += fabsf(hw_f32_16[h]) * s_norm[h];
@@ -777,7 +778,7 @@ __global__ void __launch_bounds__(128, 2) dsa_indexer_score_probes_1pass_tc_kern
         }
     }
     if (tid < 32) sBest[tid] = -1e30f;
-    __syncthreads();
+    ht_lds_sync();
 
 #if defined(HUATENG_RDNA3_WMMA)
     const int k_tile = warp & 1;   // 0 -> K[0..15], 1 -> K[16..31]
@@ -801,7 +802,7 @@ __global__ void __launch_bounds__(128, 2) dsa_indexer_score_probes_1pass_tc_kern
                 __ldg(reinterpret_cast<const uint4*>(qp + qr * 128 + c8));
         }
         if (tid < 16) sHW[tid] = __ldg(&hw_probes_P16[p * 16 + tid]);
-        __syncthreads();
+        ht_lds_sync();
 
 #if defined(HUATENG_RDNA3_WMMA)
         // Native RDNA 3 Hardware FP16->FP32 WMMA (4 warps x 4 WMMAs = 100% CU utilization, 0 emulated mma!)
@@ -823,7 +824,7 @@ __global__ void __launch_bounds__(128, 2) dsa_indexer_score_probes_1pass_tc_kern
                 sPart[k_tile][i * 2 + half_w][idx16] = acc_w[i];
             }
         }
-        __syncthreads();
+        ht_lds_sync();
         if (k_half == 0) {
             float sk = 0.0f;
             #pragma unroll
@@ -838,7 +839,7 @@ __global__ void __launch_bounds__(128, 2) dsa_indexer_score_probes_1pass_tc_kern
                 if (sk > sBest[lk]) sBest[lk] = sk;
             }
         }
-        __syncthreads();
+        ht_lds_sync();
 #else
         // Exact FP32-accum m16n8k8: 16 heads (M=16) x 8 keys (N=8) over K=128 (16 steps of 8!)
         float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
@@ -868,7 +869,7 @@ __global__ void __launch_bounds__(128, 2) dsa_indexer_score_probes_1pass_tc_kern
             if (s_k0 > sBest[lk0]) sBest[lk0] = s_k0;
             if (s_k1 > sBest[lk1]) sBest[lk1] = s_k1;
         }
-        __syncthreads();
+        ht_lds_sync();
 #endif
     }
 
@@ -964,14 +965,14 @@ __global__ void __launch_bounds__(256) dsa_gather_pack_hot_i8_kernel(
     for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_down_sync(0xFFFFFFFFu, mx, off));
     __shared__ float s_mx[8];
     if (lane == 0) s_mx[warp] = mx;
-    __syncthreads();
+    ht_lds_sync();
     if (warp == 0) {
         float m = (lane < 8) ? s_mx[lane] : 0.0f;
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_down_sync(0xFFFFFFFFu, m, off));
         if (lane == 0) s_mx[0] = fmaxf(m, 1e-8f) * (1.0f / 127.0f);
     }
-    __syncthreads();
+    ht_lds_sync();
     const float sc = s_mx[0];
     const float inv_sc = 1.0f / sc;
     int8_t* c_dst = reinterpret_cast<int8_t*>(dst_b);
@@ -1011,14 +1012,14 @@ __global__ void __launch_bounds__(256) dsa_patch_hot_vram_i8_kernel(
     for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_down_sync(0xFFFFFFFFu, mx, off));
     __shared__ float s_mx[8];
     if (lane == 0) s_mx[warp] = mx;
-    __syncthreads();
+    ht_lds_sync();
     if (warp == 0) {
         float m = (lane < 8) ? s_mx[lane] : 0.0f;
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_down_sync(0xFFFFFFFFu, m, off));
         if (lane == 0) s_mx[0] = fmaxf(m, 1e-8f) * (1.0f / 127.0f);
     }
-    __syncthreads();
+    ht_lds_sync();
     const float sc = s_mx[0];
     const float inv_sc = 1.0f / sc;
     int8_t* c_dst = reinterpret_cast<int8_t*>(dst_b);
