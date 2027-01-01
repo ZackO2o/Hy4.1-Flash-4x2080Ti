@@ -1006,7 +1006,7 @@ Status Hy41Tp4Runner::generate_multimodal(const std::string& prompt,
     };
 
     auto t0 = std::chrono::steady_clock::now();
-    for (int32_t s = 0; !stream_canceled && static_cast<int32_t>(generated.size()) < eff_sp.max_new_tokens; ++s) {
+    while (!stream_canceled && static_cast<int32_t>(generated.size()) < eff_sp.max_new_tokens) {
         touch_progress();
         if (eff_sp.cancel_check && eff_sp.cancel_check()) { stream_canceled = true; break; }
         // If model hits EOS while still inside <think:opensource> with remaining budget (e.g. vision_tools_thinking

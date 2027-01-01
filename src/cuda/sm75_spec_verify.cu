@@ -2945,7 +2945,11 @@ __global__ void __launch_bounds__(128) sm75_tp4_moe_gu_w4a8_m1_kernel(
 
 // 384*M-CTA Zero-Atomic Zero-Memset W4A8 __dp4a Down (templatized on NG = inter_local / 128: 3/4/6!)
 template <int NG>
+#if defined(__HIP_PLATFORM_AMD__)
+__global__ void __launch_bounds__(64, 4) sm75_tp4_moe_dn_w4a8_m1_kernel(
+#else
 __global__ void __launch_bounds__(64, 8) sm75_tp4_moe_dn_w4a8_m1_kernel(
+#endif
     const uint8_t* __restrict__ vram_slab_base,
     size_t bytes_per_shard,
     int32_t layer_slot_offset,
@@ -5690,7 +5694,13 @@ void launch_sm75_mla_decode_multiseq(
             w_knope_T_i8_H512x192, w_knope_T_sc_H512,
             q_lat_BH512_scratch + static_cast<size_t>(b0) * H_loc * 512, cb, H_loc, scale);
     }
-    if (B >= 5 && (H_loc & 3) == 0) {
+#if defined(__HIP_PLATFORM_AMD__)
+    // RDNA 3 (96 CUs + 96 MiB Infinity Cache): 8-warp/head H_loc*B grid up to B=15, 4-head shared-KV at B>=16!
+    const bool use_4h_mla = (B >= 16 && (H_loc & 3) == 0);
+#else
+    const bool use_4h_mla = (B >= 5 && (H_loc & 3) == 0);
+#endif
+    if (use_4h_mla) {
         dim3 g2(H_loc / 4, B, 1);
         mla_decode_step2_multiseq_4h_kernel<<<g2, 256, 0, stream>>>(
             q_all_BH256, q_lat_BH512_scratch, kv_pool_576, sink_param_H,

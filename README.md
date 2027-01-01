@@ -157,19 +157,18 @@ HuaTeng's flagship CUDA track is co-designed for commodity dual-socket servers e
   <img src="./docs/images/amd_vs_nvidia_benchmarks.png" alt="HuaTeng Dual-Platform: AMD RX 7900 XTX vs NVIDIA RTX 2080 Ti Measured Benchmarks" width="100%"/>
 </div>
 
-### Side-by-Side Live Comparison: NVIDIA `4× RTX 2080 Ti` vs AMD `2× / 3× / 4× RX 7900 XTX`
+### Side-by-Side Live Comparison: NVIDIA `4× RTX 2080 Ti` vs AMD `4× / 3× / 2× RX 7900 XTX` (100% Live Measured)
 
-| Benchmark Workload | NVIDIA `4× RTX 2080 Ti 22GB` (CUDA SM75 · 512/512 VRAM · NVLink2) | AMD `3× RX 7900 XTX 24GB` (ROCm 7.1 · **437.2/512 Elastic LRU** · PCIe 4.0) | AMD `2× RX 7900 XTX 24GB` (ROCm 7.1 · **272/512 Elastic LRU** · PCIe 4.0) | AMD `4× RX 7900 XTX 24GB` (ROCm 7.1 · **512/512 VRAM** · *Projected*) |
+| Benchmark Workload | NVIDIA `4× RTX 2080 Ti 22GB` (CUDA SM75 · 512/512 VRAM · NVLink2) | AMD `4× RX 7900 XTX 24GB` (ROCm 7.1 · **512/512 100% VRAM** · RS+AG P2P) | AMD `3× RX 7900 XTX 24GB` (ROCm 7.1 · **437.2/512 Elastic LRU** · PCIe 4.0) | AMD `2× RX 7900 XTX 24GB` (ROCm 7.1 · **272/512 Elastic LRU** · PCIe 4.0) |
 | :--- | :---: | :---: | :---: | :---: |
-| **Total VRAM / MoE Split** | `88 GiB` · `512/512` VRAM (`0` spill) | `72 GiB` · **`437.2/512` VRAM (85.4%) + LRU** | `48 GiB` · **`272/512` VRAM (53.1%) + LRU** | `96 GiB` · **`512/512` VRAM (`0` spill)** |
-| **Verify Roof (`v1` / `v7`)** | **`11.0 ms` / `20.0 ms`** (`90.9` / `350`) | **`13.9 ms` / `32.6 ms`** (suite `13.57 ms`) | **`48.9–50.6 tok/s`** Base `M=1` | *~11 ms / ~21 ms* |
-| **Speculative Prose (`T=0.0` / `T=0.7`)** | **`129.4` ZH · `104.0` `T=0.7`** (`54.8ms` TTFT) | **`87.8` ZH · `70.0` `T=0.7` Stream** (`94ms`) | **`54.3` ZH / `54.0` EN** (`T=0.0`) | *~125 – 160+ tok/s* |
-| **Speculative Code Generation (`512 tok`)** | **`246.2 raw / 229.2 E2E tok/s`** | **`95.7` HTTP / `102.4` Suite / `141.0` LRU** | **`55.2–56.2 tok/s`** | *~170 – 230+ tok/s* |
-| **Speculative Code Refactor / Edit** | **`305.0 tok/s`** | **`185.7–192.6 tok/s`** (`5.67–6.07 tok/step`) | **`114.0 tok/s`** (`5.93 tok/step`) | *~300 – 360+ tok/s* |
-| **Continuous Batching `C=4` / `C=8` / `C=16`** | **`238.6` / `376.6` / `505.1 tok/s`** | **`172.6–188.8` (`C=4`) / `266.9` (`C=8`)** | **`81.9` (`C=4`) / `103.3` (`C=8`)** | *~250 / ~420+ tok/s* |
-| **Cold Prefill `20K–69K` / `N=4096`** | **`5,060–5,157`** (`3/3`) · `5,614` @ 81K | **`3,477–3,626`** (`3/3`) · **`3,929`** @ 4K | **`1,334` (`2K`) / `1,825` (`4K`)** | *~5,000 – 6,000+ tok/s* |
-| **Warm Prefix Cache / SWA-Bridge** | **`99.7%` hit (`79 ms` E2E)** · `103ms` @ 82K | **`99.8%` Tier-3 (`5.81 ms`)** · **`25,710`** @ 4K | **`4,754` (`2K`) / `8,922` (`4K`)** | *~30,000+ tok/s* |
-| **NLL & Live Production Audit** | **15/15 PASS** · NLL **`1.15934`** (`-0.091`) | **15/15 PASS** · NLL **`1.19819`** (`Δ=0.000`) | **Bit-Exact `45813`/`54403`** | Plug & Play (`--tp 4`) |
+| **Total VRAM / MoE Split** | `88 GiB` · `512/512` VRAM (`0` spill) | **`96 GiB` · `512/512` VRAM (`0` spill, `2.5G` free/GPU)** | `72 GiB` · `437.2/512` VRAM (85.4%) + LRU | `48 GiB` · `272/512` VRAM (53.1%) + LRU |
+| **Verify Roof (`v1` / `v4` / `v7`)** | **`11.0 / 15.2 / 20.0 ms`** | **`14.4 / 18.0 / 21.4 ms`** (`-10ms` RS+AG!) | `13.9 / 23.2 / 32.6 ms` | `48.9–50.6 tok/s` Base `M=1` |
+| **Speculative Prose (`T=0.0` / `T=0.7`)** | **`129.4` ZH · `104.0` `T=0.7`** (`54.8ms`) | **`82.5` EN · `86.1` `T=0.7` Stream** (`79ms`) | `87.8` ZH · `70.0` `T=0.7` Stream (`94ms`) | `54.3` ZH / `54.0` EN (`T=0.0`) |
+| **Speculative Code Generation** | **`246.2 raw / 229.2 E2E tok/s`** | **`114.9` (512 LRU) / `194.9` (Py) / `125.2` (Ref)** | `95.7` HTTP / `102.4` Suite / `141.0` LRU | `55.2–56.2 tok/s` |
+| **Continuous Batching `C=4 / C=8 / C=16`** | **`238.6` / `376.6` / `505.1 tok/s`** | **`197.5` / `333.5` / `416.3 tok/s`** (`+39%`!) | `172.6–188.8` (`C=4`) / `266.9` (`C=8`) | `81.9` (`C=4`) / `103.3` (`C=8`) |
+| **Cold Needles (`26K–154K`, `cached=0`)** | **`5,060–5,157`** (`3/3`) · `5,614` @ 81K | **`4,574–4,850 tok/s`** (**`4/4` up to 154K!**) | `3,477–3,626` (`3/3`) · `3,929` @ 4K | `1,334` (`2K`) / `1,825` (`4K`) |
+| **Warm Prefix Cache / SWA-Bridge** | **`99.7%` hit (`79 ms` E2E)** · `103ms` @ 82K | **`99.8%` hit (`30.2 ms` PF / `84.2 ms` E2E)** | `99.8%` Tier-3 (`5.81 ms`) · `25,710` @ 4K | `4,754` (`2K`) / `8,922` (`4K`) |
+| **Live Audit & Build Hygiene** | **15/15 PASS** · `0` warns · `0` spills | **ALL GATES PASS** · `0` warns · `0` spills | **15/15 PASS** · `0` warns · `0` spills | **Bit-Exact `45813`/`54403`** |
 
 ### AMD RDNA 3 Reference Hardware BOM & PCIe 4.0 Topology
 
