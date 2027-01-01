@@ -6,18 +6,18 @@
   <a href="./README.ja.md">日本語</a>
 </p>
 
-<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.6.0 — 4× RTX 2080 Ti 22GB 与 4× RX 7900 XTX 24GB 双平台满血运行 Hy4.1-Flash" width="100%"/>
+<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.6.1 — 4× RTX 2080 Ti 22GB 与 4× RX 7900 XTX 24GB 双平台满血运行 Hy4.1-Flash" width="100%"/>
 
 <br/><br/>
 
-# HuaTeng (`v1.6.0`)
+# HuaTeng (`v1.6.1`)
 
 ### **4× RTX 2080 Ti 22GB + 2/3/4× RX 7900 XTX 双平台统一引擎：24K/64K 扩容 Tier-1 显存 KV · 全局 Nucleus `TVD=0` · 460.1 / 433.1 C=16 并发 · 4,963 (7900 XTX) / 5,614 (2080 Ti) Prefill · 双平台 1M 实测通关 · 0 警告 0 溢出 · 18/18 生产门禁全绿！**
 
 *100% 原创纯血 C++20 / CUDA SM75 / AMD ROCm RDNA 3 HIP 推理引擎，专为 `Tencent-Hunyuan/Hy4.1-flash-INT4` 从零打造。零 Python、零 PyTorch、零寄存器溢出、无损精度（TVD = 0）、Token 级零标签泄漏。*
 
 <p>
-  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.6.0"><img src="https://img.shields.io/badge/正式发行-v1.6.0-00e5ff?style=for-the-badge" alt="Release v1.6.0"/></a>
+  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti-PK-4x7900XTX/releases/tag/v1.6.1"><img src="https://img.shields.io/badge/正式发行-v1.6.1-00e5ff?style=for-the-badge" alt="Release v1.6.1"/></a>
   <img src="https://img.shields.io/badge/NVIDIA_CUDA-4x_RTX_2080_Ti_SM75-10d994?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA SM75"/>
   <a href="#amd-radeon-rx-7900-xtxrdna-3-gfx1100双三四卡专版"><img src="https://img.shields.io/badge/AMD_ROCm_7.1-2%2F3%2F4x_RX_7900_XTX_gfx1100-ff3b5c?style=for-the-badge&logo=amd&logoColor=white" alt="AMD ROCm RDNA 3"/></a>
   <img src="https://img.shields.io/badge/内核审计-0_Spills_|_0_警告-3898ff?style=for-the-badge" alt="0 Spills"/>
@@ -230,8 +230,8 @@ hf download tencent/Hy4.1-flash-INT4 --local_dir /data/models/Hy4.1-flash-INT4
 
 ### 2. 一键编译（0 警告 · 0 溢出）
 ```bash
-git clone https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti.git
-cd Hy4.1-Flash-4x2080Ti
+git clone https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti-PK-4x7900XTX.git
+cd Hy4.1-Flash-4x2080Ti-PK-4x7900XTX
 
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j$(nproc)
@@ -261,7 +261,7 @@ HUATENG_UNCENSOR_PATH=/data/adapters/hy41_uncensor_r2_magnus.safetensors \
 
 ### 5. 健康检查与 API 调用
 ```bash
-# 1. 健康检查（返回 version: "1.6.0"、缓存命中与看门狗全量遥测）
+# 1. 健康检查（返回 version: "1.6.1"、缓存命中与看门狗全量遥测）
 curl -s http://127.0.0.1:8080/health | jq .
 
 # 2. 查看模型列表（仅开放单一默认无审查模型 Hy4.1-flash-INT4）

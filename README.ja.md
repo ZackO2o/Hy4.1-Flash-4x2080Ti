@@ -6,18 +6,18 @@
   <a href="./README.ja.md"><b>日本語</b></a>
 </p>
 
-<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.6.0 — 4× RTX 2080 Ti 22GB ＋ 4× RX 7900 XTX 24GB による Hy4.1-Flash 推論エンジン" width="100%"/>
+<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.6.1 — 4× RTX 2080 Ti 22GB ＋ 4× RX 7900 XTX 24GB による Hy4.1-Flash 推論エンジン" width="100%"/>
 
 <br/><br/>
 
-# HuaTeng (`v1.6.0`)
+# HuaTeng (`v1.6.1`)
 
 ### **4× RTX 2080 Ti 22GB ＋ 2/3/4× RX 7900 XTX 統一エンジン：24K/64K Tier-1 VRAM 拡張 · Global Nucleus `TVD=0` · 460.1 / 433.1 C=16 · 4,963 (7900 XTX) / 5,614 (2080 Ti) Prefill · 両環境 1M 実測合格 · 0 警告 0 スピル · 18/18 品質ゲート完全合格！**
 
 *`Tencent-Hunyuan/Hy4.1-flash-INT4` 専用にゼロから完全独自設計されたネイティブ C++20 / CUDA SM75 / AMD ROCm RDNA 3 HIP 推論エンジン。Python 不要・PyTorch 不要・レジスタスピル 0・数学的ロスレス（TVD = 0）。*
 
 <p>
-  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.6.0"><img src="https://img.shields.io/badge/リリース-v1.6.0-00e5ff?style=for-the-badge" alt="Release v1.6.0"/></a>
+  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti-PK-4x7900XTX/releases/tag/v1.6.1"><img src="https://img.shields.io/badge/リリース-v1.6.1-00e5ff?style=for-the-badge" alt="Release v1.6.1"/></a>
   <img src="https://img.shields.io/badge/NVIDIA_CUDA-4x_RTX_2080_Ti_SM75-10d994?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA SM75"/>
   <a href="#amd-radeon-rx-7900-xtx-rdna-3-gfx1100-エディション"><img src="https://img.shields.io/badge/AMD_ROCm_7.1-2%2F3%2F4x_RX_7900_XTX_gfx1100-ff3b5c?style=for-the-badge&logo=amd&logoColor=white" alt="AMD ROCm RDNA 3"/></a>
   <img src="https://img.shields.io/badge/カーネル監査-0_Spills_|_0_警告-3898ff?style=for-the-badge" alt="0 Spills"/>
@@ -157,8 +157,8 @@
 hf download tencent/Hy4.1-flash-INT4 --local-dir /data/models/Hy4.1-flash-INT4
 
 # 1. クローン＆ネイティブビルド（0 警告・0 スピル）
-git clone https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti.git
-cd Hy4.1-Flash-4x2080Ti
+git clone https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti-PK-4x7900XTX.git
+cd Hy4.1-Flash-4x2080Ti-PK-4x7900XTX
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j$(nproc)
 
@@ -167,7 +167,7 @@ sudo ./scripts/hw_tune.sh
 HUATENG_UNCENSOR_PATH=/data/adapters/hy41_uncensor_r2_magnus.safetensors \
   ./scripts/start_huateng.sh /data/models/Hy4.1-flash-INT4 8080 1048576
 
-# 3. 稼働確認 (version: "1.6.0")
+# 3. 稼働確認 (version: "1.6.1")
 curl -s http://127.0.0.1:8080/health | jq .
 ```
 

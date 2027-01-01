@@ -6,18 +6,18 @@
   <a href="./README.ja.md">日本語</a>
 </p>
 
-<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.6.0 — Hy4.1-Flash on 4x RTX 2080 Ti 22GB & 4x RX 7900 XTX 24GB" width="100%"/>
+<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.6.1 — Hy4.1-Flash on 4x RTX 2080 Ti 22GB & 4x RX 7900 XTX 24GB" width="100%"/>
 
 <br/><br/>
 
-# HuaTeng (`v1.6.0`)
+# HuaTeng (`v1.6.1`)
 
 ### **63.5B MoE + 118 GiB DDR4 Engram · 1M Context · 24K/64K Expanded Tier-1 VRAM · Global Nucleus `TVD=0` · 460.1 / 433.1 C=16 Burst · 4,963 tok/s 7900 XTX & 5,614 tok/s 2080 Ti Prefill · 0 Warns / 0 Spills · 18/18 Dual-Server Production Gates**
 
 *100% Clean-Room Native C++20, CUDA SM75 & AMD ROCm RDNA 3 HIP Inference Engine for `Tencent-Hunyuan/Hy4.1-flash-INT4`. Zero Python. Zero PyTorch. Zero Register Spills.*
 
 <p>
-  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti/releases/tag/v1.6.0"><img src="https://img.shields.io/badge/Release-v1.6.0-00e5ff?style=for-the-badge" alt="Release v1.6.0"/></a>
+  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti-PK-4x7900XTX/releases/tag/v1.6.1"><img src="https://img.shields.io/badge/Release-v1.6.1-00e5ff?style=for-the-badge" alt="Release v1.6.1"/></a>
   <img src="https://img.shields.io/badge/NVIDIA_CUDA-4x_RTX_2080_Ti_SM75-10d994?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA SM75"/>
   <a href="#amd-radeon-rx-7900-xtx-rdna-3-gfx1100-edition"><img src="https://img.shields.io/badge/AMD_ROCm_7.1-2%2F3%2F4x_RX_7900_XTX_gfx1100-ff3b5c?style=for-the-badge&logo=amd&logoColor=white" alt="AMD ROCm RDNA 3"/></a>
   <img src="https://img.shields.io/badge/Kernel_Audit-0_Spills_|_0_Warns-3898ff?style=for-the-badge" alt="0 Spills"/>
@@ -228,8 +228,8 @@ modelscope download --model Tencent-Hunyuan/Hy4.1-flash-INT4 --local_dir /data/m
 
 ### 2. Build (Zero Warnings · Zero Register Spills)
 ```bash
-git clone https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti.git
-cd Hy4.1-Flash-4x2080Ti
+git clone https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti-PK-4x7900XTX.git
+cd Hy4.1-Flash-4x2080Ti-PK-4x7900XTX
 
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j$(nproc)
@@ -259,7 +259,7 @@ In production (`--serve`), HuaTeng exposes **one single default uncensored model
 
 ### 5. Verify Health & Query APIs
 ```bash
-# 1. Health check (returns version "1.6.0", cache/watchdog telemetry & capabilities)
+# 1. Health check (returns version "1.6.1", cache/watchdog telemetry & capabilities)
 curl -s http://127.0.0.1:8080/health | jq .
 
 # 2. List exposed model (single default uncensored model: Hy4.1-flash-INT4)

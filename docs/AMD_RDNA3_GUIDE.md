@@ -95,8 +95,8 @@ Rather than guessing, we microbenchmarked the EPYC 7K62 + RX 7900 XTX hardware d
 
 ### Step 1: Build with ROCm 7.1 (`gfx1100`)
 ```bash
-git clone https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti.git
-cd Hy4.1-Flash-4x2080Ti
+git clone https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti-PK-4x7900XTX.git
+cd Hy4.1-Flash-4x2080Ti-PK-4x7900XTX
 
 cmake -S . -B build_hip -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
