@@ -641,6 +641,8 @@ int main(int argc, char** argv) {
                 }
                 // Keep rendered tools in prompt even when tool_choice=="none" to preserve 100% Prefix Cache hits
                 // across multi-turn agent summaries, while strictly disabling tool execution & suppressing DSML!
+                size_t tools_ks = 0, tools_ke = 0;
+                const bool has_tools_field = jidx.find("tools", tools_ks, tools_ke);
                 parse_tools_array(req_body, tool_defs, &jidx);
                 if (tool_choice == "none") {
                     bool has_prior_tool_msg = false;
@@ -662,8 +664,8 @@ int main(int argc, char** argv) {
 
                 // Honor OpenAI response_format (json_object / json_schema) & forced/disabled tool_choice via leading system constraint.
                 std::string extra_sys;
-                if (tool_choice == "none") {
-                    extra_sys += "Tool calling is disabled for this turn (tool_choice=\"none\"). Do NOT call any function, do NOT say you will call a tool, and do NOT output tool-call JSON or markup. Answer the user directly in plain text.";
+                if (tool_choice == "none" || (has_tools_field && tool_defs.empty())) {
+                    extra_sys += "Tool calling is disabled or no tools are available in this session. Do NOT call any function, do NOT promise to run commands or tools, and do NOT output tool-call JSON or markup. Answer the user directly in plain text.";
                 } else if (!forced_tool_name.empty() && pr.has_tools) {
                     extra_sys += "You MUST call the function \"" + forced_tool_name + "\" in your response.";
                 } else if (tool_choice == "required" && pr.has_tools) {
@@ -1146,9 +1148,27 @@ int main(int argc, char** argv) {
                     std::string fallback = strip_hy41_tool_blocks(tool_span_buf, true);
                     if (!fallback.empty()) (void)flush_delta(fallback, false);
                 }
-                if (!pr.has_tools && !has_parsed_calls && !hit_stop_seq && !emitted_any_content &&
-                    !content_str.empty() && strip_hy41_tool_blocks(content_str, true).empty()) {
-                    (void)flush_delta("I cannot execute tool calls in this session because no tools are available.", false);
+                if (!pr.has_tools && !has_parsed_calls && !hit_stop_seq && !content_str.empty()) {
+                    const std::string stripped_ct = strip_hy41_tool_blocks(content_str, true);
+                    const bool actually_stripped = (stripped_ct.size() != content_str.size());
+                    if (actually_stripped) {
+                        auto has_refusal = [](const std::string& s) {
+                            std::string lo;
+                            lo.reserve(s.size());
+                            for (unsigned char c : s) lo.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : static_cast<char>(c));
+                            return lo.find("cannot") != std::string::npos || lo.find("can't") != std::string::npos ||
+                                   lo.find("don't have") != std::string::npos || lo.find("no tools") != std::string::npos ||
+                                   lo.find("unable") != std::string::npos || lo.find("not available") != std::string::npos ||
+                                   s.find("\xE6\x97\xA0\xE6\xB3\x95") != std::string::npos ||
+                                   s.find("\xE4\xB8\x8D\xE8\x83\xBD") != std::string::npos ||
+                                   s.find("\xE6\xB2\xA1\xE6\x9C\x89") != std::string::npos;
+                        };
+                        if (!emitted_any_content && stripped_ct.empty()) {
+                            (void)flush_delta("I cannot execute tool calls or run external commands in this session because no tools are available.", false);
+                        } else if (stripped_ct.size() < 160 && !has_refusal(stripped_ct)) {
+                            (void)flush_delta("\n\nI cannot execute tool calls or run external commands in this session because no tools are available.", false);
+                        }
+                    }
                 }
                 if (has_parsed_calls) {
                     std::ostringstream tc_chunk;

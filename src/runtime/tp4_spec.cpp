@@ -2254,7 +2254,8 @@ void Hy41Tp4Runner::OnlineDflyGate::observe_single(double step_ms) {
 
 
 bool Hy41Tp4Runner::detect_repetition_loop(const std::vector<int32_t>& gen, bool in_thinking,
-                                           size_t phase_start, const BpeTokenizer* tok_opt) {
+                                           size_t phase_start, const BpeTokenizer* tok_opt,
+                                           int32_t* next_soft_n) {
     if (phase_start >= gen.size()) return false;
     const int32_t* base = gen.data() + phase_start;
     const int32_t n = static_cast<int32_t>(gen.size() - phase_start);
@@ -2354,97 +2355,128 @@ bool Hy41Tp4Runner::detect_repetition_loop(const std::vector<int32_t>& gen, bool
     const int32_t kHits = in_thinking ? 7 : 10;
     if (n >= kG * (kHits + 2) && check_ngram_window(kG, kWin, kHits)) return true;
 
-    // 3. Complementary Thinking Soft-Loop Guard (paraphrased doubt & repeated coordinate-planning spirals):
-    //    Checked every 32 tokens once thinking >= 640 tok:
-    //    (a) Word-trigram unique-ratio guard (skips numeric-heavy math derivations where >=22% words have digits).
-    //    (b) Exact multi-word phrase repeat guard (catches repeated planning sentences like
-    //        "Need draw beak/pouch maybe after wing?..." even with coordinates, while immune to Collatz chains).
-    if (in_thinking && tok_opt && n >= 640 && (n & 31) == 0) {
-        const int32_t w_beg = std::max<int32_t>(0, n - 480);
+    // 3. Monotonic Soft-Loop & Phrase-Repeat Guard (NEVER skipped by speculative +1..+7 jumps!):
+    //    - In thinking (n >= 256): catches paraphrased doubt, coordinate spirals, & 5-gram repeats (rep5 >= 4)
+    //      across both English and Chinese (min_alpha >= 2) while exempting numeric-heavy math derivations.
+    //    - In content prose (n >= 320): catches runaway prose phrase loops (e.g. tb2048 rep5=76) while
+    //      explicitly exempting structured SVG/XML/JSON/code markup!
+    const int32_t soft_min_n = in_thinking ? 256 : 320;
+    bool run_soft = false;
+    if (tok_opt && n >= soft_min_n) {
+        if (next_soft_n != nullptr) {
+            if (n >= *next_soft_n) {
+                run_soft = true;
+                *next_soft_n = n + 24;
+            }
+        } else if ((n & 15) <= 4) {
+            run_soft = true;
+        }
+    }
+    if (run_soft) {
+        const int32_t w_beg = std::max<int32_t>(0, n - 640);
         std::vector<int32_t> slice(base + w_beg, base + n);
         const std::string tail_txt = tok_opt->decode(slice);
-        struct WordRef { const char* p; size_t len; bool has_alpha; };
-        std::vector<WordRef> words;
-        words.reserve(400);
-        size_t digit_words = 0;
-        const char* s = tail_txt.data();
-        const size_t slen = tail_txt.size();
-        size_t i = 0;
-        while (i < slen) {
-            while (i < slen && static_cast<unsigned char>(s[i]) <= ' ') ++i;
-            size_t j = i;
-            bool has_digit = false, has_alpha = false;
-            while (j < slen && static_cast<unsigned char>(s[j]) > ' ') {
-                const unsigned char ch = static_cast<unsigned char>(s[j]);
-                if (ch >= '0' && ch <= '9') has_digit = true;
-                else if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch >= 0x80u) has_alpha = true;
-                ++j;
-            }
-            if (j > i) {
-                words.push_back({s + i, j - i, has_alpha});
-                if (has_digit) ++digit_words;
-            }
-            i = j;
+        bool skip_structured_content = false;
+        if (!in_thinking) {
+            int struct_hits = 0;
+            if (tail_txt.find("<svg") != std::string::npos || tail_txt.find("/>") != std::string::npos) struct_hits += 2;
+            if (tail_txt.find("</") != std::string::npos || tail_txt.find("=\"") != std::string::npos) ++struct_hits;
+            if (tail_txt.find("\":") != std::string::npos || tail_txt.find("```") != std::string::npos) ++struct_hits;
+            if (tail_txt.find("def ") != std::string::npos || tail_txt.find("function ") != std::string::npos ||
+                tail_txt.find("class ") != std::string::npos || tail_txt.find("return ") != std::string::npos) ++struct_hits;
+            skip_structured_content = (struct_hits >= 2);
         }
-        auto hash_words = [&](size_t wi, int k_words, int& out_alpha, size_t& out_bytes) -> uint64_t {
-            uint64_t h = 0xCBF29CE484222325ULL;
-            out_alpha = 0;
-            out_bytes = 0;
-            for (int k = 0; k < k_words; ++k) {
-                const auto& w = words[wi + static_cast<size_t>(k)];
-                if (w.has_alpha) ++out_alpha;
-                out_bytes += w.len;
-                for (size_t c = 0; c < w.len; ++c) {
-                    uint8_t ch = static_cast<uint8_t>(w.p[c]);
-                    if (ch >= 'A' && ch <= 'Z') ch = static_cast<uint8_t>(ch + 32);
-                    h ^= ch;
+        if (!skip_structured_content) {
+            struct WordRef { const char* p; size_t len; bool has_alpha; };
+            std::vector<WordRef> words;
+            words.reserve(512);
+            size_t digit_words = 0;
+            const char* s = tail_txt.data();
+            const size_t slen = tail_txt.size();
+            size_t i = 0;
+            while (i < slen) {
+                while (i < slen && static_cast<unsigned char>(s[i]) <= ' ') ++i;
+                size_t j = i;
+                bool has_digit = false, has_alpha = false;
+                while (j < slen && static_cast<unsigned char>(s[j]) > ' ') {
+                    const unsigned char ch = static_cast<unsigned char>(s[j]);
+                    if (ch >= '0' && ch <= '9') has_digit = true;
+                    else if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch >= 0x80u) has_alpha = true;
+                    ++j;
+                }
+                if (j > i) {
+                    words.push_back({s + i, j - i, has_alpha});
+                    if (has_digit) ++digit_words;
+                }
+                i = j;
+            }
+            auto hash_words = [&](size_t wi, int k_words, int& out_alpha, size_t& out_bytes) -> uint64_t {
+                uint64_t h = 0xCBF29CE484222325ULL;
+                out_alpha = 0;
+                out_bytes = 0;
+                for (int k = 0; k < k_words; ++k) {
+                    const auto& w = words[wi + static_cast<size_t>(k)];
+                    if (w.has_alpha) ++out_alpha;
+                    out_bytes += w.len;
+                    for (size_t c = 0; c < w.len; ++c) {
+                        uint8_t ch = static_cast<uint8_t>(w.p[c]);
+                        if (ch >= 'A' && ch <= 'Z') ch = static_cast<uint8_t>(ch + 32);
+                        h ^= ch;
+                        h *= 0x100000001B3ULL;
+                    }
+                    h ^= 0xFFu;
                     h *= 0x100000001B3ULL;
                 }
-                h ^= 0xFFu;
-                h *= 0x100000001B3ULL;
+                return (h == 0) ? 1ULL : h;
+            };
+            if (in_thinking && words.size() >= 240 && digit_words * 100u < words.size() * 22u) {
+                constexpr uint32_t kWMask = 1023u;
+                uint64_t wkeys[1024];
+                uint8_t  wused[1024];
+                std::memset(wused, 0, sizeof(wused));
+                const size_t tot_tri = words.size() - 2;
+                size_t unique_tri = 0;
+                for (size_t wi = 0; wi < tot_tri; ++wi) {
+                    int dummy_a = 0; size_t dummy_b = 0;
+                    const uint64_t h = hash_words(wi, 3, dummy_a, dummy_b);
+                    uint32_t slot = static_cast<uint32_t>(h ^ (h >> 32)) & kWMask;
+                    while (wused[slot] && wkeys[slot] != h) slot = (slot + 1u) & kWMask;
+                    if (!wused[slot]) {
+                        wused[slot] = 1;
+                        wkeys[slot] = h;
+                        ++unique_tri;
+                    }
+                }
+                const size_t repeated_tri = tot_tri - unique_tri;
+                if (repeated_tri * 100u >= tot_tri * 62u) return true;
             }
-            return (h == 0) ? 1ULL : h;
-        };
-        if (words.size() >= 280 && digit_words * 100u < words.size() * 22u) {
-            constexpr uint32_t kWMask = 1023u;
-            uint64_t wkeys[1024];
-            uint8_t  wused[1024];
-            std::memset(wused, 0, sizeof(wused));
-            const size_t tot_tri = words.size() - 2;
-            size_t unique_tri = 0;
-            for (size_t wi = 0; wi < tot_tri; ++wi) {
-                int dummy_a = 0; size_t dummy_b = 0;
-                const uint64_t h = hash_words(wi, 3, dummy_a, dummy_b);
-                uint32_t slot = static_cast<uint32_t>(h ^ (h >> 32)) & kWMask;
-                while (wused[slot] && wkeys[slot] != h) slot = (slot + 1u) & kWMask;
-                if (!wused[slot]) {
-                    wused[slot] = 1;
-                    wkeys[slot] = h;
-                    ++unique_tri;
+            auto check_phrase_repeat = [&](int k_words, int min_alpha, size_t min_bytes, int min_occ) -> bool {
+                if (words.size() < static_cast<size_t>(k_words * min_occ)) return false;
+                std::vector<uint64_t> hs;
+                hs.reserve(words.size());
+                for (size_t wi = 0; wi + static_cast<size_t>(k_words) <= words.size(); ++wi) {
+                    int na = 0; size_t nb = 0;
+                    const uint64_t h = hash_words(wi, k_words, na, nb);
+                    if (na >= min_alpha && nb >= min_bytes) hs.push_back(h);
+                }
+                if (static_cast<int>(hs.size()) < min_occ) return false;
+                std::sort(hs.begin(), hs.end());
+                int run = 1;
+                for (size_t k = 1; k < hs.size(); ++k) {
+                    run = (hs[k] == hs[k - 1]) ? (run + 1) : 1;
+                    if (run >= min_occ) return true;
+                }
+                return false;
+            };
+            const bool numeric_math = (!words.empty() && digit_words * 100u >= words.size() * 22u);
+            if (!numeric_math) {
+                if (in_thinking) {
+                    if (check_phrase_repeat(8, 2, 16, 4) || check_phrase_repeat(5, 2, 12, 6) || check_phrase_repeat(3, 2, 9, 10)) return true;
+                } else {
+                    if (check_phrase_repeat(8, 3, 24, 5) || check_phrase_repeat(5, 3, 18, 8)) return true;
                 }
             }
-            const size_t repeated_tri = tot_tri - unique_tri;
-            if (repeated_tri * 100u >= tot_tri * 65u) return true;
         }
-        auto check_phrase_repeat = [&](int k_words, int min_alpha, size_t min_bytes, int min_occ) -> bool {
-            if (words.size() < static_cast<size_t>(k_words * min_occ)) return false;
-            std::vector<uint64_t> hs;
-            hs.reserve(words.size());
-            for (size_t wi = 0; wi + static_cast<size_t>(k_words) <= words.size(); ++wi) {
-                int na = 0; size_t nb = 0;
-                const uint64_t h = hash_words(wi, k_words, na, nb);
-                if (na >= min_alpha && nb >= min_bytes) hs.push_back(h);
-            }
-            if (static_cast<int>(hs.size()) < min_occ) return false;
-            std::sort(hs.begin(), hs.end());
-            int run = 1;
-            for (size_t k = 1; k < hs.size(); ++k) {
-                run = (hs[k] == hs[k - 1]) ? (run + 1) : 1;
-                if (run >= min_occ) return true;
-            }
-            return false;
-        };
-        if (check_phrase_repeat(8, 4, 24, 4) || check_phrase_repeat(5, 4, 16, 6) || check_phrase_repeat(3, 3, 10, 10)) return true;
     }
     // 4. Long-output content degeneration guard (strictly gated at n >= 900):
     //    Catches runaway natural-language/planning loops while exempting varying-coordinate SVG/XML/code templates.
@@ -3199,6 +3231,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
         int32_t req_m1_steps = 0;
         double  req_m1_ms = 0.0;
         size_t next_bloom_probe_gen = 64;
+        int32_t next_soft_loop_n = 256;
         double draft_ms_sum = 0.0, verify_ms_sum = 0.0;
 
         while (!stream_canceled && static_cast<int32_t>(generated.size()) < eff_sp.max_new_tokens) {
@@ -3232,6 +3265,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                     in_thinking = false;
                     eff_sp.enable_thinking = false;
                     phase_tok_start = generated.size();
+                    next_soft_loop_n = 320;
                     if (hot_vram_active_ && hot_kv_i8_active_ && hot_eviction_bloom_.evicted_count() > 0) {
                         (void)apply_eviction_bloom_hot_patch(generated);
                     }
@@ -3246,7 +3280,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
             }
 
             // Thinking Budget & Loop Guard (sentence-boundary soft close + UTF-8 multi-byte boundary safety!)
-            const bool loop_now = eff_sp.loop_guard && detect_repetition_loop(generated, in_thinking, phase_tok_start, &tokenizer_);
+            const bool loop_now = eff_sp.loop_guard && detect_repetition_loop(generated, in_thinking, phase_tok_start, &tokenizer_, &next_soft_loop_n);
             auto ends_mid_utf8 = [&](int32_t tid) -> bool {
                 std::string piece = tokenizer_.decode({tid});
                 if (piece.empty()) return false;
@@ -3255,7 +3289,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                 while (back < len && back < 4 && (static_cast<uint8_t>(piece[len - 1 - back]) & 0xC0u) == 0x80u) ++back;
                 if (back >= len) return true;
                 uint8_t lead = static_cast<uint8_t>(piece[len - 1 - back]);
-                size_t expected = (lead < 0x80u) ? 1u : ((lead & 0xE0u) == 0xC0u ? 2u : ((lead & 0xF0u) == 0xE0u ? 3u : 4u));
+                size_t expected = (lead < 0x80u) ? 1u : ((lead & 0xE0u) == 0xC0u ? 2u : ((lead & 0xF0u) == 0xC0u ? 3u : 4u));
                 return (back + 1u) < expected;
             };
             const bool utf8_safe_now = (static_cast<int32_t>(generated.size()) + 4 >= eff_sp.max_new_tokens) || !ends_mid_utf8(next_tok);
@@ -3266,27 +3300,42 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                     thinking_loop_broken_flag = true;
                     loop_breaks_telemetry_.fetch_add(1, std::memory_order_relaxed);
                 }
-                std::vector<int32_t> inject = think_end_toks_;
+                const int32_t rem_fc = eff_sp.max_new_tokens - static_cast<int32_t>(generated.size());
+                bool mig_fc = false;
+                Status cap_fc = ensure_decode_kv_capacity(16, rem_fc, mig_fc);
+                if (!cap_fc) return cap_fc;
+                if (mig_fc) {
+                    handoff_to_uva = true;
+                    break;
+                }
+                // Feed a crisp wrap-up transition cue + '</think:opensource>' into KV so mid-calculation cutoffs
+                // immediately emit the final answer instead of resuming CoT inside visible content (0 CoT leak!),
+                // while emitting ONLY '</think:opensource>' to keep reasoning_content 100% pure model text.
+                const std::vector<int32_t>& kv_inject =
+                    (!think_close_cue_toks_.empty() && think_close_cue_toks_.size() <= 14)
+                        ? think_close_cue_toks_ : think_end_toks_;
                 std::vector<int32_t> block_inj;
+                block_inj.reserve(1 + kv_inject.size());
                 block_inj.push_back(next_tok);
-                for (int32_t t : inject) block_inj.push_back(t);
+                for (int32_t t : kv_inject) block_inj.push_back(t);
                 std::vector<int32_t> inj_out;
                 eff_sp.enable_thinking = false;
                 verify_block_tp4(block_inj, pos, spec_temp, eff_sp.seed, inj_out,
                                  &eff_sp, &generated);
-                for (int32_t t : inject) {
+                for (int32_t t : kv_inject) history.push_back(t);
+                for (int32_t t : think_end_toks_) {
                     if (static_cast<int32_t>(generated.size()) >= eff_sp.max_new_tokens) break;
                     generated.push_back(t);
-                    history.push_back(t);
                     if (!emit_tok(t)) break;
                 }
                 if (stream_canceled) break;
-                spec_mem_.append_accepted(inject);
-                commit_verified_hidden(static_cast<int32_t>(inject.size()), false);
+                spec_mem_.append_accepted(think_end_toks_);
+                commit_verified_hidden(static_cast<int32_t>(kv_inject.size()), false);
                 pos += static_cast<int32_t>(block_inj.size());
                 next_tok = inj_out.back();
                 in_thinking = false;
                 phase_tok_start = generated.size();
+                next_soft_loop_n = 320;
                 continue;
             } else if (!in_thinking && loop_now) {
                 hit_loop_flag = true;
@@ -3764,17 +3813,22 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                     thinking_loop_broken_flag = true;
                     loop_breaks_telemetry_.fetch_add(1, std::memory_order_relaxed);
                 }
-                for (size_t k = 0; k < think_end_toks_.size() && static_cast<int32_t>(generated.size()) < eff_sp.max_new_tokens; ++k) {
+                const std::vector<int32_t>& kv_inject =
+                    (!fsm && !think_close_cue_toks_.empty() && think_close_cue_toks_.size() <= 14)
+                        ? think_close_cue_toks_ : think_end_toks_;
+                for (size_t k = 0; k < kv_inject.size() && static_cast<int32_t>(generated.size()) < eff_sp.max_new_tokens; ++k) {
                     bool dummy_mig = false;
                     const int32_t rem = eff_sp.max_new_tokens - static_cast<int32_t>(generated.size());
                     Status cap_st = ensure_decode_kv_capacity(2, rem, dummy_mig);
                     if (!cap_st) return cap_st;
                     (void)advance_ar_token(next_tok, !use_top64_mode);
-                    const int32_t it = think_end_toks_[k];
-                    generated.push_back(it);
+                    const int32_t it = kv_inject[k];
                     history.push_back(it);
-                    if (fsm) fsm->advance(vocab_fsm_idx_.token_bytes(it));
-                    if (!emit_tok(it)) break;
+                    if (k + 1 == kv_inject.size()) {
+                        generated.push_back(it);
+                        if (fsm) fsm->advance(vocab_fsm_idx_.token_bytes(it));
+                        if (!emit_tok(it)) break;
+                    }
                     next_tok = it;
                 }
                 in_thinking = false;

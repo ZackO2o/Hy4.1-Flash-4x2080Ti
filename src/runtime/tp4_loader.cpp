@@ -1936,6 +1936,9 @@ Status Hy41Tp4Runner::load_model(const std::string& model_dir,
 
     think_end_toks_.clear();
     think_end_toks_.push_back(120030); // Exact Hy4.1 special token ID for '</think:opensource>'
+    think_close_cue_toks_ = tokenizer_.encode("\nFinal answer:\n", false);
+    if (think_close_cue_toks_.size() > 5) think_close_cue_toks_.resize(5);
+    think_close_cue_toks_.push_back(120030);
     if (expert_cache_enabled_) {
         exp_elastic_host_slot_.assign(static_cast<size_t>(num_moe_layers) * static_cast<size_t>(cfg_.n_routed_experts), -1);
         acquire_elastic_expert_slab();

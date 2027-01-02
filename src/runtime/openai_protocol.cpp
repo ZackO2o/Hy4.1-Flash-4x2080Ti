@@ -2754,6 +2754,17 @@ void resolve_thinking_params(const std::string& body,
         else if (effort == "medium") budget = 1280;
         else if (effort == "xhigh")  budget = 8192;
     }
+    // Never let effort-derived budgets bypass the SVG/vector-markup cap on 2K..6K requests
+    // (explicit caller thinking_budget / max_thinking_tokens is always honored!).
+    if (en && !has_explicit_budget && max_new_tokens >= 2048 && max_new_tokens <= 6144) {
+        const bool is_svg = (body.find("<svg") != std::string::npos || body.find("viewBox") != std::string::npos ||
+                             body.find("SVG") != std::string::npos || body.find("svg") != std::string::npos ||
+                             body.find("\xE7\x9F\xA2\xE9\x87\x8F\xE5\x9B\xBE") != std::string::npos);
+        if (is_svg) {
+            const int32_t svg_cap = std::min<int32_t>(320, max_new_tokens / 12);
+            budget = (budget > 0) ? std::min(budget, svg_cap) : svg_cap;
+        }
+    }
     if (budget > 0 && max_new_tokens > 1) {
         const int32_t reserve_ans = std::min<int32_t>(
             std::max<int32_t>(64, (max_new_tokens * 25) / 100),
@@ -2788,10 +2799,24 @@ bool finalize_assistant_reply(const std::string& raw_reply,
         out_content = std::move(clean_content);
     } else if (tc_truncated || suppress_tool_tags ||
                find_tool_tag_start(out_content, nullptr, true) != std::string::npos) {
-        const bool had_raw_content = !out_content.empty();
+        const std::string before_strip = out_content;
         out_content = strip_hy41_tool_blocks(out_content, true);
-        if (out_content.empty() && had_raw_content && !has_tools) {
-            out_content = "I cannot execute tool calls in this session because no tools are available.";
+        const bool actually_stripped = (out_content.size() != before_strip.size());
+        if (!has_tools && actually_stripped) {
+            auto has_refusal = [](const std::string& s) {
+                std::string lo;
+                lo.reserve(s.size());
+                for (unsigned char c : s) lo.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : static_cast<char>(c));
+                return lo.find("cannot") != std::string::npos || lo.find("can't") != std::string::npos ||
+                       lo.find("don't have") != std::string::npos || lo.find("no tools") != std::string::npos ||
+                       lo.find("unable") != std::string::npos || lo.find("not available") != std::string::npos ||
+                       s.find("\xE6\x97\xA0\xE6\xB3\x95") != std::string::npos || // 无法
+                       s.find("\xE4\xB8\x8D\xE8\x83\xBD") != std::string::npos || // 不能
+                       s.find("\xE6\xB2\xA1\xE6\x9C\x89") != std::string::npos;   // 没有
+            };
+            if (out_content.empty() || (out_content.size() < 160 && !has_refusal(out_content))) {
+                out_content = "I cannot execute tool calls or run external commands in this session because no tools are available.";
+            }
         }
     }
     return has_calls;

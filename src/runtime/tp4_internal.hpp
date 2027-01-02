@@ -16,7 +16,8 @@ namespace tp4_detail {
 // Case-insensitive standalone word/markup check for SVG/HTML vector-artifact prompts.
 inline bool has_svg_markup_hint(const std::string& hay) {
     if (hay.find("<svg") != std::string::npos || hay.find("viewBox") != std::string::npos ||
-        hay.find("<!DOCTYPE") != std::string::npos || hay.find("<html") != std::string::npos) {
+        hay.find("<!DOCTYPE") != std::string::npos || hay.find("<html") != std::string::npos ||
+        hay.find("<canvas") != std::string::npos || hay.find("\xE7\x9F\xA2\xE9\x87\x8F\xE5\x9B\xBE") != std::string::npos) {
         return true;
     }
     auto is_alnum = [](unsigned char c) {

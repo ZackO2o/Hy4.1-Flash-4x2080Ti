@@ -535,12 +535,9 @@ __global__ void __launch_bounds__(256) pcie_allreduce_fp32_kernel(
     __syncthreads();
 
     for (int i = tid; i < n_elems; i += 256) {
-        float acc = d_buf[i];
+        float acc = 0.0f;
         for (int p = 0; p < num_gpus; ++p) {
-            if (p != rank) {
-                const float* p_slot = reinterpret_cast<const float*>(ch->pcie_slots[p][slot]);
-                acc += p_slot[i];
-            }
+            acc += (p == rank) ? d_buf[i] : reinterpret_cast<const float*>(ch->pcie_slots[p][slot])[i];
         }
         d_buf[i] = acc;
     }
@@ -578,8 +575,12 @@ __global__ void __launch_bounds__(256) pcie_p2p_allreduce_fp32_kernel(
     __syncthreads();
     const float* in_base = reinterpret_cast<const float*>(my_inbox) + ep_off_f;
     for (int i = tid; i < n_elems; i += 256) {
-        float acc = d_buf[i];
-        for (int p = 0; p < num_peers; ++p) acc += in_base[static_cast<size_t>(p) * slot_stride_f + i];
+        float acc = 0.0f;
+        for (int r_id = 0; r_id < num_gpus; ++r_id) {
+            acc += (r_id == rank)
+                ? d_buf[i]
+                : in_base[static_cast<size_t>((r_id < rank) ? r_id : (r_id - 1)) * slot_stride_f + i];
+        }
         d_buf[i] = acc;
     }
 }
@@ -662,7 +663,7 @@ __global__ void __launch_bounds__(512) pcie_p2p_allreduce_fp16_kernel(
     }
     __syncthreads();
 
-    // 3. Read peer payloads from OUR OWN local VRAM (960 GB/s) + M-Way Row-Parallel Fused RMSNorm+iHC!
+    // 3. Bit-Identical Canonical Rank-Order Reduction (r=0..N-1 from identical FP16 operands -> 0 MoE Router skew!)
     const uint4* in_base = reinterpret_cast<const uint4*>(my_inbox) + ep_off_u4;
     if (fuse_ihc) {
         const int D4 = D >> 2;
@@ -671,10 +672,14 @@ __global__ void __launch_bounds__(512) pcie_p2p_allreduce_fp16_kernel(
         float4 wa = (tid < D8 && d_post_norm_w) ? __ldg(&w4[tid * 2])     : make_float4(1, 1, 1, 1);
         float4 wb = (tid < D8 && d_post_norm_w) ? __ldg(&w4[tid * 2 + 1]) : make_float4(1, 1, 1, 1);
         float sq = 0.0f;
+        reg_a = make_float4(0, 0, 0, 0);
+        reg_b = make_float4(0, 0, 0, 0);
         if (tid < D8) {
             const int g8 = row_u4_off + tid;
-            for (int p = 0; p < num_peers; ++p) {
-                uint4 pk = in_base[static_cast<size_t>(p) * slot_stride_u4 + g8];
+            for (int r_id = 0; r_id < num_gpus; ++r_id) {
+                uint4 pk = (r_id == rank)
+                    ? s_pk[tid]
+                    : in_base[static_cast<size_t>((r_id < rank) ? r_id : (r_id - 1)) * slot_stride_u4 + g8];
                 const half2* hp = reinterpret_cast<const half2*>(&pk);
                 float2 f0 = __half22float2(hp[0]), f1 = __half22float2(hp[1]);
                 float2 f2 = __half22float2(hp[2]), f3 = __half22float2(hp[3]);
@@ -690,7 +695,7 @@ __global__ void __launch_bounds__(512) pcie_p2p_allreduce_fp16_kernel(
         if (warp == 0) {
             float t = (lane < 16) ? s_red[lane] : 0.0f;
             t = ht_ar_halfwarp16_sum_f32(t);
-            if (lane == 0) s_red[0] = rsqrtf(t / static_cast<float>(D) + rms_eps);
+            if (lane == 0) s_red[0] = d_post_norm_w ? rsqrtf(t / static_cast<float>(D) + rms_eps) : 1.0f;
         }
         __syncthreads();
         if (tid < D8) {
@@ -716,8 +721,12 @@ __global__ void __launch_bounds__(512) pcie_p2p_allreduce_fp16_kernel(
     if (D8 <= 512) {
         if (tid < D8) {
             const int g8 = row_u4_off + tid;
-            for (int p = 0; p < num_peers; ++p) {
-                uint4 pk = in_base[static_cast<size_t>(p) * slot_stride_u4 + g8];
+            reg_a = make_float4(0, 0, 0, 0);
+            reg_b = make_float4(0, 0, 0, 0);
+            for (int r_id = 0; r_id < num_gpus; ++r_id) {
+                uint4 pk = (r_id == rank)
+                    ? s_pk[tid]
+                    : in_base[static_cast<size_t>((r_id < rank) ? r_id : (r_id - 1)) * slot_stride_u4 + g8];
                 const half2* hp = reinterpret_cast<const half2*>(&pk);
                 float2 f0 = __half22float2(hp[0]), f1 = __half22float2(hp[1]);
                 float2 f2 = __half22float2(hp[2]), f3 = __half22float2(hp[3]);
@@ -730,9 +739,15 @@ __global__ void __launch_bounds__(512) pcie_p2p_allreduce_fp16_kernel(
     } else {
         for (int i = tid; i < D8; i += 512) {
             const int g8 = row_u4_off + i;
-            float4 a = dst4[g8 * 2], b = dst4[g8 * 2 + 1];
-            for (int p = 0; p < num_peers; ++p) {
-                uint4 pk = in_base[static_cast<size_t>(p) * slot_stride_u4 + g8];
+            float4 sa = dst4[g8 * 2], sb = dst4[g8 * 2 + 1];
+            uint4 my_pk; half2* mhp = reinterpret_cast<half2*>(&my_pk);
+            mhp[0] = __floats2half2_rn(sa.x, sa.y); mhp[1] = __floats2half2_rn(sa.z, sa.w);
+            mhp[2] = __floats2half2_rn(sb.x, sb.y); mhp[3] = __floats2half2_rn(sb.z, sb.w);
+            float4 a = make_float4(0, 0, 0, 0), b = make_float4(0, 0, 0, 0);
+            for (int r_id = 0; r_id < num_gpus; ++r_id) {
+                uint4 pk = (r_id == rank)
+                    ? my_pk
+                    : in_base[static_cast<size_t>((r_id < rank) ? r_id : (r_id - 1)) * slot_stride_u4 + g8];
                 const half2* hp = reinterpret_cast<const half2*>(&pk);
                 float2 f0 = __half22float2(hp[0]), f1 = __half22float2(hp[1]);
                 float2 f2 = __half22float2(hp[2]), f3 = __half22float2(hp[3]);
@@ -800,7 +815,7 @@ __global__ void __launch_bounds__(512) pcie_p2p_allreduce_4gpu_rsag_fp16_kernel(
     if (tid == 0) { st_release_sys_u32(p1_flags + fl + 0, ep); wait_sys_epoch(my_flags + fl + 0, ep); }
     __syncthreads();
 
-    // Stage 2: reduce my half with p1, then send reduced half -> p2 slot 1
+    // Stage 2: reduce my half with p1, then send reduced half -> p2 slot 1 (round self->FP16 for bit-parity!)
     if (tid >= keep1_off && tid < keep1_off + half_d) {
         uint4 pk = (reinterpret_cast<const uint4*>(my_inbox) + ep_off_u4)[g8];
         const half2* hp = reinterpret_cast<const half2*>(&pk);
@@ -812,12 +827,18 @@ __global__ void __launch_bounds__(512) pcie_p2p_allreduce_4gpu_rsag_fp16_kernel(
         hp2[0] = __floats2half2_rn(reg_a.x, reg_a.y); hp2[1] = __floats2half2_rn(reg_a.z, reg_a.w);
         hp2[2] = __floats2half2_rn(reg_b.x, reg_b.y); hp2[3] = __floats2half2_rn(reg_b.z, reg_b.w);
         (reinterpret_cast<uint4*>(p2_inbox) + ep_off_u4 + slot_stride_u4)[g8] = pk2;
+        // Unpack exact sent FP16 so Stage 3 sums identical FP16 operands on BOTH (0,2) and (1,3)!
+        float2 s0 = __half22float2(hp2[0]), s1 = __half22float2(hp2[1]);
+        float2 s2 = __half22float2(hp2[2]), s3 = __half22float2(hp2[3]);
+        reg_a = make_float4(s0.x, s0.y, s1.x, s1.y);
+        reg_b = make_float4(s2.x, s2.y, s3.x, s3.y);
     }
     __syncthreads();
     if (tid == 0) { st_release_sys_u32(p2_flags + fl + 1, ep); wait_sys_epoch(my_flags + fl + 1, ep); }
     __syncthreads();
 
-    // Stage 3: reduce my half with p2 (final!), then AllGather final half -> p1 slot 2
+    // Stage 3: reduce my half with p2 (final!), publish FP16 -> p1 slot 2 AND unpack exact FP16 locally!
+    // Guaranteeing 100.000000% bit-identical output across ALL 4 GPUs (0 MoE Top-16 Router skew!)
     if (tid >= keep1_off && tid < keep1_off + half_d) {
         uint4 pk = (reinterpret_cast<const uint4*>(my_inbox) + ep_off_u4 + slot_stride_u4)[g8];
         const half2* hp = reinterpret_cast<const half2*>(&pk);
@@ -829,6 +850,10 @@ __global__ void __launch_bounds__(512) pcie_p2p_allreduce_4gpu_rsag_fp16_kernel(
         hp3[0] = __floats2half2_rn(reg_a.x, reg_a.y); hp3[1] = __floats2half2_rn(reg_a.z, reg_a.w);
         hp3[2] = __floats2half2_rn(reg_b.x, reg_b.y); hp3[3] = __floats2half2_rn(reg_b.z, reg_b.w);
         (reinterpret_cast<uint4*>(p1_inbox) + ep_off_u4 + 2ULL * slot_stride_u4)[g8] = pk3;
+        float2 q0 = __half22float2(hp3[0]), q1 = __half22float2(hp3[1]);
+        float2 q2 = __half22float2(hp3[2]), q3 = __half22float2(hp3[3]);
+        reg_a = make_float4(q0.x, q0.y, q1.x, q1.y);
+        reg_b = make_float4(q2.x, q2.y, q3.x, q3.y);
     }
     __syncthreads();
     if (tid == 0) { st_release_sys_u32(p1_flags + fl + 2, ep); wait_sys_epoch(my_flags + fl + 2, ep); }
@@ -860,7 +885,7 @@ __global__ void __launch_bounds__(512) pcie_p2p_allreduce_4gpu_rsag_fp16_kernel(
         if (warp == 0) {
             float t = (lane < 16) ? s_red[lane] : 0.0f;
             t = ht_ar_halfwarp16_sum_f32(t);
-            if (lane == 0) s_red[0] = rsqrtf(t / static_cast<float>(D) + rms_eps);
+            if (lane == 0) s_red[0] = d_post_norm_w ? rsqrtf(t / static_cast<float>(D) + rms_eps) : 1.0f;
         }
         __syncthreads();
         if (tid < D8) {
@@ -943,6 +968,10 @@ __global__ void __launch_bounds__(512) pcie_p2p_allreduce_4gpu_rsag_resadd_kerne
         hp2[0] = __floats2half2_rn(reg_a.x, reg_a.y); hp2[1] = __floats2half2_rn(reg_a.z, reg_a.w);
         hp2[2] = __floats2half2_rn(reg_b.x, reg_b.y); hp2[3] = __floats2half2_rn(reg_b.z, reg_b.w);
         (reinterpret_cast<uint4*>(p2_inbox) + ep_off_u4 + slot_stride_u4)[g8] = pk2;
+        float2 s0 = __half22float2(hp2[0]), s1 = __half22float2(hp2[1]);
+        float2 s2 = __half22float2(hp2[2]), s3 = __half22float2(hp2[3]);
+        reg_a = make_float4(s0.x, s0.y, s1.x, s1.y);
+        reg_b = make_float4(s2.x, s2.y, s3.x, s3.y);
     }
     __syncthreads();
     if (tid == 0) { st_release_sys_u32(p2_flags + fl + 1, ep); wait_sys_epoch(my_flags + fl + 1, ep); }
@@ -959,6 +988,10 @@ __global__ void __launch_bounds__(512) pcie_p2p_allreduce_4gpu_rsag_resadd_kerne
         hp3[0] = __floats2half2_rn(reg_a.x, reg_a.y); hp3[1] = __floats2half2_rn(reg_a.z, reg_a.w);
         hp3[2] = __floats2half2_rn(reg_b.x, reg_b.y); hp3[3] = __floats2half2_rn(reg_b.z, reg_b.w);
         (reinterpret_cast<uint4*>(p1_inbox) + ep_off_u4 + 2ULL * slot_stride_u4)[g8] = pk3;
+        float2 q0 = __half22float2(hp3[0]), q1 = __half22float2(hp3[1]);
+        float2 q2 = __half22float2(hp3[2]), q3 = __half22float2(hp3[3]);
+        reg_a = make_float4(q0.x, q0.y, q1.x, q1.y);
+        reg_b = make_float4(q2.x, q2.y, q3.x, q3.y);
     }
     __syncthreads();
     if (tid == 0) { st_release_sys_u32(p1_flags + fl + 2, ep); wait_sys_epoch(my_flags + fl + 2, ep); }
@@ -993,7 +1026,7 @@ __global__ void __launch_bounds__(512) pcie_p2p_allreduce_4gpu_rsag_resadd_kerne
         if (warp == 0) {
             float t = (lane < 16) ? s_red[lane] : 0.0f;
             t = ht_ar_halfwarp16_sum_f32(t);
-            if (lane == 0) s_red[0] = rsqrtf(t / static_cast<float>(D) + rms_eps);
+            if (lane == 0) s_red[0] = d_post_norm_w ? rsqrtf(t / static_cast<float>(D) + rms_eps) : 1.0f;
         }
         __syncthreads();
         if (tid < D8) {
@@ -1041,16 +1074,17 @@ __global__ void __launch_bounds__(512) pcie_p2p_allreduce_smallM_fp16_resadd_ker
     uint4* d1 = dst_p1 ? (reinterpret_cast<uint4*>(dst_p1) + ep_off_u4) : nullptr;
     uint4* d2 = dst_p2 ? (reinterpret_cast<uint4*>(dst_p2) + ep_off_u4) : nullptr;
     float4 reg_a = make_float4(0, 0, 0, 0), reg_b = make_float4(0, 0, 0, 0);
+    uint4 my_pk = make_uint4(0, 0, 0, 0);
     if (tid < D8) {
         const int g8 = row_u4_off + tid;
         reg_a = src4[g8 * 2];
         reg_b = src4[g8 * 2 + 1];
-        uint4 pk; half2* hp = reinterpret_cast<half2*>(&pk);
+        half2* hp = reinterpret_cast<half2*>(&my_pk);
         hp[0] = __floats2half2_rn(reg_a.x, reg_a.y); hp[1] = __floats2half2_rn(reg_a.z, reg_a.w);
         hp[2] = __floats2half2_rn(reg_b.x, reg_b.y); hp[3] = __floats2half2_rn(reg_b.z, reg_b.w);
-        if (d0) d0[g8] = pk;
-        if (d1) d1[g8] = pk;
-        if (d2) d2[g8] = pk;
+        if (d0) d0[g8] = my_pk;
+        if (d1) d1[g8] = my_pk;
+        if (d2) d2[g8] = my_pk;
     }
     __syncthreads();
     const int fl_off = m * 4;
@@ -1070,8 +1104,12 @@ __global__ void __launch_bounds__(512) pcie_p2p_allreduce_smallM_fp16_resadd_ker
     float sq = 0.0f;
     if (tid < D8) {
         const int g8 = row_u4_off + tid;
-        for (int p = 0; p < num_peers; ++p) {
-            uint4 pk = in_base[static_cast<size_t>(p) * slot_stride_u4 + g8];
+        reg_a = make_float4(0, 0, 0, 0);
+        reg_b = make_float4(0, 0, 0, 0);
+        for (int r_id = 0; r_id < num_gpus; ++r_id) {
+            uint4 pk = (r_id == rank)
+                ? my_pk
+                : in_base[static_cast<size_t>((r_id < rank) ? r_id : (r_id - 1)) * slot_stride_u4 + g8];
             const half2* hp = reinterpret_cast<const half2*>(&pk);
             float2 f0 = __half22float2(hp[0]), f1 = __half22float2(hp[1]);
             float2 f2 = __half22float2(hp[2]), f3 = __half22float2(hp[3]);
@@ -1094,7 +1132,7 @@ __global__ void __launch_bounds__(512) pcie_p2p_allreduce_smallM_fp16_resadd_ker
         if (warp == 0) {
             float t = (lane < 16) ? s_red[lane] : 0.0f;
             t = ht_ar_halfwarp16_sum_f32(t);
-            if (lane == 0) s_red[0] = rsqrtf(t / static_cast<float>(D) + rms_eps);
+            if (lane == 0) s_red[0] = d_post_norm_w ? rsqrtf(t / static_cast<float>(D) + rms_eps) : 1.0f;
         }
         __syncthreads();
         if (tid < D8) {
@@ -1145,10 +1183,8 @@ __global__ void __launch_bounds__(512) pcie_allreduce_fp16_kernel(
 
     float4* dst4 = reinterpret_cast<float4*>(d_buf_fp32);
     for (int i = tid; i < n8; i += 512) {
-        float4 a = dst4[i * 2];
-        float4 b = dst4[i * 2 + 1];
+        float4 a = make_float4(0, 0, 0, 0), b = make_float4(0, 0, 0, 0);
         for (int p = 0; p < num_gpus; ++p) {
-            if (p == rank) continue;
             uint4 pk = reinterpret_cast<const uint4*>(ch->pcie_slots[p][slot])[i];
             const half2* hp = reinterpret_cast<const half2*>(&pk);
             float2 f0 = __half22float2(hp[0]);
@@ -1414,19 +1450,21 @@ __global__ void __launch_bounds__(256) pcie_pf_bcast_seq_u4_kernel(
 }
 
 __global__ void __launch_bounds__(256) pcie_pf_sum_local_p2p_g128i8_kernel(
-    int32_t num_peers,
+    int32_t num_srcs,
     const uint8_t* __restrict__ in0,
     const uint8_t* __restrict__ in1,
     const uint8_t* __restrict__ in2,
+    const uint8_t* __restrict__ in3,
     float* __restrict__ d_buf_fp32,
-    int32_t n_elems) {
+    int32_t n_elems,
+    bool overwrite_zero = false) {
     // 8 threads = 1 group of 128 elems -> 128-bit uint4 coalesced local VRAM read @ 960 GB/s!
     const int tid_g = blockIdx.x * blockDim.x + threadIdx.x;
     const int total_g = (gridDim.x * blockDim.x) >> 3;
     const int g_id = tid_g >> 3;
     const int sub  = tid_g & 7;
     const int num_g = n_elems >> 7;
-    const uint8_t* inboxes[3] = {in0, in1, in2};
+    const uint8_t* inboxes[4] = {in0, in1, in2, in3};
     auto acc4 = [](float4& t, uint32_t pk, float sc) {
         t.x = fmaf(static_cast<float>(static_cast<int8_t>(pk & 0xFF)), sc, t.x);
         t.y = fmaf(static_cast<float>(static_cast<int8_t>((pk >> 8) & 0xFF)), sc, t.y);
@@ -1437,10 +1475,13 @@ __global__ void __launch_bounds__(256) pcie_pf_sum_local_p2p_g128i8_kernel(
         const int base = (g << 7) + (sub << 4);
         const size_t u4_idx = static_cast<size_t>(base) >> 4;
         float4* bp = reinterpret_cast<float4*>(d_buf_fp32 + base);
-        float4 t0 = bp[0], t1 = bp[1], t2 = bp[2], t3 = bp[3];
+        float4 t0 = overwrite_zero ? make_float4(0, 0, 0, 0) : bp[0];
+        float4 t1 = overwrite_zero ? make_float4(0, 0, 0, 0) : bp[1];
+        float4 t2 = overwrite_zero ? make_float4(0, 0, 0, 0) : bp[2];
+        float4 t3 = overwrite_zero ? make_float4(0, 0, 0, 0) : bp[3];
         #pragma unroll
-        for (int p = 0; p < 3; ++p) {
-            if (p >= num_peers) break;
+        for (int p = 0; p < 4; ++p) {
+            if (p >= num_srcs) break;
             const uint8_t* ib = inboxes[p];
             float sc = (sub == 0) ? __half2float(reinterpret_cast<const half*>(ib + n_elems)[g]) : 0.0f;
             sc = __shfl_sync(0xFFFFFFFFu, sc, 0, 8);
@@ -1495,9 +1536,8 @@ __global__ void __launch_bounds__(256) pcie_pf_sum_g128i8_slots_to_f32_kernel(
     const uint8_t* slots[4] = {s0, s1, s2, s3};
     for (int g = warp_id; g < num_g; g += total_warps) {
         const int base = g << 7;
-        float4 tot = reinterpret_cast<const float4*>(d_buf_fp32 + base)[lane];
+        float4 tot = make_float4(0, 0, 0, 0);
         for (int p = 0; p < num_gpus; ++p) {
-            if (p == rank) continue;
             const int8_t* pi8 = reinterpret_cast<const int8_t*>(slots[p]);
             const half*   psc = reinterpret_cast<const half*>(slots[p] + n_elems);
             float sc = (lane == 0) ? __half2float(psc[g]) : 0.0f;
@@ -2322,23 +2362,25 @@ void Tp4Communicator::allreduce_batched_fp16(int32_t rank, float* d_buf_fp32, in
                     pcie_pf_pack_local_g128i8_kernel<<<32, 256, 0, stream>>>(d_buf_fp32 + off + peer_half_off, loc_pk, half_n);
                     pcie_pf_bcast_seq_u4_kernel<<<4, 256, 0, stream>>>(loc_pk, p1_base + s1_off, nullptr, nullptr, half_bytes >> 4);
                     pcie_pf_p2p_barrier_1to1_kernel<<<1, 1, 0, stream>>>(&d_pf_nv_flags_[rank][4], &d_pf_nv_flags_[p1][4], slice_ep);
-                    pcie_pf_sum_local_p2p_g128i8_kernel<<<32, 256, 0, stream>>>(1, my_base + s1_off, nullptr, nullptr, d_buf_fp32 + off + my_half_off, half_n);
+                    pcie_pf_sum_local_p2p_g128i8_kernel<<<32, 256, 0, stream>>>(1, my_base + s1_off, nullptr, nullptr, nullptr, d_buf_fp32 + off + my_half_off, half_n, false);
 
                     // Stage 2: RS quarter (0<->2, 1<->3)
                     pcie_pf_pack_local_g128i8_kernel<<<16, 256, 0, stream>>>(d_buf_fp32 + off + p2_qtr_off, loc_pk, qtr_n);
                     pcie_pf_bcast_seq_u4_kernel<<<4, 256, 0, stream>>>(loc_pk, p2_base + s2_off, nullptr, nullptr, qtr_bytes >> 4);
                     pcie_pf_p2p_barrier_1to1_kernel<<<1, 1, 0, stream>>>(&d_pf_nv_flags_[rank][5], &d_pf_nv_flags_[p2][5], slice_ep);
-                    pcie_pf_sum_local_p2p_g128i8_kernel<<<16, 256, 0, stream>>>(1, my_base + s2_off, nullptr, nullptr, d_buf_fp32 + off + my_qtr_off, qtr_n);
+                    pcie_pf_sum_local_p2p_g128i8_kernel<<<16, 256, 0, stream>>>(1, my_base + s2_off, nullptr, nullptr, nullptr, d_buf_fp32 + off + my_qtr_off, qtr_n, false);
 
-                    // Stage 3: AG quarter (0<->2, 1<->3)
+                    // Stage 3: AG quarter (0<->2, 1<->3) + unpack local packed quarter for bit-identical all-rank values!
                     pcie_pf_pack_local_g128i8_kernel<<<16, 256, 0, stream>>>(d_buf_fp32 + off + my_qtr_off, loc_pk, qtr_n);
                     pcie_pf_bcast_seq_u4_kernel<<<4, 256, 0, stream>>>(loc_pk, p2_base + s3_off, nullptr, nullptr, qtr_bytes >> 4);
+                    pcie_pf_unpack_local_p2p_g128i8_kernel<<<16, 256, 0, stream>>>(loc_pk, d_buf_fp32 + off + my_qtr_off, qtr_n);
                     pcie_pf_p2p_barrier_1to1_kernel<<<1, 1, 0, stream>>>(&d_pf_nv_flags_[rank][6], &d_pf_nv_flags_[p2][6], slice_ep);
                     pcie_pf_unpack_local_p2p_g128i8_kernel<<<16, 256, 0, stream>>>(my_base + s3_off, d_buf_fp32 + off + p2_qtr_off, qtr_n);
 
-                    // Stage 4: AG half (0<->1, 2<->3)
+                    // Stage 4: AG half (0<->1, 2<->3) + unpack local packed half -> 100% bit-identical across ALL 4 GPUs!
                     pcie_pf_pack_local_g128i8_kernel<<<32, 256, 0, stream>>>(d_buf_fp32 + off + my_half_off, loc_pk, half_n);
                     pcie_pf_bcast_seq_u4_kernel<<<4, 256, 0, stream>>>(loc_pk, p1_base + s4_off, nullptr, nullptr, half_bytes >> 4);
+                    pcie_pf_unpack_local_p2p_g128i8_kernel<<<32, 256, 0, stream>>>(loc_pk, d_buf_fp32 + off + my_half_off, half_n);
                     pcie_pf_p2p_barrier_1to1_kernel<<<1, 1, 0, stream>>>(&d_pf_nv_flags_[rank][7], &d_pf_nv_flags_[p1][7], slice_ep);
                     pcie_pf_unpack_local_p2p_g128i8_kernel<<<32, 256, 0, stream>>>(my_base + s4_off, d_buf_fp32 + off + peer_half_off, half_n);
                     continue;
@@ -2360,11 +2402,14 @@ void Tp4Communicator::allreduce_batched_fp16(int32_t rank, float* d_buf_fp32, in
                 pcie_pf_p2p_barrier_kernel<<<1, 1, 0, stream>>>(
                     d_pf_nv_flags_[rank], pflags[0], pflags[1], pflags[2], rank, num_gpus_, slice_ep);
                 auto* my_ep = static_cast<const uint8_t*>(d_pf_peer_half_[rank]) + ep_off;
-                const uint8_t* in0 = (num_peers >= 1) ? (my_ep + 0 * pf_i8_slot_stride_) : nullptr;
-                const uint8_t* in1 = (num_peers >= 2) ? (my_ep + 1 * pf_i8_slot_stride_) : nullptr;
-                const uint8_t* in2 = (num_peers >= 3) ? (my_ep + 2 * pf_i8_slot_stride_) : nullptr;
+                const uint8_t* ord[4] = {nullptr, nullptr, nullptr, nullptr};
+                for (int r_id = 0; r_id < num_gpus_; ++r_id) {
+                    ord[r_id] = (r_id == rank)
+                        ? loc_pk
+                        : (my_ep + static_cast<size_t>((r_id < rank) ? r_id : (r_id - 1)) * pf_i8_slot_stride_);
+                }
                 pcie_pf_sum_local_p2p_g128i8_kernel<<<64, 256, 0, stream>>>(
-                    num_peers, in0, in1, in2, d_buf_fp32 + off, cur_n);
+                    num_gpus_, ord[0], ord[1], ord[2], ord[3], d_buf_fp32 + off, cur_n, true);
             }
             return;
         }

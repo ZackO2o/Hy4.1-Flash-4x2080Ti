@@ -42,7 +42,7 @@ Because `Hy4.1-flash-INT4` requires **`~71.3 GiB` aggregate VRAM** for all 41 Mo
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
 | **Recipe A (2-GPU)** | `--tp 2` | `2× RX 7900 XTX` (`48 GiB`) | **`264→272/512` Elastic VRAM** (`53.1%`, `18.39+0.56 GiB/GPU`) + **`248/layer` DDR4** (`17.39 GiB/GPU`) | `802–810 MiB` (`0 OOM`) | **Live Verified** | Dual-card workstation / budget 63.5B + Vision + 1M ctx (`49–112 tok/s`, `1,825 PF`) |
 | **Recipe B (3-GPU)** | `--tp 3` | `3× RX 7900 XTX` (`72 GiB`) | **`427→437.2/512` Global Elastic VRAM** (`85.4%`, `19.8+0.47 GiB/GPU`, **`98–99%` hit**) + **`85/layer` DDR4** (`4.0 GiB/GPU`) | `660–860 MiB` (`0 OOM`) | **Live Verified** | High-throughput daily coding/chat/multi-user server (`70–267 tok/s`, `3,626` 69K / `3,929` 4K PF) |
-| **Recipe C (4-GPU)** | `--tp 4` | `4× RX 7900 XTX` (`96 GiB`) | **`512/512` 100% VRAM + `64K` Tier-1 KV** + **`0` Host Spill** | `1.73–1.78 GiB` (`0 OOM`) | **Live Verified (`v1.7.1`)** | Flagship AMD server: `64K` VRAM KV, `257.0` C=4 / `369.2` C=8 / `444.3` C=16, **`113.9K` Warm**, `4,897` 115.6K, **1M Cold PASS** |
+| **Recipe C (4-GPU)** | `--tp 4` | `4× RX 7900 XTX` (`96 GiB`) | **`512/512` 100% VRAM + `64K` Tier-1 KV** + **`0` Host Spill** | `1.73–1.78 GiB` (`0 OOM`) | **Live Verified (`v1.7.2`)** | Flagship AMD server: `1.878` NLL (`-0.0574` canonical AR!), `64K` VRAM KV, `364.7` C=8 / `443.4` C=16 Burst, **`103.7K` Warm**, `4,835` 115K, **1M Cold PASS** |
 
 > **Non-Power-of-2 TP=3 Engineering**: `Hy4.1-flash` has `32` attention heads and `1,536` MoE intermediate width. For `--tp 3`, HuaTeng partitions `1,536 / 3 = 512` (`0%` MoE skew!) and balances attention heads `11 / 11 / 10` (`KV = 22 / 22 / 20`) with exact rank-aware offset mapping — verified **100% bit-exact** against `--tp 2` (`NextTok = 45813` at `N=2048` and `54403` at `N=4096`) with **0 register spills and 0 Wave64 kernels** across all compiled HIP kernels.
 
@@ -56,13 +56,13 @@ All NVIDIA `4× 2080 Ti` and AMD `2× / 3× / 4× RX 7900 XTX` numbers below are
 | :--- | :---: | :---: | :---: | :---: |
 | **Verify Graph Roof (`v1` / `v4` / `v7`)** | **`11.0 / 15.2 / 20.0 ms`** | **`14.4 / 18.0 / 21.4 ms`** (`-10ms` RS+AG!) | `13.9 / 23.2 / 32.6 ms` | `48.9–50.6 tok/s` (`M=1`) |
 | **Speculative Prose (`T=0.0`, ZH / EN)** | **`129.4 / 112.2 tok/s`** | **`76.9 / 82.5 tok/s`** (HTTP) | **`85.0–87.8 / 76.8–77.7`** (Suite) | `53.9–54.3 / 53.3–54.0` |
-| **Creative Prose (`T=0.7`, Live `v1.7.1`)** | **`90.4` EN / `90.5` CN (`104.0` peak)** | **`90.6` EN / `86.5` CN (`+10%`!)** | `70.0` (`94ms`) / `66.0` / `64.4` | — |
-| **Code Generation (`T=0.0`, HTTP)** | **`154.4` Py / `144.8` LRU (`246.2` 8K)** | **`151.9` Py / `127.9` LRU (`194.9` peak)** | `95.7` HTTP / `102.4` Suite / `141.0` LRU | `55.2–56.2 tok/s` |
+| **Creative Prose (`T=0.7`, Live `v1.7.2`)** | **`89.0` EN / `90.0` CN (`104.0` peak)** | **`80.5` EN / `80.5` CN (`1.878` NLL!)** | `70.0` (`94ms`) / `66.0` / `64.4` | — |
+| **Code Generation (`T=0.0`, HTTP)** | **`155.6` Py / `147.6` LRU (`246.2` 8K)** | **`139.1` Py / `117.5` LRU (`194.9` peak)** | `95.7` HTTP / `102.4` Suite / `141.0` LRU | `55.2–56.2 tok/s` |
 | **Staggered Insert / Batch Drain Tail** | **`101–111 ms` insert · `137.3` tail (`2.1×`)** | **`101–120 ms` insert · `123.0` tail (`2.0×`)** | Zero-Copy Slot-0 Handoff | Zero-Copy Slot-0 Handoff |
-| **Unique Batch `C=4 / C=8 / C=16`** | **`220.4` / `320.4` / `449.8` (`480` Burst)** | **`257.0` / `369.2` / `444.3` (`+64%`!)** | `172.6` HTTP / `266.9` C=8 | `81.9` C=4 / `103.3` C=8 |
-| **Cold Needles (`28.6K / 115.6K / 1M`)** | **`4,449` / `4,600`** (`5,614` @ 81K · **1M 3/3**) | **`4,853` / `4,897 tok/s`** (**1M `960K` PASS!**) | `3,477 / 3,583 / 3,626` (`3/3` Exact) | `1,334 / 1,825` (`2K / 4K`) |
-| **Tier-3 21K Warm / 24K L1-UVA Warm** | **`91,857 tok/s`** (`231ms`, `2.1×`!) · **`130.3`** | **`113,855 tok/s`** (`186ms`!) · **`144.6`** | `99.8%` Tier-3 (`5.81ms`) · `25,710` @ 4K | `4,754 / 8,922` (`2K / 4K`) |
-| **Uncensored Overlay & Live `v1.7.1` Audit** | **`Unchained-v5` (0ms) · 18/18 + 3/3 PASS** | **`Unchained-v5` (0ms) · 18/18 + 3/3 PASS** | **`Unchained-v5` (0ms) · 15/15 PASS** | **Bit-Exact `45813`/`54403`** |
+| **Unique Batch `C=4 / C=8 / C=16`** | **`222.9` / `321.5` / `452.0` (`480` Peak)** | **`221.7` / `364.7` / `417.5` (`443.4` Burst)** | `172.6` HTTP / `266.9` C=8 | `81.9` C=4 / `103.3` C=8 |
+| **Cold Needles (`28.6K / 115.6K / 1M`)** | **`4,284` / `4,530`** (`5,614` @ 81K · **1M 3/3**) | **`4,840` (21K) / `4,835` (115K)** (**1M PASS!**) | `3,477 / 3,583 / 3,626` (`3/3` Exact) | `1,334 / 1,825` (`2K / 4K`) |
+| **Tier-3 21K Warm / 24K L1-UVA Warm** | **`96,907 tok/s`** (`218.5ms`!) · **`139.9`** | **`103,656 tok/s`** (`204.3ms`!) · **`144.7`** | `99.8%` Tier-3 (`5.81ms`) · `25,710` @ 4K | `4,754 / 8,922` (`2K / 4K`) |
+| **Echo NLL & Live `v1.7.2` Audit** | **`1.917` NLL · 18/18 + 13/13 + 3/3 PASS** | **`1.878` NLL (`spec=T/F`) · 18/18 + 13/13 + 3/3** | **`Unchained-v5` (0ms) · 15/15 PASS** | **Bit-Exact `45813`/`54403`** |
 
 ---
 
@@ -75,6 +75,7 @@ Rather than guessing, we microbenchmarked the EPYC 7K62 + RX 7900 XTX hardware d
    - Replacing `num_gpus == 4` with **2-Stage Halving-Doubling RS+AG P2P (`0↔1, 2↔3` → `0↔2, 1↔3` → AG)** cuts total PCIe bytes in HALF (`3.0× → 1.5×`) with 1:1 zero-collision full-duplex transfers at **`24.8 GB/s/GPU`**, slashing:
      - **Decode/Batch `AR1+AR2`**: `8.95 → 1.89 ms` (`4.74×` faster at `B=8`), `14.45 → 1.51 ms` (`9.6×` faster at `M=16`), dropping `v7` from `31.4 → 21.4 ms` (`-10.0 ms`!) and boosting `HTTP C=16` from `300.5 → 416.3 tok/s` (`+38.5%`)!
      - **Prefill G128-INT8 AR**: `73.16 → 32.49 ms` (`2.25×` faster), pushing 56K–154K cold needles to **`4,796–4,850 tok/s`** (`4/4` exact, `151–168 tok/s` hot-VRAM decode)!
+   - **v1.7.2 Canonical Rank-Ordered Symmetric PCIe AllReduce (`-0.0574` NLL, Zero Overhead)**: Both Decode (`FP16`, `RS+AG`, `FP32`) and Prefill (`4-GPU RS+AG` + `2/3-GPU A2A` G128-INT8) PCIe AllReduce kernels reduce **identical quantized operands in canonical rank order `r = 0..N-1`**, guaranteeing **100% bit-identical hidden states across all GPUs** so replicated 512-expert Top-16 MoE routers never split across ranks — cutting `7900 XTX` Echo NLL from **`1.935555 → 1.878123`**, flipping `spec=T/F` parity to **`True`**, and matching `2080 Ti` greedy decode across the first 45+ tokens (`char 177`).
    - Pairing with **row-parallel `<<<M, 256>>>` `local_qa / local_router / local_dual_quant`**, **RDNA 3 `B<=15` 8-warp/head MLA full-CU occupancy**, and **atomic Tier-2 UVA rollback + VRAM/RAM/TTM pre-flight guards** yields **`0` warnings, `0` spills, `0` OOMs** across `2× / 3× / 4× RX 7900 XTX`.
 2. **100% Lossless 41-Layer Expert-LRU (`424/512` VRAM) + Zero-Sync Async Ring + Persistent Hotness Profile (`98–99%` Token-1 Hit Rate!)**:
    - Offloading `AnyRes-ViT` (`381–500 MiB`) and Stage-2 Top-64 FP16 LM-Head (`236–354 MiB/GPU`, `0.00 ms` penalty) to zero-copy mapped pinned DDR4 reclaims `+617 MiB/GPU`, expanding `3× 7900 XTX` to **`424/512` (`82.8%`)** and `2× 7900 XTX` to **`264/512` (`51.6%`)** with `0` HSA OOM on `N=4096`.

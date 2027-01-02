@@ -880,6 +880,7 @@ private:
     uint64_t tier3_clock_ = 0;
     bool use_uva_kv_ = false;
     std::vector<int32_t> think_end_toks_;
+    std::vector<int32_t> think_close_cue_toks_; // Clean forced-close transition cue + 120030 (stops CoT leaking into content!)
     std::atomic<uint64_t> watchdog_faults_{0};
     std::atomic<int32_t> active_slots_telemetry_{0};
     std::atomic<int32_t> waiting_requests_telemetry_{0};
@@ -1022,7 +1023,8 @@ private:
                                      int32_t slot_id, bool slot_in_uva, int32_t slot_stride,
                                      int32_t next_tok);
     static bool detect_repetition_loop(const std::vector<int32_t>& gen, bool in_thinking = false,
-                                       size_t phase_start = 0, const BpeTokenizer* tok_opt = nullptr);
+                                       size_t phase_start = 0, const BpeTokenizer* tok_opt = nullptr,
+                                       int32_t* next_soft_n = nullptr);
 
     static constexpr int32_t kMaxRanks = 4;
     int32_t num_ranks_ = 4;     // Runtime active GPU count: 2, 3, or 4 (universal multi-GPU recipes!)
