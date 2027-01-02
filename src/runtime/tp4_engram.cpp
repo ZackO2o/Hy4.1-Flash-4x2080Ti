@@ -438,93 +438,104 @@ Status Hy41Tp4Runner::load_engram_tp4(TieredMemoryManager& mem) {
                 static_cast<double>(freed_non_engram) / (1024.0 * 1024.0 * 1024.0));
 
     // Background async DDR4 Page-Cache prewarm (eliminates cold NVMe page faults forever!)
+    launch_engram_prewarm_async();
+    return Status::OK();
+}
+
+void Hy41Tp4Runner::launch_engram_prewarm_async() {
+    if (!engram_loaded_ || destroying_.load(std::memory_order_acquire)) return;
     const char* no_pw = std::getenv("HUATENG_NO_ENGRAM_PREWARM");
-    if (!no_pw || std::atoi(no_pw) == 0) {
-        engram_prewarm_thread_ = std::thread([this]() {
-            // Check MemAvailable >= 145 GiB before prewarming all 118.2 GiB so we never trigger swap!
-            size_t avail_kb = 0;
-            if (FILE* f = std::fopen("/proc/meminfo", "r")) {
-                char line[256];
-                while (std::fgets(line, sizeof(line), f)) {
-                    if (std::strncmp(line, "MemAvailable:", 13) == 0) {
-                        std::sscanf(line + 13, "%zu", &avail_kb);
-                        break;
-                    }
+    if (no_pw && std::atoi(no_pw) != 0) return;
+    std::lock_guard<std::mutex> lk(engram_prewarm_mu_);
+    if (engram_prewarm_thread_.joinable()) {
+        if (!engram_prewarm_done_.load(std::memory_order_acquire)) return; // already running
+        engram_prewarm_thread_.join();
+    }
+    engram_prewarm_done_.store(false, std::memory_order_release);
+    engram_prewarm_thread_ = std::thread([this]() {
+        // Check MemAvailable >= 135 GiB before prewarming all 118.2 GiB so we never trigger swap!
+        size_t avail_kb = 0;
+        if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+            char line[256];
+            while (std::fgets(line, sizeof(line), f)) {
+                if (std::strncmp(line, "MemAvailable:", 13) == 0) {
+                    std::sscanf(line + 13, "%zu", &avail_kb);
+                    break;
                 }
-                std::fclose(f);
             }
-            if (avail_kb < 145ULL * 1024ULL * 1024ULL) {
-                std::printf("[HuaTeng Engram] Skip full prewarm (MemAvailable=%.1f GiB < 145 GiB)\n",
-                            static_cast<double>(avail_kb) / (1024.0 * 1024.0));
-                return;
+            std::fclose(f);
+        }
+        if (avail_kb < 135ULL * 1024ULL * 1024ULL) {
+            engram_prewarm_done_.store(true, std::memory_order_release);
+            std::printf("[HuaTeng Engram] Skip full prewarm (MemAvailable=%.1f GiB < 135 GiB)\n",
+                        static_cast<double>(avail_kb) / (1024.0 * 1024.0));
+            return;
+        }
+        auto t0 = std::chrono::steady_clock::now();
+        // Fast mincore residency probe: if >= 95% already in Linux Page Cache, exit in <5ms!
+        size_t sample_in = 0, sample_tot = 0;
+        unsigned char mc_vec[256];
+        for (int ei = 0; ei < 4; ++ei) {
+            const uint8_t* base = reinterpret_cast<const uint8_t*>(engram_host_[ei].emb_bf16);
+            const size_t total_b = static_cast<size_t>(engram_host_[ei].total_rows) * 96ULL * 2ULL;
+            if (!base || total_b < 256ULL * 4096ULL) continue;
+            const uintptr_t al = reinterpret_cast<uintptr_t>(base) & ~static_cast<uintptr_t>(4095);
+            for (size_t off = 0; off + 256ULL * 4096ULL <= total_b; off += 512ULL * 1024ULL * 1024ULL) {
+                if (mincore(reinterpret_cast<void*>(al + off), 256ULL * 4096ULL, mc_vec) == 0) {
+                    for (int k = 0; k < 256; ++k) sample_in += (mc_vec[k] & 1u);
+                    sample_tot += 256;
+                }
             }
-            auto t0 = std::chrono::steady_clock::now();
-            // Fast mincore residency probe: if >= 95% already in Linux Page Cache (warm restart!), exit in <5ms!
-            size_t sample_in = 0, sample_tot = 0;
-            unsigned char mc_vec[256];
-            for (int ei = 0; ei < 4; ++ei) {
+        }
+        if (sample_tot > 0 && sample_in * 100 >= sample_tot * 95) {
+            engram_prewarm_done_.store(true, std::memory_order_release);
+            std::printf("[HuaTeng Engram] Already %.1f%% resident in DDR4 Page Cache (0.0s, 0 NVMe faults)!\n",
+                        100.0 * static_cast<double>(sample_in) / static_cast<double>(sample_tot));
+            std::fflush(stdout);
+            return;
+        }
+        // Parallel 4-thread sequential page-cache warm (saturates NVMe queue depth without blocking single shard)
+        std::atomic<uint64_t> sink{0};
+        std::array<std::thread, 4> pw_ths;
+        for (int ei = 0; ei < 4; ++ei) {
+            pw_ths[ei] = std::thread([this, ei, &sink]() {
+#ifdef HUATENG_HAS_NUMA
+                // Pin Engram layers 0,2 -> NUMA Node 0 and 1,3 -> NUMA Node 1 (50/50 12-channel DDR4 symmetry!)
+                if (numa_available() >= 0 && numa_num_configured_nodes() >= 2) {
+                    numa_run_on_node(ei & 1);
+                    numa_set_localalloc();
+                }
+#endif
+                constexpr size_t kChunk = 16ULL * 1024ULL * 1024ULL;
                 const uint8_t* base = reinterpret_cast<const uint8_t*>(engram_host_[ei].emb_bf16);
                 const size_t total_b = static_cast<size_t>(engram_host_[ei].total_rows) * 96ULL * 2ULL;
-                if (!base || total_b < 256ULL * 4096ULL) continue;
-                const uintptr_t al = reinterpret_cast<uintptr_t>(base) & ~static_cast<uintptr_t>(4095);
-                for (size_t off = 0; off + 256ULL * 4096ULL <= total_b; off += 512ULL * 1024ULL * 1024ULL) {
-                    if (mincore(reinterpret_cast<void*>(al + off), 256ULL * 4096ULL, mc_vec) == 0) {
-                        for (int k = 0; k < 256; ++k) sample_in += (mc_vec[k] & 1u);
-                        sample_tot += 256;
+                if (!base || total_b == 0) return;
+                const uintptr_t addr = reinterpret_cast<uintptr_t>(base);
+                const uintptr_t al = addr & ~static_cast<uintptr_t>(4095);
+                const size_t pad = addr - al;
+                (void)madvise(reinterpret_cast<void*>(al), total_b + pad, MADV_SEQUENTIAL);
+                uint64_t local_chk = 0;
+                for (size_t off = 0; off < total_b && !destroying_.load(std::memory_order_acquire); off += kChunk) {
+                    const size_t len = std::min(kChunk, total_b - off);
+                    for (size_t p = 0; p < len; p += 4096) {
+                        local_chk += base[off + p];
                     }
                 }
-            }
-            if (sample_tot > 0 && sample_in * 100 >= sample_tot * 95) {
-                engram_prewarm_done_.store(true, std::memory_order_release);
-                std::printf("[HuaTeng Engram] Already %.1f%% resident in DDR4 Page Cache (0.0s, 0 NVMe faults)!\n",
-                            100.0 * static_cast<double>(sample_in) / static_cast<double>(sample_tot));
-                std::fflush(stdout);
-                return;
-            }
-            // Parallel 4-thread sequential page-cache warm (saturates NVMe queue depth without blocking single shard)
-            std::atomic<uint64_t> sink{0};
-            std::array<std::thread, 4> pw_ths;
-            for (int ei = 0; ei < 4; ++ei) {
-                pw_ths[ei] = std::thread([this, ei, &sink]() {
-#ifdef HUATENG_HAS_NUMA
-                    // Pin Engram layers 0,2 -> NUMA Node 0 and 1,3 -> NUMA Node 1 (50/50 12-channel DDR4 symmetry!)
-                    if (numa_available() >= 0 && numa_num_configured_nodes() >= 2) {
-                        numa_run_on_node(ei & 1);
-                        numa_set_localalloc();
-                    }
-#endif
-                    constexpr size_t kChunk = 16ULL * 1024ULL * 1024ULL;
-                    const uint8_t* base = reinterpret_cast<const uint8_t*>(engram_host_[ei].emb_bf16);
-                    const size_t total_b = static_cast<size_t>(engram_host_[ei].total_rows) * 96ULL * 2ULL;
-                    if (!base || total_b == 0) return;
-                    const uintptr_t addr = reinterpret_cast<uintptr_t>(base);
-                    const uintptr_t al = addr & ~static_cast<uintptr_t>(4095);
-                    const size_t pad = addr - al;
-                    (void)madvise(reinterpret_cast<void*>(al), total_b + pad, MADV_SEQUENTIAL);
-                    uint64_t local_chk = 0;
-                    for (size_t off = 0; off < total_b && !destroying_.load(std::memory_order_acquire); off += kChunk) {
-                        const size_t len = std::min(kChunk, total_b - off);
-                        for (size_t p = 0; p < len; p += 4096) {
-                            local_chk += base[off + p];
-                        }
-                    }
-                    (void)madvise(reinterpret_cast<void*>(al), total_b + pad, MADV_RANDOM);
-                    sink.fetch_add(local_chk, std::memory_order_relaxed);
-                });
-            }
-            for (int ei = 0; ei < 4; ++ei) {
-                if (pw_ths[ei].joinable()) pw_ths[ei].join();
-            }
-            if (!destroying_.load(std::memory_order_acquire)) {
-                engram_prewarm_done_.store(true, std::memory_order_release);
-                double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                std::printf("[HuaTeng Engram] Prewarmed 118.2 GiB into DDR4 Page Cache in %.1fs (0 NVMe faults, chk=%llu)!\n",
-                            sec, static_cast<unsigned long long>(sink.load() & 0xFFFFULL));
-                std::fflush(stdout);
-            }
-        });
-    }
-    return Status::OK();
+                (void)madvise(reinterpret_cast<void*>(al), total_b + pad, MADV_RANDOM);
+                sink.fetch_add(local_chk, std::memory_order_relaxed);
+            });
+        }
+        for (int ei = 0; ei < 4; ++ei) {
+            if (pw_ths[ei].joinable()) pw_ths[ei].join();
+        }
+        engram_prewarm_done_.store(true, std::memory_order_release);
+        if (!destroying_.load(std::memory_order_acquire)) {
+            double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::printf("[HuaTeng Engram] Prewarmed 118.2 GiB into DDR4 Page Cache in %.1fs (0 NVMe faults, chk=%llu)!\n",
+                        sec, static_cast<unsigned long long>(sink.load() & 0xFFFFULL));
+            std::fflush(stdout);
+        }
+    });
 }
 
 void Hy41Tp4Runner::record_solo_tokens(int32_t start_pos, const int32_t* toks, int32_t n) {

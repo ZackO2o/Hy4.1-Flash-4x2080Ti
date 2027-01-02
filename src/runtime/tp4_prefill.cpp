@@ -455,7 +455,12 @@ int32_t Hy41Tp4Runner::prefill_tokens_batched(const std::vector<int32_t>& tokens
                                               int32_t slot_stride_override,
                                               bool compute_logits) {
     const int32_t total_m = static_cast<int32_t>(tokens.size());
-    const int32_t want_chunk = (total_m >= 3072) ? 4096 : ((total_m > 1024) ? 2048 : ((total_m > 256) ? 1024 : 256));
+    // Ensure >=1024 prefill stage capacity (>24 MiB) whenever Solo Tier-2 UVA exceeds 8K so warm L1-UVA hits
+    // (even total_m == 1!) ALWAYS materialize Hot-VRAM-INT8 + DFly2.1 K=7 instead of falling back to eager UVA!
+    const bool need_dsa_stage = (use_uva_kv_ && !slot_use_uva && kv_slot == 0 && (start_pos + total_m) > 8192);
+    const int32_t want_chunk = std::max<int32_t>(
+        need_dsa_stage ? 1024 : 256,
+        (total_m >= 3072) ? 4096 : ((total_m > 1024) ? 2048 : ((total_m > 256) ? 1024 : 256)));
     if (!ensure_prefill_allocated(want_chunk) &&
         !(want_chunk > 2048 && ensure_prefill_allocated(2048)) &&
         !ensure_prefill_allocated(1024)) {

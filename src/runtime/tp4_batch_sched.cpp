@@ -312,6 +312,19 @@ void Hy41Tp4Runner::evict_batch_graphs(int32_t keep_max) {
             batch_graphs_captured_[old_b] = false;
         }
     }
+    // On full eviction (keep_max == 0, e.g. before UVA grow/trim/reclaim), ALWAYS invalidate DFly batch graphs too:
+    // record_dfly_batch_k1_on_rank captures target_kv.kv_latent_uva_dev, so stale graphs would cause CUDA/HIP 700!
+    if (keep_max <= 0) {
+        for (int b = 1; b <= 16; ++b) {
+            if (!dfly_batch_graphs_captured_[b]) continue;
+            for (int r = 0; r < num_ranks_; ++r) {
+                cudaSetDevice(r);
+                if (dfly_batch_graph_execs_[b][r]) { cudaGraphExecDestroy(dfly_batch_graph_execs_[b][r]); dfly_batch_graph_execs_[b][r] = nullptr; }
+                if (dfly_batch_graphs_[b][r])      { cudaGraphDestroy(dfly_batch_graphs_[b][r]);          dfly_batch_graphs_[b][r] = nullptr; }
+            }
+            dfly_batch_graphs_captured_[b] = false;
+        }
+    }
 }
 
 Status Hy41Tp4Runner::capture_batch_graphs(int32_t B) {
@@ -1016,7 +1029,6 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
             }
             std::shared_ptr<PendingHttpReq> solo_req;
             size_t burst_sz = 0;
-            bool want_8k_uva = false;
             {
                 std::unique_lock<std::mutex> lk(req_mu_);
                 if (pending_reqs_.empty()) {
@@ -1039,25 +1051,14 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                     });
                 burst_sz = pending_reqs_.size();
 
-                // Only use solo live_donor_leader when the shared prompt is too large for continuous batching;
-                // batch-eligible shared prompts run concurrently inside run_continuous_scheduler() with Tier-3 prefix reuse
-                // so followers NEVER stall behind a 30-second solo decode!
+                // Cap continuous-batch admission to fast VRAM stride (up to 8192 on 4x7900XTX, 3072 on 4x2080Ti)
+                // or at most kBatchUvaStride (4096) in PCIe-UVA so >4K..15K+ dense PCIe-UVA prompts NEVER enter
+                // multi-slot batching and poison short concurrent users (which previously collapsed 65 -> 12.6 tok/s!).
                 const int32_t kv_slot_cap_pre = kv_caches_[0] ? std::clamp<int32_t>(kv_caches_[0]->layer(0).max_slots, 4, 16) : 16;
-                const int32_t uva_total_pre = kv_caches_[0] ? std::max<int32_t>(kv_caches_[0]->max_uva_seq_len(), kInitUvaSeqLen) : kInitUvaSeqLen;
-                const int32_t std_uva_pre = std::max<int32_t>(kBatchUvaStride, uva_total_pre / std::max<int32_t>(1, kv_slot_cap_pre));
-                const int32_t long_uva_pre = std::max<int32_t>(kMaxBatchUvaStride, uva_total_pre / std::min<int32_t>(8, kv_slot_cap_pre));
-                if (burst_sz >= 2 && burst_sz <= 8) {
-                    for (size_t i = 0; i < burst_sz; ++i) {
-                        const auto& r = *pending_reqs_[i];
-                        if (!r.force_solo && r.sel.empty() &&
-                            r.prompt.size() > static_cast<size_t>(std_uva_pre) * 3 &&
-                            r.prompt.size() <= static_cast<size_t>(long_uva_pre) * 6) {
-                            want_8k_uva = true;
-                            break;
-                        }
-                    }
-                }
-                const int32_t cand_uva_cap = want_8k_uva ? long_uva_pre : std_uva_pre;
+                const int32_t vram_total_pre  = kv_caches_[0] ? kv_caches_[0]->max_vram_seq_len() : 8192;
+                const int32_t vslots_pre      = (burst_sz > 8) ? kv_slot_cap_pre : std::min<int32_t>(8, kv_slot_cap_pre);
+                const int32_t vstride_pre     = std::max<int32_t>((burst_sz > 8) ? 512 : kBatchVramStride, vram_total_pre / vslots_pre);
+                const int32_t cand_uva_cap    = std::min<int32_t>(kMaxBatchUvaStride, std::max<int32_t>(vstride_pre, kBatchUvaStride));
                 if (burst_sz == 1 || !is_batch_eligible(*pending_reqs_.front(), cand_uva_cap)) {
                     solo_req = pending_reqs_.front();
                     pending_reqs_.erase(pending_reqs_.begin());
@@ -1070,7 +1071,7 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                 const int32_t uva_total_h   = kv_caches_[0] ? std::max<int32_t>(kv_caches_[0]->max_uva_seq_len(), kInitUvaSeqLen) : kInitUvaSeqLen;
                 const int32_t max_vslots_h  = std::min<int32_t>(8, kv_slot_cap_h);
                 const int32_t vstride_h     = std::max<int32_t>(kBatchVramStride, vram_total_h / max_vslots_h);
-                const int32_t ustride_h     = std::max<int32_t>(kMaxBatchUvaStride, uva_total_h / max_vslots_h);
+                const int32_t ustride_h     = std::min<int32_t>(kMaxBatchUvaStride, std::max<int32_t>(vstride_h, kBatchUvaStride));
                 const bool can_handoff = !solo_req->force_solo && solo_req->sel.empty() &&
                                          solo_req->sp.json_schema_fsm == nullptr &&
                                          !solo_req->sp.strip_noise_prefill &&
@@ -1136,29 +1137,20 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                 active_slots_telemetry_.store(1);
                 // Fall straight through to Step 2 to immediately admit waiting concurrent requests!
             } else {
-                // Fresh burst with 0 active slots: select optimal collision-free VRAM + UVA FTL partition
-                // dynamically sized to full Tier-1 VRAM (--max-seq) and startup 128K Tier-2 UVA pool!
+                // Fresh burst with 0 active slots: select optimal collision-free VRAM + bounded UVA FTL partition
+                // (VRAM uses full --max-seq up to 8192/slot on 4x7900XTX; PCIe-UVA capped to <=4096/slot to stop HOL poison!)
                 const int32_t kv_slot_cap = kv_caches_[0] ? std::clamp<int32_t>(kv_caches_[0]->layer(0).max_slots, 4, 16) : 16;
                 const int32_t vram_total  = kv_caches_[0] ? kv_caches_[0]->max_vram_seq_len() : 8192;
                 const int32_t uva_total   = kv_caches_[0] ? std::max<int32_t>(kv_caches_[0]->max_uva_seq_len(), kInitUvaSeqLen) : kInitUvaSeqLen;
-                if (want_8k_uva || kv_slot_cap <= 8) {
-                    max_vram_slots  = std::min<int32_t>(8, kv_slot_cap);
-                    cur_vram_stride = std::max<int32_t>(kBatchVramStride, vram_total / max_vram_slots);
-                    cur_uva_stride  = want_8k_uva
-                        ? std::max<int32_t>(kMaxBatchUvaStride, uva_total / max_vram_slots)
-                        : std::max<int32_t>(kBatchUvaStride, uva_total / kv_slot_cap);
-                    max_batch_slots = std::min<int32_t>(kv_slot_cap, std::max<int32_t>(1, uva_total / cur_uva_stride));
-                } else if (burst_sz > 8) {
+                if (burst_sz > 8 && kv_slot_cap > 8) {
                     max_vram_slots  = kv_slot_cap;
                     cur_vram_stride = std::max<int32_t>(512, vram_total / max_vram_slots);
-                    cur_uva_stride  = std::max<int32_t>(kBatchUvaStride, uva_total / max_vram_slots);
-                    max_batch_slots = std::min<int32_t>(kv_slot_cap, std::max<int32_t>(1, uva_total / cur_uva_stride));
                 } else {
-                    max_vram_slots  = 8;
+                    max_vram_slots  = std::min<int32_t>(8, kv_slot_cap);
                     cur_vram_stride = std::max<int32_t>(kBatchVramStride, vram_total / max_vram_slots);
-                    cur_uva_stride  = std::max<int32_t>(kBatchUvaStride, uva_total / kv_slot_cap);
-                    max_batch_slots = std::min<int32_t>(kv_slot_cap, std::max<int32_t>(1, uva_total / cur_uva_stride));
                 }
+                cur_uva_stride  = std::min<int32_t>(kMaxBatchUvaStride, std::max<int32_t>(cur_vram_stride, kBatchUvaStride));
+                max_batch_slots = std::min<int32_t>(kv_slot_cap, std::max<int32_t>(1, uva_total / cur_uva_stride));
             }
         }
 

@@ -1169,8 +1169,10 @@ private:
     EngramSmallState* h_engram_small_ = nullptr;
     EngramSmallState* d_engram_small_[kMaxRanks] = {};
     std::vector<int32_t> solo_kv_toks_;        // Exact solo KV token history indexed by pos for Engram n-grams!
+    std::mutex engram_prewarm_mu_;
     std::thread engram_prewarm_thread_;        // Async background DDR4 page-cache prewarm (0 NVMe faults!)
     std::atomic<bool> engram_prewarm_done_{false};
+    void launch_engram_prewarm_async();
 
     std::vector<Tp4LayerShard> shards_[kMaxRanks]; // [num_ranks_][42]
     Tp4RankScratch scratch_[kMaxRanks];

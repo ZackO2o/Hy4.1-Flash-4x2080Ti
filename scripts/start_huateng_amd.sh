@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# HuaTeng v1.7.0 — AMD ROCm RDNA 3 (gfx1100) Turnkey 2 / 3 / 4-GPU Recipe Launcher
+# HuaTeng v1.7.1 — AMD ROCm RDNA 3 (gfx1100) Turnkey 2 / 3 / 4-GPU Recipe Launcher
 # Usage:
 #   ./scripts/start_huateng_amd.sh [2|3|4|auto] [MODEL_DIR] [PORT] [MAX_SEQ_VRAM]
 #
@@ -103,7 +103,7 @@ case "${TP}" in
   4) RECIPE_DESC="Recipe C (4x RX 7900 XTX 96 GiB | 41/41 100% VRAM MoE + 64K Tier-1 VRAM KV, Zero Spill)" ;;
 esac
 
-echo "[HuaTeng v1.7.0 AMD RDNA 3] Launching Native C++20/HIP (gfx1100) Inference Server..."
+echo "[HuaTeng v1.7.1 AMD RDNA 3] Launching Native C++20/HIP (gfx1100) Inference Server..."
 echo "  Recipe   : ${RECIPE_DESC}"
 echo "  Model    : ${MODEL_DIR}"
 echo "  Uncensor : ${UNCENSOR_PATH:-auto-detect/default}"

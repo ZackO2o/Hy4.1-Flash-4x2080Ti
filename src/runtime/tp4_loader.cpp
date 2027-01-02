@@ -3453,6 +3453,11 @@ void Hy41Tp4Runner::trim_uva_pool_if_grown() {
     std::printf("[HuaTeng SSD-TRIM] Reclaimed Tier-2 UVA pool: %dK -> %dK tokens (pinned DDR4 + GPU MMU freed)\n",
                 prev_k, kInitUvaSeqLen / 1024);
     std::fflush(stdout);
+    // After freeing a large >=512K pinned UVA pool (e.g. ~48 GiB on 1M), asynchronously re-warm any
+    // Linux page-cache Engram pages evicted during the 1M run so subsequent short turns stay 0-NVMe-fault!
+    if (prev_k >= 512) {
+        launch_engram_prewarm_async();
+    }
 }
 
 Status Hy41Tp4Runner::migrate_solo_vram_to_uva(int32_t cur_len, int32_t target_total) {
