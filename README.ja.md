@@ -6,18 +6,18 @@
   <a href="./README.ja.md"><b>日本語</b></a>
 </p>
 
-<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.7.3 — 4× RTX 2080 Ti PK 4× RX 7900 XTX による Hy4.1-Flash 推論エンジン" width="100%"/>
+<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.7.4 — 4× RTX 2080 Ti PK 4× RX 7900 XTX による Hy4.1-Flash 推論エンジン" width="100%"/>
 
 <br/><br/>
 
-# HuaTeng (`v1.7.3`)
+# HuaTeng (`v1.7.4`)
 
-### **単一エンジン・ゼロ漏洩 DSML ＆過思考根絶（`loop_breaks: +16→1`）・正規順序対称 PCIe AR（`-0.0574` NLL）・3 大ベースライン完全統一（`1M` · 無検閲固定 · `TVD=0`）— 18/18 + 16/16 両環境全合格！**
+### **単一エンジン・混在負荷飢餓根絶（`87–92s → 11s`）・単調 Spec EMA（`v3 34.9→14.9ms`）・バッチ `99.8%` キャッシュ報告・1M 縮小後グラフ再ウォームアップ・`max_model_len=1M` 対応 — 両環境全ゲート合格！**
 
 *`Tencent-Hunyuan/Hy4.1-flash-INT4` 専用にゼロから完全独自設計されたネイティブ C++20 / CUDA SM75 / AMD ROCm RDNA 3 HIP 推論エンジン。Python 不要・PyTorch 不要・レジスタスピル 0・数学的ロスレス（TVD = 0）。*
 
 <p>
-  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti-PK-4x7900XTX/releases/tag/v1.7.3"><img src="https://img.shields.io/badge/リリース-v1.7.3-00e5ff?style=for-the-badge" alt="Release v1.7.3"/></a>
+  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti-PK-4x7900XTX/releases/tag/v1.7.4"><img src="https://img.shields.io/badge/リリース-v1.7.4-00e5ff?style=for-the-badge" alt="Release v1.7.4"/></a>
   <img src="https://img.shields.io/badge/NVIDIA_CUDA-4x_RTX_2080_Ti_SM75-10d994?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA SM75"/>
   <a href="#amd-radeon-rx-7900-xtx-rdna-3-gfx1100-エディション"><img src="https://img.shields.io/badge/AMD_ROCm_7.1-2%2F3%2F4x_RX_7900_XTX_gfx1100-ff3b5c?style=for-the-badge&logo=amd&logoColor=white" alt="AMD ROCm RDNA 3"/></a>
   <img src="https://img.shields.io/badge/カーネル監査-0_Spills_|_0_警告-3898ff?style=for-the-badge" alt="0 Spills"/>
@@ -33,9 +33,9 @@
 
 「2018 年の Turing 世代 GPU では、**100万トークン文脈**・**マルチモーダル視覚**・**長文脈エージェント**を備えた次世代 63.5B MoE モデルは実用に耐えない」——そんな常識を **HuaTeng `v1.6.0`** が実測値で覆します。
 
-> **`v1.7.3` ゼロ漏洩 DSML ＆過思考根絶（両実機 `18/18` + `16/16` 合格、`0` 警告・`0` スピル・`0` 障害）：**
-> - **全変体 DSML ゼロ漏洩＋空約束根絶（7/7 合格）**：`｜DSML｜`/`<DSML|`/`<｜tool▁calls▁begin｜>`/`[](/commentary` を Logit・SSE・`reasoning_content`・`clean_content` で完全浄化し、`avoid_eos` と `suppressed_tool_attempt` により空応答や半端約束をゼロ化。
-> - **過思考誤遮断＆8192 トークン暴走根絶（`loop_breaks: +16→1`）**：`n=256` 3-gram 誤遮断を撤廃（思考 `n>=512` 5/8-gram＋数値上限 `n>=1200`＋SVG Rule 4 免除）。`7900 XTX` は **960K (1M) 3 回連続通過**・21K 熱復元 **`105,577 tok/s`**・C=16 Burst **`449.6 tok/s`** を達成。
+> **`v1.7.4` 本番ログ深掘り修正＆ゼロ飢餓強化（両実機 `18/18` + `15/15` + `10/10` 合格、`0` 警告・`0` スピル・`0` 障害）：**
+> - **混在負荷での長文飢餓根絶（`87–92s → 11s`、`8.1×` 短縮）**：`5.0s` 単独排水ゲートにより短文バースト下でも `20.9K` 長文が `10.8s / 11.2s` で完了。
+> - **単調 `OnlineDflyGate` EMA＋1M 後グラフ再ウォームアップ＋バッチ `99.8%` キャッシュ報告**：`2080 Ti` `v3` 汚染（`34.9→14.9ms`）解消で散文ピーク **`101.4 tok/s`**、`7900 XTX` は `PyExec` **`144.9`**・`C=8` **`370.6`**・21K 熱復元 **`112,973 tok/s`** を達成；`/v1/models` に `max_model_len=1048576` を追加し `/v1/messages`・`/v1/responses` の DSML/単一 System 整合も完了。
 
 **100% オリジナルの C++20 と手書き SM75 PTX CUDA カーネル**のみで構成された本エンジンは、22GB 改造 **RTX 2080 Ti × 4 枚**（計 `88 GiB VRAM` + `247 GiB ECC DDR4` + NVLink ペア接続）のハードウェア性能を限界まで引き出し、**`Tencent-Hunyuan/Hy4.1-flash-INT4`**（63.5B 全パラメータ + **118.2 GiB 4層 DDR4 Engram** + **27層 AnyRes-ViT + 3D M-RoPE** + **1,048,576 コンテキスト**）を**精度劣化ゼロ（TVD = 0）**・**全 120K 語彙 DFly2.1 ＋ 30層 H2 SWA Split-K**・**コールドリファクタリング `305.0 tok/s`**・**109K エージェント 4K システム固定＆ループ遮断**で稼働させます。
 
@@ -49,7 +49,7 @@
 ## 実測パフォーマンス＆品質ダッシュボード
 
 <div align="center">
-  <img src="./docs/images/benchmarks.png" alt="HuaTeng v1.7.3 パフォーマンス＆品質ダッシュボード" width="100%"/>
+  <img src="./docs/images/benchmarks.png" alt="HuaTeng v1.7.4 パフォーマンス＆品質ダッシュボード" width="100%"/>
 </div>
 
 ### シングルストリーム＆長文脈生成速度（`TVD = 0` ロスレス投機）
@@ -93,7 +93,7 @@
 ## アーキテクチャと 6 段階の実行ロジック
 
 <div align="center">
-  <img src="./docs/images/architecture.png" alt="HuaTeng v1.7.3 ハードウェアトポロジ＆実行パイプライン" width="100%"/>
+  <img src="./docs/images/architecture.png" alt="HuaTeng v1.7.4 ハードウェアトポロジ＆実行パイプライン" width="100%"/>
 </div>
 
 1. **Stage 1 — ゼロコピー入力、`O(N)` Trie BPE ＆ AnyRes-ViT フロントエンド**

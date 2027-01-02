@@ -2177,18 +2177,48 @@ int32_t Hy41Tp4Runner::OnlineDflyGate::select_verify_depth(const std::vector<flo
     return best_k;
 }
 
+namespace {
+void update_verify_ema_monotonic(double* verify_ms_ema, bool* verify_seen,
+                                 double single_ms_ema, bool single_seen,
+                                 int32_t m, double verify_ms) {
+    const double max_clean_ms = (m <= 4) ? 45.0 : 80.0;
+    if (verify_ms <= 0.5 || verify_ms >= max_clean_ms) return;
+    double sample = verify_ms;
+    for (int32_t k = m + 1; k <= 7; ++k) {
+        if (verify_seen[k] && sample > verify_ms_ema[k] * 1.05) {
+            sample = verify_ms_ema[k] * 0.96;
+            break;
+        }
+    }
+    if (!verify_seen[m]) {
+        if (single_seen && sample > single_ms_ema * (1.15 + 0.20 * static_cast<double>(m - 1))) {
+            sample = single_ms_ema * (1.05 + 0.15 * static_cast<double>(m - 1));
+        }
+        verify_ms_ema[m] = sample;
+        verify_seen[m] = true;
+    } else {
+        const double clamped_ms = std::min(sample, verify_ms_ema[m] * 1.35);
+        verify_ms_ema[m] = (clamped_ms < verify_ms_ema[m])
+            ? (0.65 * verify_ms_ema[m] + 0.35 * clamped_ms)
+            : (0.88 * verify_ms_ema[m] + 0.12 * clamped_ms);
+    }
+    for (int32_t j = 2; j < m && j <= 7; ++j) {
+        if (verify_seen[j] && verify_ms_ema[j] > verify_ms_ema[m] * 1.05) {
+            verify_ms_ema[j] = verify_ms_ema[m];
+        }
+    }
+}
+} // namespace
+
 void Hy41Tp4Runner::OnlineDflyGate::observe(const std::vector<float>& raw_confs,
                                             int32_t drafted_k, int32_t accepted,
                                             double draft_ms, double verify_ms) {
     ++seq_steps;
-    if (draft_ms > 0.05 && draft_ms < 200.0) {
+    if (draft_ms > 0.05 && draft_ms < 100.0) {
         draft_ms_ema = 0.85 * draft_ms_ema + 0.15 * draft_ms;
     }
-    const int32_t M = std::clamp(drafted_k + 1, 1, 16);
-    if (verify_ms > 0.5 && verify_ms < 500.0) {
-        verify_ms_ema[M] = verify_seen[M] ? (0.85 * verify_ms_ema[M] + 0.15 * verify_ms) : verify_ms;
-        verify_seen[M] = true;
-    }
+    update_verify_ema_monotonic(verify_ms_ema, verify_seen, single_ms_ema, single_seen,
+                                std::clamp(drafted_k + 1, 1, 16), verify_ms);
     if (drafted_k <= 0) return;
     const int32_t obs_end = std::min(drafted_k, accepted + 1);
     for (int32_t j = 0; j < obs_end; ++j) {
@@ -2211,26 +2241,8 @@ void Hy41Tp4Runner::OnlineDflyGate::observe_tree_step(int32_t M_tree, double roo
     if (draft_ms > 0.05 && draft_ms < 100.0) {
         draft_ms_ema = 0.85 * draft_ms_ema + 0.15 * draft_ms;
     }
-    const int32_t m = std::clamp(M_tree, 1, 16);
-    const double max_clean_ms = (m <= 4) ? 160.0 : 320.0;
-    if (verify_ms > 0.5 && verify_ms < max_clean_ms) {
-        // Guard first-observation cold/MCE spikes (e.g. 136ms stall locking v3 forever!) via physical monotonicity.
-        double sample = verify_ms;
-        if (!verify_seen[m]) {
-            if (verify_seen[7] && m < 7 && sample > verify_ms_ema[7] * 1.15) {
-                sample = verify_ms_ema[7] * 0.85;
-            } else if (single_seen && sample > single_ms_ema * (1.30 + 0.35 * static_cast<double>(m))) {
-                sample = single_ms_ema * (1.05 + 0.18 * static_cast<double>(m - 1));
-            }
-            verify_ms_ema[m] = sample;
-            verify_seen[m] = true;
-        } else {
-            const double clamped_ms = std::min(sample, verify_ms_ema[m] * 1.45);
-            verify_ms_ema[m] = (clamped_ms < verify_ms_ema[m])
-                ? (0.70 * verify_ms_ema[m] + 0.30 * clamped_ms)
-                : (0.85 * verify_ms_ema[m] + 0.15 * clamped_ms);
-        }
-    }
+    update_verify_ema_monotonic(verify_ms_ema, verify_seen, single_ms_ema, single_seen,
+                                std::clamp(M_tree, 1, 16), verify_ms);
     // Strict Top-1 EMA (never poisoned by sibling matches!) + online depth-0 logistic calibration!
     p0_ema       = std::clamp(0.88 * p0_ema + 0.12 * (primary_hit ? 1.0 : 0.0), 0.05, 0.98);
     any_root_ema = std::clamp(0.88 * any_root_ema + 0.12 * (any_hit ? 1.0 : 0.0), 0.05, 0.98);

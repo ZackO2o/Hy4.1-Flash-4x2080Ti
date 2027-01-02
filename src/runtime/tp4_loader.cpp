@@ -3456,6 +3456,11 @@ void Hy41Tp4Runner::trim_uva_pool_if_grown() {
     std::printf("[HuaTeng SSD-TRIM] Reclaimed Tier-2 UVA pool: %dK -> %dK tokens (pinned DDR4 + GPU MMU freed)\n",
                 prev_k, kInitUvaSeqLen / 1024);
     std::fflush(stdout);
+    // Re-capture Verify{2,3,4,6,7,10} + Top64 decode graphs during idle trim (~470 ms) so the very next
+    // interactive user never pays synchronous multi-second graph re-capture (previously 3.2 tok/s cold stall!).
+    cached_prefix_tokens_.clear();
+    cached_kv_end_pos_ = 0;
+    warmup_decode_graphs();
     // After freeing a large >=512K pinned UVA pool (e.g. ~48 GiB on 1M), asynchronously re-warm any
     // Linux page-cache Engram pages evicted during the 1M run so subsequent short turns stay 0-NVMe-fault!
     if (prev_k >= 512) {

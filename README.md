@@ -6,18 +6,18 @@
   <a href="./README.ja.md">日本語</a>
 </p>
 
-<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.7.3 — 4x RTX 2080 Ti PK 4x RX 7900 XTX" width="100%"/>
+<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.7.4 — 4x RTX 2080 Ti PK 4x RX 7900 XTX" width="100%"/>
 
 <br/><br/>
 
-# HuaTeng (`v1.7.3`)
+# HuaTeng (`v1.7.4`)
 
-### **Unified Single Engine · Zero-Leak DSML & Anti-Overthinking Cure (`loop_breaks: 16→1`) · Canonical PCIe AR (`-0.0574` NLL · `spec=T/F 100%`) · 3 Hard Bottom Lines (`1M` · `Unchained-v5` Locked · `TVD=0`) · 7900 XTX `105.6K` Warm / `449.6` C=16 Burst / `4,849` 96K PK 2080 Ti `96.9K` Warm / `452.0` C=16 — 18/18 + 16/16 Dual-Server PASS!**
+### **Unified Single Engine · Zero-Starvation Mixed Soak (`87–92s → 11s`) · Monotonic Spec EMA (`v3 34.9→14.9ms` · `101.4` Peak Prose) · 99.8% Batch Cache Telemetry · Post-1M Idle Graph Re-Warmup · `max_model_len=1M` API Discovery · 7900 XTX `113.0K` Warm / `370.6` C=8 / `144.9` PyExec PK 2080 Ti `93.9K` Warm / `446.4` C=16 — Dual-Server 18/18 + 15/15 + 10/10 PASS!**
 
 *100% Clean-Room Native C++20, CUDA SM75 & AMD ROCm RDNA 3 HIP Inference Engine for `Tencent-Hunyuan/Hy4.1-flash-INT4`. Zero Python. Zero PyTorch. Zero Register Spills.*
 
 <p>
-  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti-PK-4x7900XTX/releases/tag/v1.7.3"><img src="https://img.shields.io/badge/Release-v1.7.3-00e5ff?style=for-the-badge" alt="Release v1.7.3"/></a>
+  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti-PK-4x7900XTX/releases/tag/v1.7.4"><img src="https://img.shields.io/badge/Release-v1.7.4-00e5ff?style=for-the-badge" alt="Release v1.7.4"/></a>
   <img src="https://img.shields.io/badge/NVIDIA_CUDA-4x_RTX_2080_Ti_SM75-10d994?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA SM75"/>
   <a href="#amd-radeon-rx-7900-xtx-rdna-3-gfx1100-edition"><img src="https://img.shields.io/badge/AMD_ROCm_7.1-2%2F3%2F4x_RX_7900_XTX_gfx1100-ff3b5c?style=for-the-badge&logo=amd&logoColor=white" alt="AMD ROCm RDNA 3"/></a>
   <img src="https://img.shields.io/badge/Kernel_Audit-0_Spills_|_0_Warns-3898ff?style=for-the-badge" alt="0 Spills"/>
@@ -35,10 +35,11 @@ Everyone told you **2018 Turing GPUs are obsolete** for frontier MoE models with
 
 **HuaTeng `v1.6.0` proves them wrong.** Built from the ground up in **100% original C++20 and hand-tuned CUDA SM75 PTX + AMD ROCm RDNA 3 HIP**, HuaTeng squeezes every drop out of four 22GB-modded **RTX 2080 Ti** cards (`88 GiB VRAM` + `192–256 GB ECC DDR4`) — and scales seamlessly to **2 / 3 / 4× AMD Radeon RX 7900 XTX 24GB (`96 GiB VRAM`)** — to serve the full **63.5B `Tencent-Hunyuan/Hy4.1-flash-INT4`** (including its **118.2 GiB 4-layer DDR4 Engram**, **27-layer AnyRes-ViT + 3D M-RoPE**, **Unchained-v5 exact BF16 16-Writer Overlay**, and **1,048,576-token context**) at datacenter-class speed — with **zero accuracy degradation (Global Nucleus Coupled Gumbel-Max `TVD = 0`)**, **expanded 24K (2080 Ti) / 64K (7900 XTX) Tier-1 VRAM KV pools**, **verified 1M (960K) cold prefill on BOTH platforms**, **hardened `tool_choice="none"` + DSML/pseudo-tool scrubbing + `high+mt30` boundary & `thinking_loop_broken` telemetry**, and **44/44 clean zero-warning / zero-spill builds across CUDA and ROCm**.
 
-> **What's New in `v1.7.3` (Zero-Leak DSML + Anti-Overthinking Root-Cause Cure · Dual-Server `16/16` DSML/Overthink + `18/18` Stress PASS · `0` Warns · `0` Spills · `0` Faults):**
-> - **Zero-Leak Universal DSML & Pseudo-Tool Cure (7/7 Adversarial DSML PASS on BOTH Platforms)**: Closed every residual DSML leak vector across logit masking, streaming holdback, `reasoning_content` scrubbing, and `has_calls=true` `clean_content` — catching pipe-only `｜DSML｜`/`|DSML|`, angle-only `<DSML|`/`</DSML|`, DeepSeek `<｜tool▁calls▁begin｜>`, and `[](/commentary` variants; added first-token `avoid_eos` on suppressed native tool calls (eliminating empty `otok=1` replies) and `GenerateOutcome::suppressed_tool_attempt` telemetry so logit-blocked tool attempts trigger honest refusal instead of 15-token half-promises; appended `extra_sys` into existing `system` messages so `tool_choice="none"`/`tools: []` always overrides user system prompts.
-> - **Overthinking ("雷霆大思考") & False Loop-Break Cure (`loop_breaks: +16/+28 → 1`)**: Removed the overly aggressive 3-word phrase rule at `n=256` that prematurely killed Collatz/Pelican CoT (causing `rtok=256 → otok=8192` content meltdowns); raised thinking soft-loop floor to `n >= 512` (`5/8`-word + `>=64%` trigram guard), added `n >= 1200` numeric-math ceiling so runaway math content meltdowns are impossible, and exempted structured SVG/XML/code from Rule 4's short `9/12`-token n-gram check (eliminating mid-SVG `fin=length` false kills!). Verified `pelican_8192_high_st` **`svg=True` (`rep5_rz=0`, `tlb=False`)**, `collatz_1_1000_high` **`'871'`**, `tb2048` **`rep5_ct=0`**, and `7900 XTX` **3× consecutive `960K` (1M) requests PASS** (`461s/382s/270s`, `0` faults) + **`105,577 tok/s` 21K Warm** + **`449.6 tok/s` C=16 Burst**!
-> - **Carried from `v1.7.2`**: Canonical Rank-Ordered Symmetric PCIe AllReduce (`7900 XTX` Echo NLL **`1.9356 → 1.8781` `-0.0574`** at zero extra PCIe bytes, `spec=T/F 100%` parity on BOTH servers, 45+ token greedy match vs `2080 Ti`), graceful `<=6`-token forced-close CoT transition, and Pelican `4096` SVG budget alignment.
+> **What's New in `v1.7.4` (Production Log Forensics & Zero-Starvation Hardening · Dual-Server `18/18` Stress + `15/15` DSML/Overthink + `10/10` Forensic PASS · `0` Warns · `0` Spills · `0` Faults):**
+> - **Mixed-Soak Long-Request Anti-Starvation Drain Gate (`87.1s / 92.4s → 10.8s / 11.2s`, `8.1×` Faster)**: Previously, a solo-only long prompt (`15K–21K` > batch stride) arriving during continuous short traffic could starve for `87–92s` because Step 2 kept admitting new short requests whenever `active_count > 0`. Adding a `5.0s` solo-starvation drain gate pauses new short admissions until the active batch drains cleanly, slashing `20.9K` soak latency to **`10.75s` (`2080 Ti`) / `11.16s` (`7900 XTX`)** with zero short-request errors.
+> - **Monotonic `OnlineDflyGate` Verify EMA (`2080 Ti` `v3: 34.9ms → 14.9ms` · `T=0.7` Prose Peak `101.4 tok/s`)**: Shared physical monotonicity & outlier capping (`max_clean_ms = 45/80ms`) across both `observe()` and `observe_tree_step()` eliminates cold/eager verify spikes that previously poisoned `v3` and pushed PAV into `M=1` (`+5–13%` real prose throughput gain; `7900 XTX` `PyExec` **`144.9 tok/s`**, `EN/CN Prose` **`85.7/84.6 tok/s`**).
+> - **Post-1M Idle Graph Re-Warmup, Concurrent Batch `cached_tokens` (`0% → 99.8%`), `/v1/models` `1M` Discovery & Extended Routes Parity**: `trim_uva_pool_if_grown()` now calls `warmup_decode_graphs()` during idle reclaim (eliminating the `3.2 tok/s` post-1M cold graph-capture stall); `ContinuousSlot::cached_tokens` now propagates Tier-3 batch hits into `usage.prompt_tokens_details.cached_tokens` (`6,689/6,705 = 99.8%` on all 4 concurrent `7900 XTX` slots, **`112,973 tok/s`** 21K warm, **`370.6 tok/s`** `C=8`); `GET /v1/models` & `/v1/models/{id}` now expose `max_model_len: 1048576` & `context_length: 1048576`; `/v1/messages` & `/v1/responses` align single-system append & `suppressed_tool_attempt` parity with `/v1/chat/completions`; and `huateng-hw-tune.service` systemd boot cycle is eliminated.
+> - **Carried from `v1.7.3` & `v1.7.2`**: Zero-leak universal DSML & anti-overthinking cure (`loop_breaks: +16 → 1`, `pelican_8192_high_st` `svg=True`, `collatz '871'`), Canonical Rank-Ordered Symmetric PCIe AllReduce (`7900 XTX` Echo NLL **`1.9356 → 1.8781`**, `spec=T/F 100%`), and `7900 XTX` **3× consecutive `960K` (1M) PASS**.
 
 > **Core Flagship Highlights (100% Live Measured on 4× RTX 2080 Ti 22GB — `v1.5.2 → v1.6.0`):**
 > - **Record Code, `T=0.7` Prose & C=16 Throughput (`TVD = 0` + 100% DDR4 Engram + Unchained-v5 `0 ms` Overlay + `v1 = 11.0 ms`)**: **`246.2 tok/s`** raw (**`229.2`** E2E) 512-tok C++20/Python codegen · **`305.0 tok/s`** cold code refactoring · **`102.0 / 104.0 tok/s`** `T=0.7` EN/ZH creative prose (**`54.8 ms`** stream TTFT) · **`112.2 / 129.4 tok/s`** EN/ZH `T=0.0` prose · **`304.6` cold / `430.2 tok/s` warm** JSON `1..100` · **`238.6` (`C=4`) / `376.6` (`C=8`) / `505.1 tok/s` (`C=16`)** live HTTP concurrency · **`4,587 tok/s`** 16-user packed prefill (`16/16` exact zero-bleed)
@@ -55,7 +56,7 @@ Everyone told you **2018 Turing GPUs are obsolete** for frontier MoE models with
 ## Live Performance & Quality Dashboard
 
 <div align="center">
-  <img src="./docs/images/benchmarks.png" alt="HuaTeng v1.7.3 Measured Performance & Quality Dashboard" width="100%"/>
+  <img src="./docs/images/benchmarks.png" alt="HuaTeng v1.7.4 Measured Performance & Quality Dashboard" width="100%"/>
 </div>
 
 ### `v1.3.2 → v1.5.2` Verified Progression (Same 4× RTX 2080 Ti 22GB Hardware, Live `huateng.service`)

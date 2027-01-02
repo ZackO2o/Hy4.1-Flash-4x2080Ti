@@ -692,7 +692,9 @@ Status OpenAIServer::serve(const std::string& host, uint16_t port,
                 std::string mid = (sp_end != std::string::npos) ? req.substr(15, sp_end - 15) : model_name;
                 if (mid == model_name) {
                     send_http_json(cfd, 200, "OK",
-                                   "{\"id\":\"" + model_name + "\",\"object\":\"model\",\"owned_by\":\"HuaTeng\"}");
+                                   "{\"id\":\"" + model_name + "\",\"object\":\"model\",\"owned_by\":\"HuaTeng\""
+                                   ",\"max_model_len\":1048576,\"context_length\":1048576"
+                                   ",\"max_input_tokens\":1048576,\"max_output_tokens\":200000}");
                 } else {
                     send_http_json(cfd, 404, "Not Found",
                                    "{\"error\":{\"message\":\"The model '" + protocol::json_escape(mid) +
@@ -704,7 +706,8 @@ Status OpenAIServer::serve(const std::string& host, uint16_t port,
                 std::ostringstream oss;
                 auto emit_model_obj = [&](const std::string& id, const std::string& owner) {
                     oss << "{\"id\":\"" << id << "\",\"object\":\"model\",\"owned_by\":\"" << owner
-                        << "\",\"max_input_tokens\":1048576,\"max_output_tokens\":200000"
+                        << "\",\"max_model_len\":1048576,\"context_length\":1048576"
+                        << ",\"max_input_tokens\":1048576,\"max_output_tokens\":200000"
                         << ",\"modalities\":[\"text\",\"image\"]"
                         << ",\"capabilities\":{\"tools\":true,\"vision\":true,\"thinking\":true,\"json_mode\":true,\"json_schema_fsm\":true,\"anthropic_messages\":true,\"responses_api\":true,\"streaming\":true}}";
                 };

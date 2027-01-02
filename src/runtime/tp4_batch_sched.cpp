@@ -901,6 +901,7 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
         std::shared_ptr<PendingHttpReq> req;
         SamplingParams eff_sp;
         std::vector<int32_t> prompt_ids;
+        int32_t cached_tokens = 0;
         int32_t pf_off = 0;
         bool pf_done = false;
         std::vector<int32_t> gen;
@@ -958,6 +959,7 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
         }
         GenerateOutcome oc;
         oc.prompt_tokens = static_cast<int32_t>(sl.prompt_ids.size());
+        oc.cached_tokens = sl.cached_tokens;
         oc.completion_tokens = static_cast<int32_t>(sl.gen.size());
         oc.reasoning_tokens = sl.think_toks;
         oc.hit_eos = hit_eos;
@@ -1040,12 +1042,12 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                     req_cv_.notify_all();
                     return;
                 }
-                // 4-tier anti-starvation priority sort (wait>=12s -> priority 0..3 -> shorter prompt)
+                // 4-tier anti-starvation priority sort (wait>=5s -> priority 0..3 -> shorter prompt)
                 const auto now_sort = std::chrono::steady_clock::now();
                 std::stable_sort(pending_reqs_.begin(), pending_reqs_.end(),
                     [&](const std::shared_ptr<PendingHttpReq>& a, const std::shared_ptr<PendingHttpReq>& b) {
-                        const bool a_starved = std::chrono::duration<double>(now_sort - a->enqueue_tp).count() >= 12.0;
-                        const bool b_starved = std::chrono::duration<double>(now_sort - b->enqueue_tp).count() >= 12.0;
+                        const bool a_starved = std::chrono::duration<double>(now_sort - a->enqueue_tp).count() >= 5.0;
+                        const bool b_starved = std::chrono::duration<double>(now_sort - b->enqueue_tp).count() >= 5.0;
                         if (a_starved != b_starved) return a_starved;
                         if (a->sp.priority != b->sp.priority) {
                             return static_cast<int32_t>(a->sp.priority) < static_cast<int32_t>(b->sp.priority);
@@ -1164,14 +1166,29 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                 std::unique_lock<std::mutex> lk(req_mu_);
                 if (pending_reqs_.empty()) break;
                 const auto now = std::chrono::steady_clock::now();
+                // Anti-starvation drain gate for non-batch-eligible (long/solo/JSON-FSM) requests:
+                // if any queued solo-only request has waited >= 5.0 s while a batch is active, pause
+                // admitting new short requests so active_count drains cleanly to 0 instead of starving
+                // the long request for 80-90 s under continuous short load!
+                if (active_count > 0) {
+                    bool solo_starved = false;
+                    for (const auto& r : pending_reqs_) {
+                        if (!is_batch_eligible(*r, cur_uva_stride) &&
+                            std::chrono::duration<double>(now - r->enqueue_tp).count() >= 5.0) {
+                            solo_starved = true;
+                            break;
+                        }
+                    }
+                    if (solo_starved) break;
+                }
                 int pick = -1;
                 int32_t best_prio = 99;
                 size_t best_len = SIZE_MAX;
-                // First honor starvation guard: any eligible request waiting >= 12 s goes immediately.
+                // First honor starvation guard: any eligible request waiting >= 5 s goes immediately.
                 for (size_t i = 0; i < pending_reqs_.size(); ++i) {
                     if (!is_batch_eligible(*pending_reqs_[i], cur_uva_stride)) continue;
                     double wait_s = std::chrono::duration<double>(now - pending_reqs_[i]->enqueue_tp).count();
-                    if (wait_s >= 12.0) { pick = static_cast<int>(i); break; }
+                    if (wait_s >= 5.0) { pick = static_cast<int>(i); break; }
                 }
                 // Otherwise pick highest priority (0=CRITICAL .. 3=BACKGROUND), breaking ties by shortest prompt (SRTF).
                 if (pick < 0) {
@@ -1275,6 +1292,7 @@ void Hy41Tp4Runner::run_continuous_scheduler() {
                     matched_t3 >= 64) {
                     sl.pf_off = matched_t3;
                     sl.cur_pos = matched_t3;
+                    sl.cached_tokens = matched_t3;
                 }
             }
             sl.in_thinking = cand->sp.enable_thinking;

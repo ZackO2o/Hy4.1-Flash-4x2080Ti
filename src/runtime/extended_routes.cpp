@@ -63,6 +63,16 @@ struct ResponsesStore {
     }
 };
 
+void append_or_prepend_system(std::vector<ChatMessage>& msgs, const std::string& note) {
+    if (note.empty()) return;
+    if (!msgs.empty() && msgs.front().role == "system") {
+        if (!msgs.front().content.empty()) msgs.front().content += "\n\n";
+        msgs.front().content += note;
+    } else {
+        msgs.insert(msgs.begin(), {"system", note, "", "", {}});
+    }
+}
+
 } // namespace
 
 OpenAIServer::ExtraRouteHandler make_extended_route_handler(
@@ -332,13 +342,13 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
                             if (m.role == "tool" || !m.tool_calls.empty()) { has_prior_tool_msg = true; break; }
                         }
                         if (!has_prior_tool_msg) tool_defs.clear();
-                        msgs.insert(msgs.begin(), {"system", "Tool calling is disabled for this turn (tool_choice=\"none\"). Do NOT call any function, do NOT say you will call a tool, and do NOT output tool-call JSON or markup. Answer the user directly in plain text.", "", "", {}});
+                        append_or_prepend_system(msgs, "Tool calling is disabled for this turn (tool_choice=\"none\"). Do NOT call any function, do NOT say you will call a tool, and do NOT output tool-call JSON or markup. Answer the user directly in plain text.");
                     } else if (tc_type == "any" && !tool_defs.empty()) {
-                        msgs.insert(msgs.begin(), {"system", "You MUST call at least one of the provided functions in your response.", "", "", {}});
+                        append_or_prepend_system(msgs, "You MUST call at least one of the provided functions in your response.");
                     } else if (tc_type == "tool" && !tool_defs.empty()) {
                         std::string forced = top_json_str(tc_obj, "name", "");
                         if (!forced.empty()) {
-                            msgs.insert(msgs.begin(), {"system", "You MUST call the function \"" + forced + "\" in your response.", "", "", {}});
+                            append_or_prepend_system(msgs, "You MUST call the function \"" + forced + "\" in your response.");
                         }
                     }
                 }
@@ -431,7 +441,8 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
             const bool has_calls = finalize_assistant_reply(
                 reply, enable_think, rsp.stop_sequences,
                 allow_tools_exec, !allow_tools_exec, &tool_param_types,
-                reasoning_str, content_str, parsed_calls, stopped);
+                reasoning_str, content_str, parsed_calls, stopped,
+                oc.suppressed_tool_attempt);
 
             const std::string msg_id = "msg_ht_" + std::to_string(req_id_seq.fetch_add(1, std::memory_order_relaxed));
             const char* stop_reason = has_calls ? "tool_use" : (stopped ? "stop_sequence" : ((oc.hit_length || oc.hit_loop) ? "max_tokens" : "end_turn"));
@@ -550,7 +561,7 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
                 msgs = prev.history;
             }
             std::string instr = top_json_str(body, "instructions", "");
-            if (!instr.empty()) msgs.insert(msgs.begin(), {"system", instr, "", "", {}});
+            if (!instr.empty()) append_or_prepend_system(msgs, instr);
 
             // Parse `input`: string OR array of message items
             size_t ins = 0, ine = 0;
@@ -618,7 +629,7 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
                         out_body = make_openai_error_json(rf_err, "invalid_request_error", rf_code);
                         return true;
                     }
-                    if (!rf_hint.empty()) msgs.insert(msgs.begin(), {"system", rf_hint, "", "", {}});
+                    if (!rf_hint.empty()) append_or_prepend_system(msgs, rf_hint);
                 }
             }
 
@@ -657,7 +668,8 @@ OpenAIServer::ExtraRouteHandler make_extended_route_handler(
             const bool has_calls = finalize_assistant_reply(
                 reply, resp_enable_think, rsp.stop_sequences,
                 !resp_tool_defs.empty(), true, &resp_tool_param_types,
-                reasoning_str, content_str, parsed_calls, resp_stopped);
+                reasoning_str, content_str, parsed_calls, resp_stopped,
+                oc.suppressed_tool_attempt);
 
             const int64_t now_ts = std::chrono::duration_cast<std::chrono::seconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count();
