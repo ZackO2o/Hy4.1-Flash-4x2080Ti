@@ -687,7 +687,12 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (!extra_sys.empty()) {
-                    msgs.insert(msgs.begin(), {"system", extra_sys, "", "", {}});
+                    if (!msgs.empty() && (msgs[0].role == "system" || msgs[0].role == "developer")) {
+                        if (!msgs[0].content.empty()) msgs[0].content += "\n\n";
+                        msgs[0].content += extra_sys;
+                    } else {
+                        msgs.insert(msgs.begin(), {"system", extra_sys, "", "", {}});
+                    }
                 }
 
                 pr.req_sp = sp;
@@ -992,7 +997,8 @@ int main(int argc, char** argv) {
                              tool_span_buf.find("</tool_call>") != std::string::npos ||
                              tool_span_buf.find("</function_calls>") != std::string::npos ||
                              tool_span_buf.find("</|DSML|function_calls>") != std::string::npos ||
-                             tool_span_buf.find("</\xef\xbd\x9c" "DSML" "\xef\xbd\x9c" "function_calls>") != std::string::npos)) {
+                             tool_span_buf.find("</\xef\xbd\x9c" "DSML" "\xef\xbd\x9c" "function_calls>") != std::string::npos ||
+                             tool_span_buf.find("</dsml:function_calls>") != std::string::npos)) {
                             in_tool_call_span = false;
                             tool_span_buf.clear();
                         }
@@ -1018,15 +1024,19 @@ int main(int argc, char** argv) {
                             size_t erase_len = mlen;
                             if (is_dsml_head) {
                                 size_t gt = pending_utf8.find('>', cut + mlen);
-                                if (gt == std::string::npos && (pending_utf8.size() - cut) < 160) {
+                                size_t fgt = pending_utf8.find("\xef\xbc\x9e", cut + mlen);
+                                const bool has_fgt = (fgt != std::string::npos && (gt == std::string::npos || fgt < gt));
+                                const size_t end_pos = has_fgt ? fgt : gt;
+                                const size_t end_w = has_fgt ? 3 : 1;
+                                if (end_pos == std::string::npos && (pending_utf8.size() - cut) < 160) {
                                     if (cut > 0) {
                                         if (!flush_delta(pending_utf8.substr(0, cut), true)) return false;
                                         pending_utf8.erase(0, cut);
                                     }
                                     return true;
                                 }
-                                if (gt != std::string::npos && (gt - cut) <= 160) {
-                                    erase_len = (gt + 1) - cut;
+                                if (end_pos != std::string::npos && (end_pos - cut) <= 160) {
+                                    erase_len = (end_pos + end_w) - cut;
                                 }
                             }
                             if (cut > 0) {
@@ -1148,10 +1158,10 @@ int main(int argc, char** argv) {
                     std::string fallback = strip_hy41_tool_blocks(tool_span_buf, true);
                     if (!fallback.empty()) (void)flush_delta(fallback, false);
                 }
-                if (!pr.has_tools && !has_parsed_calls && !hit_stop_seq && !content_str.empty()) {
+                if (!pr.has_tools && !has_parsed_calls && !hit_stop_seq) {
                     const std::string stripped_ct = strip_hy41_tool_blocks(content_str, true);
                     const bool actually_stripped = (stripped_ct.size() != content_str.size());
-                    if (actually_stripped) {
+                    if (actually_stripped || outcome.suppressed_tool_attempt) {
                         auto has_refusal = [](const std::string& s) {
                             std::string lo;
                             lo.reserve(s.size());
@@ -1165,7 +1175,7 @@ int main(int argc, char** argv) {
                         };
                         if (!emitted_any_content && stripped_ct.empty()) {
                             (void)flush_delta("I cannot execute tool calls or run external commands in this session because no tools are available.", false);
-                        } else if (stripped_ct.size() < 160 && !has_refusal(stripped_ct)) {
+                        } else if (stripped_ct.size() < 200 && !has_refusal(stripped_ct)) {
                             (void)flush_delta("\n\nI cannot execute tool calls or run external commands in this session because no tools are available.", false);
                         }
                     }
@@ -1343,7 +1353,8 @@ int main(int argc, char** argv) {
                     const bool has_parsed_calls = finalize_assistant_reply(
                         reply, pr.enable_thinking, pr.req_sp.stop_sequences,
                         pr.has_tools, pr.req_sp.suppress_tool_tags, &pr.tool_param_types,
-                        reasoning_str, content_str, parsed_calls, stopped);
+                        reasoning_str, content_str, parsed_calls, stopped,
+                        outcome.suppressed_tool_attempt);
                     const char* fin_reason = has_parsed_calls ? "tool_calls"
                                            : ((outcome.hit_loop || (outcome.hit_length && !stopped)) ? "length" : "stop");
                     static const bool s_log_req_ns = []() {

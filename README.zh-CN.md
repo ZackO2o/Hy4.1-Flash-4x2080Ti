@@ -6,18 +6,18 @@
   <a href="./README.ja.md">日本語</a>
 </p>
 
-<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.7.2 — 4× RTX 2080 Ti PK 4× RX 7900 XTX 双平台满血运行 Hy4.1-Flash" width="100%"/>
+<img src="./docs/images/hero_banner.png" alt="HuaTeng v1.7.3 — 4× RTX 2080 Ti PK 4× RX 7900 XTX 双平台满血运行 Hy4.1-Flash" width="100%"/>
 
 <br/><br/>
 
-# HuaTeng (`v1.7.2`)
+# HuaTeng (`v1.7.3`)
 
-### **同一引擎 · 规范序对称 PCIe AllReduce（7900 XTX NLL 直降 `-0.0574` · 双机 `spec=T/F` 100% 一致）· 三条底线对齐（`1M` · `Unchained-v5` 锁定 · `TVD=0`）· 7900 XTX `103.7K` 热恢复 / `364.7` C=8 / `443.4` C=16 PK 2080 Ti `96.9K` 热恢复 / `452.0` C=16 / `155.6` PyExec — 双机 18/18 + 13/13 GOLD + 3/3 全绿！**
+### **同一引擎 · 零泄漏 DSML 与防“雷霆大思考”彻底治本（`loop_breaks: +16→1`）· 规范序对称 PCIe AR（`-0.0574` NLL · `spec=T/F` 100%）· 三条底线对齐（`1M` · `Unchained-v5` 锁定 · `TVD=0`）· 7900 XTX `105.6K` 热恢复 / `449.6` C=16 Burst / `1M` 连续 3× 通关 — 双机 18/18 + 16/16 全绿！**
 
 *100% 原创纯血 C++20 / CUDA SM75 / AMD ROCm RDNA 3 HIP 推理引擎，专为 `Tencent-Hunyuan/Hy4.1-flash-INT4` 从零打造。零 Python、零 PyTorch、零寄存器溢出、无损精度（TVD = 0）、Token 级零标签泄漏。*
 
 <p>
-  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti-PK-4x7900XTX/releases/tag/v1.7.2"><img src="https://img.shields.io/badge/正式发行-v1.7.2-00e5ff?style=for-the-badge" alt="Release v1.7.2"/></a>
+  <a href="https://github.com/ZackO2o/Hy4.1-Flash-4x2080Ti-PK-4x7900XTX/releases/tag/v1.7.3"><img src="https://img.shields.io/badge/正式发行-v1.7.3-00e5ff?style=for-the-badge" alt="Release v1.7.3"/></a>
   <img src="https://img.shields.io/badge/NVIDIA_CUDA-4x_RTX_2080_Ti_SM75-10d994?style=for-the-badge&logo=nvidia&logoColor=white" alt="CUDA SM75"/>
   <a href="#amd-radeon-rx-7900-xtxrdna-3-gfx1100双三四卡专版"><img src="https://img.shields.io/badge/AMD_ROCm_7.1-2%2F3%2F4x_RX_7900_XTX_gfx1100-ff3b5c?style=for-the-badge&logo=amd&logoColor=white" alt="AMD ROCm RDNA 3"/></a>
   <img src="https://img.shields.io/badge/内核审计-0_Spills_|_0_警告-3898ff?style=for-the-badge" alt="0 Spills"/>
@@ -37,12 +37,10 @@
 
 没有一行抄袭、没有一行 Python/PyTorch 胶水层，完全使用 **100% 原创 C++20 + 手写 SM75 PTX CUDA / AMD ROCm RDNA 3 HIP 内核**，将 4 张 22GB 魔改 **RTX 2080 Ti**（`88 GiB` 总显存 + `192–256 GB` ECC DDR4 内存 + 双路 NVLink）与 **2/3/4× AMD RX 7900 XTX 24GB（`96 GiB` 总显存）** 的每一份带宽和算力榨干到物理极限：完整跑通 **`Tencent-Hunyuan/Hy4.1-flash-INT4`**（全量 63.5B 参数 + 118.2 GiB 4 层 DDR4 Engram + 27 层 AnyRes-ViT 视觉 + `Unchained-v5` 精确 BF16 16-Writer 无审查覆盖 + 1,048,576 超长上下文），实现**全局 Nucleus 耦合 Gumbel-Max 无损校验（`TVD = 0`）**、**24K (2080 Ti) / 64K (7900 XTX) 大显存 Tier-1 KV 池**、**双平台 1M 超长上下文冷启实测全通**、**全链路生产质量门禁（`tool_choice="none"`、DSML/伪工具清洗、`high+mt30` 边界、`thinking_loop_broken` 遥测）**，以及 **44/44 全量源码双平台 0 警告 0 溢出编译**！
 
-> **`v1.7.2` 双机质量稳定性彻底治本（规范序对称 PCIe AllReduce 突破 · 双机 `18/18` 全量压测 + `13/13` GOLD 质量 + `3/3` 专项回归 0 失败 · `0` 警告 · `0` 溢出）：**
-> - **核心突破 — 规范序对称 PCIe AllReduce（4× 7900 XTX NLL 暴降 `-0.0574` · 零额外 PCIe 流量！）**：彻底查清并根除 `pcie_only_` 路径中 Decode（本卡 `FP32` + 邻卡 `FP16`）与 Prefill（本卡 `FP32` + 邻卡 `G128-INT8`）跨卡归约不对称导致的 `~0.5%` 隐状态偏差——该微小偏差会在 512 专家 Top-16 副本路由器边界触发“跨卡路由分叉（GPU 0 算专家 A、GPU 1 算专家 B 后直接相加）”。改为全部 GPU 按规范卡序 `r = 0..N-1` 对完全一致的量化操作数规约，保证 **100% 跨卡逐比特一致**：`7900 XTX` Echo NLL 从 **`1.935555 → 1.878123`（直降 `-0.0574`**, 优于 `2080 Ti` 的 `1.917260`！），双机 `spec=False == spec=True` 全部 **`True`**，跨平台贪心解码首字差异从 **char `0` 推远至 char `177`**（前 45+ Token 逐字完全一致）！
-> - **强制收尾优雅过渡 & `Pelican 4096` 思考预算对齐**：新增 `<=6` Token 强制闭合过渡提示（`"\nFinal answer:\n"` + `</think:opensource>`），命中预捕获 `Verify{6,7}` 零退化且彻底杜绝 CoT 泄漏到正文（`Collatz high` `4096/8192` **4/4 精确 `'871'`**，`fin=stop`）；收紧 `2K..6K` SVG 请求 `medium/high` 思考封顶 `<=320`（`pelican_4096` 三档 **6/6 全通**且 `</svg>` 完整闭合）。
-> - **单调防跳步双语复读熔断 & `"tools": []` DSML 空头承诺清除**：将 `(n & 31) == 0` 改为单调步进 `next_soft_loop_n += 24`，彻底免疫投机 `+1..+7` 跳步绕过；新增中英文短语复读守卫并精准豁免 SVG/代码及高数字密度数学推导（`digit_words >= 22%`），`tb2048` 连续 4 轮实测 **`rep5 = 0`**（原 `rep5=76`！）；显式 `"tools": []` 注入无工具约束并在剔除伪工具标签后替换空头承诺（**4/4 DSML 零泄漏全通**）。
-> - **双机 `v1.7.2` 满血实测**：`2080 Ti` 再破纪录——`21K` 热恢复 **`96,907 tok/s`（`218.5 ms`）** / **`155.6` PyExec** / **`147.6` LRU** / **`452.0` C=16**；`7900 XTX` 达 **`103,656 tok/s`（`204.3 ms`）** / **`4,835` 96K 针** / **`364.7` C=8** / **`443.4` C=16 Burst**，双机 `18/18 + 13/13 + 3/3` 全绿且 **`faults = 0`**！
-> - **延续 `v1.7.1` 核心治本**：`dfly_batch_graphs_` 悬空 UVA 指针根除（`0` CUDA/HIP 700）、并发 PCIe-UVA 槽位限流（`15.4K+4×短并发` 提速 `4.5×`）、`24K–1M` L1-UVA 热缓存自动晋升 Hot-VRAM（`139.9 / 144.7 tok/s`）、`1M` 后异步回温 Engram 与 `101 ms` 错峰零拷贝切换。
+> **`v1.7.3` 零泄漏 DSML 与防“雷霆大思考”彻底治本（双机 `16/16` DSML+雷霆专项 + `18/18` 生产压测 0 失败 · `0` 警告 · `0` 溢出 · `0` 故障）：**
+> - **零泄漏全变体 DSML / 伪工具彻底封死（双机 7/7 对抗全通）**：从 Logit 级掩码、SSE 留滞缓冲、`reasoning_content` 清洗到 `has_calls=true` 的 `clean_content` 全链路补齐无前导 `<` 的 `｜DSML｜`/`|DSML|`、无前导竖线的 `<DSML|`/`</DSML|`、`<｜tool▁calls▁begin｜>` 与 `[](/commentary` 拦截；为首 Token 屏蔽工具调用补齐 `avoid_eos` 消除 `otok=1` 空回复，新增 `suppressed_tool_attempt` 遥测确保 Logit 拦截后自动触发诚实拒答而非 15 Token 半截空承诺；并将 `extra_sys` 追加至已有 `system` 末尾确保覆盖用户系统提示。
+> - **彻底根治“雷霆大思考”与循环误杀（`loop_breaks: +16/+28 → 1`）**：移除 `n=256` 过激 3-gram 规则杜绝考拉兹/Pelican 正常思考被误杀（消除 `rtok=256 → otok=8192` 85 秒正文雪崩），思考软循环门槛升至 `n >= 512`（5/8-gram + `>=64%` trigram 冗余），同时为含数字推导补上 `n >= 1200` 上界兜底，并给 Rule 4 补齐结构化 SVG/XML/代码豁免消除 SVG 中途误杀（`pelican_8192_high_st` 双机 `svg=True`、`rep5_rz=0`、`tlb=False`；`collatz_1_1000` 双机 `'871'`；`tb2048` `rep5_ct=0`）。`7900 XTX` 实盘连过 **3 次 `960K`（1M）请求（461s/382s/270s，0 故障）**，21K 热恢复 **`105,577 tok/s`**，C=16 Burst **`449.6 tok/s`**！
+> - **延续 `v1.7.2` 核心突破**：规范序对称 PCIe AllReduce（`7900 XTX` Echo NLL **`1.9356 → 1.8781` `-0.0574`**，双机 `spec=T/F` 100% 一致，前 45+ Token 与 `2080 Ti` 逐字对齐）、`<=6` Token 强制闭合过渡提示与 `Pelican 4096` 思考封顶对齐。
 
 > **核心实测数据一览（4× RTX 2080 Ti 22GB `v1.5.2 → v1.6.0` 线上全栈实测）：**
 > - **代码、创意散文与高并发全线破纪录（`TVD = 0` + 100% DDR4 常驻 Engram + `Unchained-v5` 0ms 覆盖 + `v1 = 11.0 ms`）**：512-tok 代码生成 **`246.2 tok/s`**（端到端 **`229.2`**）；冷启代码重构 **`305.0 tok/s`**；`T=0.7` 中英创意散文 **`104.0 / 102.0 tok/s`**（流式首字 **`54.8 ms`**）；`T=0.0` 中英散文 **`129.4 / 112.2 tok/s`**；JSON `1..100` 冷 **`304.6`** / 热 **`430.2 tok/s`**；**线上 HTTP `C=4` `238.6` / `C=8` `376.6` / `C=16` `505.1 tok/s`**；**单次发射 Varlen Packed C=16 Prefill 达 `4,587 tok/s`（`16/16` 精确零串话）**
@@ -59,7 +57,7 @@
 ## 实测性能与质量全景看板
 
 <div align="center">
-  <img src="./docs/images/benchmarks.png" alt="HuaTeng v1.7.2 实测性能与质量看板" width="100%"/>
+  <img src="./docs/images/benchmarks.png" alt="HuaTeng v1.7.3 实测性能与质量看板" width="100%"/>
 </div>
 
 ### `v1.3.2 → v1.5.2` 同硬件线上实测跃升对照表（`huateng.service`）
@@ -124,7 +122,7 @@ HuaTeng 旗舰 CUDA 路线针对高性价比双路平台 + 4 张魔改 22GB 图�
 ## 系统架构与 6 阶段运行逻辑详解
 
 <div align="center">
-  <img src="./docs/images/architecture.png" alt="HuaTeng v1.7.2 硬件拓扑与 6 阶段运行架构图" width="100%"/>
+  <img src="./docs/images/architecture.png" alt="HuaTeng v1.7.3 硬件拓扑与 6 阶段运行架构图" width="100%"/>
 </div>
 
 一条请求从进入 HTTP 网关到输出最后一个 Token，在 HuaTeng `v1.5.2` 内部按以下 **6 个严密协同的阶段**运转：
@@ -175,11 +173,11 @@ HuaTeng 旗舰 CUDA 路线针对高性价比双路平台 + 4 张魔改 22GB 图�
 | **创意散文 (`T=0.7` v1.7.2)** | **`89.0` EN · `90.0` CN**（峰值 `104.0`） | **`80.5` EN · `80.5` CN**（NLL 直降 `-0.0574`！） | `87.8` ZH · `70.0` `T=0.7` 流式（`94ms`） | `54.3` ZH / `54.0` EN（`T=0.0`） |
 | **投机代码生成 (`T=0.0` v1.7.2)** | **`155.6` Py / `147.6` LRU（`246.2` 8K）** | **`139.1` Py / `117.5` LRU（峰值 `194.9`）** | `95.7` HTTP / `102.4` Suite / `141.0` LRU | `55.2–56.2 tok/s` |
 | **错峰并发插队 / Batch 尾流** | **`101–111 ms` 插队 · `137.3` 尾流（`2.1×`）** | **`101–120 ms` 插队 · `123.0` 尾流（`2.0×`）** | 零拷贝 Slot-0 切换 | 零拷贝 Slot-0 切换 |
-| **独立并发 `Unique C=4 / 8 / 16`** | **`222.9` / `321.5` / `452.0`（峰值 `480.0`）** | **`221.7` / `364.7` / `417.5`（突发 `443.4`）** | `172.6–188.8`（`C=4`）/ `266.9`（`C=8`） | `81.9`（`C=4`）/ `103.3`（`C=8`） |
-| **持续混合 `3×C=8` / 共享 `C=4`** | **`283.5 tok/s`** · `865.8 ms`（`4/4`） | **`289.2 tok/s`** · **`782.3 ms`（`4/4`）** | — | — |
-| **冷启三针 (`28.6K / 115.6K / 1M`)** | **`4,284` / `4,530`** · **`1M` 3/3 全中** | **`4,840`（21K）/ `4,835`（115K）** · **`1M` 通关！** | `3,477–3,626`（`3/3`）· `3,929` @ 4K | `1,334`（`2K`）/ `1,825`（`4K`） |
-| **Tier-3 21K 热恢复 / 24K L1 热解码** | **`96,907 tok/s`**（`218.5ms` 新高！）· **`139.9`** | **`103,656 tok/s`**（`204.3ms`！）· **`144.7`** | `99.8%` Tier-3（`5.81 ms`）· `25,710` @ 4K | `4,754`（`2K`）/ `8,922`（`4K`） |
-| **Echo NLL 与 `v1.7.2` 全栈审计** | **`1.917` NLL · 18/18 + 13/13 + 3/3 PASS** | **`1.878` NLL（`spec=T/F`）· 18/18 + 13/13 + 3/3** | **15/15 PASS** · `0` 警告 · `0` 溢出 | **NextTok `45813`/`54403` 逐位一致** |
+| **独立并发 `Unique C=4 / 8 / 16`** | **`222.9` / `321.5` / `452.0`（峰值 `480.0`）** | **`221.7` / `364.9` / `436.5`（突发 `449.6`）** | `172.6–188.8`（`C=4`）/ `266.9`（`C=8`） | `81.9`（`C=4`）/ `103.3`（`C=8`） |
+| **持续混合 `3×C=8` / 共享 `C=4`** | **`283.5 tok/s`** · **`762.8 ms`（`4/4`）** | **`294.4 tok/s`** · **`782.3 ms`（`4/4`）** | — | — |
+| **冷启三针 (`28.6K / 115.6K / 1M`)** | **`4,284` / `4,530`** · **`1M` 3/3 全中** | **`4,450` / `4,849`** · **`1M` 连续 3× 通关！** | `3,477–3,626`（`3/3`）· `3,929` @ 4K | `1,334`（`2K`）/ `1,825`（`4K`） |
+| **Tier-3 21K 热恢复 / 24K L1 热解码** | **`96,907 tok/s`**（`218.5ms`！）· **`139.9`** | **`105,577 tok/s`**（`200.6ms` 新高！）· **`144.7`** | `99.8%` Tier-3（`5.81 ms`）· `25,710` @ 4K | `4,754`（`2K`）/ `8,922`（`4K`） |
+| **Echo NLL 与 `v1.7.3` 全栈审计** | **`1.917` NLL · 18/18 + 16/16 PASS（`lb=2`）** | **`1.878` NLL · 18/18 + 16/16 PASS（`lb=1`）** | **15/15 PASS** · `0` 警告 · `0` 溢出 | **NextTok `45813`/`54403` 逐位一致** |
 
 ### AMD RDNA 3 专属硬件拓扑与 2 / 3 / 4 卡配方总览
 
@@ -264,7 +262,7 @@ sudo ./scripts/hw_tune.sh
 
 ### 5. 健康检查与 API 调用
 ```bash
-# 1. 健康检查（返回 version: "1.7.2"、缓存命中与看门狗全量遥测）
+# 1. 健康检查（返回 version: "1.7.3"、缓存命中与看门狗全量遥测）
 curl -s http://127.0.0.1:8080/health | jq .
 
 # 2. 查看模型列表（仅开放单一默认无审查模型 Hy4.1-flash-INT4）

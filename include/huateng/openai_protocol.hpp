@@ -120,7 +120,8 @@ bool finalize_assistant_reply(const std::string& raw_reply,
                               std::string& out_reasoning,
                               std::string& out_content,
                               std::vector<ToolCallItem>& out_calls,
-                              bool& out_stopped);
+                              bool& out_stopped,
+                              bool suppressed_tool_attempt = false);
 
 } // namespace protocol
 } // namespace huateng

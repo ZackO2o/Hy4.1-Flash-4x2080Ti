@@ -54,6 +54,8 @@ struct SamplingParams {
     std::function<bool()> cancel_check; // returns true if client TCP socket closed (<250ms reclaim!)
     std::function<void()> keepalive_tick; // emits SSE `: keepalive\n\n` every ~5s during long prefill/tool spans
     bool suppress_tool_tags = false;
+    // Set to true by sampler/verifier if a native or drifted tool-call token was masked while suppress_tool_tags=true.
+    bool* suppressed_tool_hit = nullptr;
     // Opt-in pre-prefill noise stripping & 0-ULP confidence hallucination audit (OFF by default!)
     bool strip_noise_prefill = false;
     bool confidence_audit = false;
@@ -150,6 +152,16 @@ public:
             return (j > 0 && is_open_angle(prev_toks[j - 1]));
         };
 
+        auto has_angle_or_pipe_prefix = [&](size_t end_idx) -> bool {
+            if (end_idx == 0) return false;
+            size_t j = end_idx;
+            if (j > 0 && is_ws_tok(prev_toks[j - 1])) --j;
+            if (j == 0) return false;
+            const int32_t t = prev_toks[j - 1];
+            if (t == 113735 || is_pipe_tok(t) || is_open_angle(t)) return true; // '<|', '|', '｜', '<', '</'
+            return false;
+        };
+
         if (is_call_kw || is_ds_kw) {
             return has_angle_pipe_prefix(n_prev);
         }
@@ -175,9 +187,10 @@ public:
             }
             return false;
         }
-        // `ML` / `ml` immediately after `DS`/` DS`/`ds`/` ds`/`Ds` preceded by `<|` / `< |` / `}< |` / `<｜` / `＜｜`
-        if (p1 == 6881 || p1 == 24102 || p1 == 8117 || p1 == 29180 || p1 == 46073) {
-            return has_angle_pipe_prefix(n_prev - 1);
+        // `ML` / `ml` immediately after `DS`/` DS`/`ds`/` ds`/`Ds`/`DSM` preceded by `<|` / `<｜` / `<` / `</` / `|` / `｜`
+        // (Zero false positives on prose while blocking `<DSML|`, `</DSML|`, `<dsml:`, `|DSML|`, `｜DSML｜` at logit level!)
+        if (p1 == 6881 || p1 == 24102 || p1 == 8117 || p1 == 29180 || p1 == 46073 || p1 == 67876 || p1 == 92195) {
+            return has_angle_or_pipe_prefix(n_prev - 1);
         }
         return false;
     }

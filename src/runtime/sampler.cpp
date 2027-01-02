@@ -34,6 +34,18 @@ int32_t TokenSampler::sample(std::vector<float>& logits,
     {
         const int32_t* hptr = history.empty() ? nullptr : history.data();
         const size_t hsz = history.size();
+        // Check raw top-1 before masking so we record suppressed tool attempts & avoid premature EOS (otok=1 empty reply!)
+        int32_t raw_top = 0;
+        if (params.suppress_tool_tags) {
+            float raw_mv = logits[0];
+            for (int32_t i = 1; i < V; ++i) {
+                if (logits[i] > raw_mv) { raw_mv = logits[i]; raw_top = i; }
+            }
+            if (is_native_tool_token(raw_top) || is_drifted_tool_drift_token(raw_top, hptr, hsz)) {
+                if (params.suppressed_tool_hit) *params.suppressed_tool_hit = true;
+                if (hsz < 64 && 120025 < V) logits[120025] = -1e9f;
+            }
+        }
         if (!params.enable_thinking) {
             if (120029 < V) logits[120029] = -1e9f;
             if (120030 < V) logits[120030] = -1e9f;
@@ -162,7 +174,7 @@ int32_t TokenSampler::sample_top256_coupled_gumbel(
         // If top-1 before suppression was a native tool call while still early (<64 tok), also suppress
         // premature EOS (120025) on this step so the model doesn't stop mid-sentence after ":".
         bool raw_top_was_tool = false;
-        if (params.suppress_tool_tags && hsz < 64) {
+        if (params.suppress_tool_tags) {
             float mx_v = -1e30f;
             int32_t mx_id = -1;
             for (int32_t i = 0; i < count; ++i) {
@@ -171,7 +183,9 @@ int32_t TokenSampler::sample_top256_coupled_gumbel(
                     mx_id = cands[i].second;
                 }
             }
-            raw_top_was_tool = is_native_tool_token(mx_id);
+            const bool is_tool_attempt = is_native_tool_token(mx_id) || is_drifted_tool_drift_token(mx_id, hptr, hsz);
+            if (is_tool_attempt && params.suppressed_tool_hit) *params.suppressed_tool_hit = true;
+            raw_top_was_tool = (hsz < 64 && is_tool_attempt);
         }
         for (int32_t i = 0; i < count; ++i) {
             if (is_suppressed_special_token(cands[i].second, params.suppress_tool_tags, params.enable_thinking, hptr, hsz) ||

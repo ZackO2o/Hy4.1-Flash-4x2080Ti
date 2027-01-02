@@ -642,11 +642,26 @@ bool match_drifted_tag_at(const std::string& s, size_t pos, size_t& out_len, Dri
     bool is_close = false;
     if (i < n && s[i] == '/') { is_close = true; ++i; }
 
-    // <dsml: / </dsml:
-    if (eq_ci_ascii(s, i, "dsml:", 5)) {
-        out_len = (i + 5) - pos;
-        out_kind = is_close ? DriftedTagKind::DSML_CLOSE : DriftedTagKind::DSML_OPEN;
-        return true;
+    // <dsml: / </dsml: / <DSML| / </DSML| / <DSML｜ / </DSML｜ / <DSML> / </DSML>
+    if (eq_ci_ascii(s, i, "dsml", 4)) {
+        size_t j = i + 4;
+        if (j < n && s[j] == ':') {
+            out_len = (j + 1) - pos;
+            out_kind = is_close ? DriftedTagKind::DSML_CLOSE : DriftedTagKind::DSML_OPEN;
+            return true;
+        }
+        skip_drifted_ws(s, j);
+        size_t padv2 = 0, cadv = 0;
+        if (match_pipe_at(s, j, padv2)) {
+            out_len = (j + padv2) - pos;
+            out_kind = is_close ? DriftedTagKind::DSML_CLOSE : DriftedTagKind::DSML_OPEN;
+            return true;
+        }
+        if (match_close_angle_at(s, j, cadv)) {
+            out_len = (j + cadv) - pos;
+            out_kind = is_close ? DriftedTagKind::DSML_CLOSE : DriftedTagKind::DSML_OPEN;
+            return true;
+        }
     }
 
     skip_drifted_ws(s, i);
@@ -654,6 +669,13 @@ bool match_drifted_tag_at(const std::string& s, size_t pos, size_t& out_len, Dri
     if (!match_pipe_at(s, i, padv)) return false;
     i += padv;
     skip_drifted_ws(s, i);
+
+    // Keyword 0: DeepSeek/Kimi native tool markers `<｜tool▁calls▁begin｜>` / `<|tool_call_begin|>` / `<|tool_calls_`
+    if (eq_ci_ascii(s, i, "tool\xe2\x96\x81", 7) || eq_ci_ascii(s, i, "tool_call", 9)) {
+        out_len = i - pos;
+        out_kind = is_close ? DriftedTagKind::DSML_CLOSE : DriftedTagKind::DSML_OPEN;
+        return true;
+    }
 
     // Keyword 1: `调用` (6 UTF-8 bytes) -> optional spaces + closing pipe + optional spaces + `>`/`＞`
     if (i + 6 <= n && s.compare(i, 6, "\xe8\xb0\x83\xe7\x94\xa8") == 0) {
@@ -698,10 +720,15 @@ bool is_drifted_tag_prefix_at(const std::string& s, size_t pos) {
     if (i == n) return true;
     if (s[i] == '/') { ++i; if (i == n) return true; }
 
-    // Prefix of `dsml:`
+    // Prefix of `dsml:` / `dsml|` / `dsml｜` / `dsml>`
     {
         const size_t rem = n - i;
-        if (rem < 5 && eq_ci_ascii(s, i, "dsml:", rem)) return true;
+        if (rem < 4 && eq_ci_ascii(s, i, "dsml", rem)) return true;
+        if (rem >= 4 && eq_ci_ascii(s, i, "dsml", 4)) {
+            size_t j = i + 4;
+            skip_drifted_ws(s, j);
+            if (j == n || is_pipe_partial_at_end(s, j) || is_close_angle_partial_at_end(s, j)) return true;
+        }
     }
 
     skip_drifted_ws(s, i);
@@ -732,13 +759,16 @@ bool is_drifted_tag_prefix_at(const std::string& s, size_t pos) {
             }
         }
     }
-    // Proper prefix of `DSML` or full `DSML` awaiting closing pipe
+    // Proper prefix of `DSML` or full `DSML` awaiting closing pipe, or `tool▁` / `tool_call`
     if (rem < 4) {
-        if (eq_ci_ascii(s, i, "dsml", rem)) return true;
+        if (eq_ci_ascii(s, i, "dsml", rem) || eq_ci_ascii(s, i, "tool", rem)) return true;
     } else if (eq_ci_ascii(s, i, "dsml", 4)) {
         size_t j = i + 4;
         skip_drifted_ws(s, j);
         if (j == n || is_pipe_partial_at_end(s, j)) return true;
+    } else if ((rem < 7 && eq_ci_ascii(s, i, "tool\xe2\x96\x81", rem)) ||
+               (rem < 9 && eq_ci_ascii(s, i, "tool_call", rem))) {
+        return true;
     }
     return false;
 }
@@ -784,6 +814,15 @@ size_t find_tool_tag_start(const std::string& s, size_t* out_match_len, bool inc
             "assistant to=functions.",
             "to=functions.",
             "[](/*/commentary",
+            "[](/commentary",
+            "[](commentary",
+            "\xef\xbd\x9c" "DSML" "\xef\xbd\x9c",
+            "\xef\xbd\x9c" "dsml" "\xef\xbd\x9c",
+            "|DSML|",
+            "|dsml|",
+            "</invoke>",
+            "</parameter>",
+            "</function_calls>",
         };
         for (const char* m : kPseudoLeakMarkers) {
             size_t pos = s.find(m);
@@ -827,7 +866,7 @@ size_t tool_tag_prefix_holdback_pos(const std::string& s, bool include_generic_x
     const size_t scan_from = (s.size() > kMaxMarkerLen) ? (s.size() - kMaxMarkerLen) : 0;
     for (size_t i = scan_from; i < s.size(); ++i) {
         const unsigned char uc = static_cast<unsigned char>(s[i]);
-        if (include_generic_xml && (uc == '[' || uc == '{' || uc == 't' || uc == 'a')) {
+        if (include_generic_xml && (uc == '[' || uc == '{' || uc == 't' || uc == 'a' || uc == '|' || uc == 0xEF)) {
             const size_t rem = s.size() - i;
             static const char* const kPseudoPrefixes[] = {
                 "[{\"recipient_name\"",
@@ -835,6 +874,12 @@ size_t tool_tag_prefix_holdback_pos(const std::string& s, bool include_generic_x
                 "assistant to=functions.",
                 "to=functions.",
                 "[](/*/commentary",
+                "[](/commentary",
+                "[](commentary",
+                "\xef\xbd\x9c" "DSML" "\xef\xbd\x9c",
+                "\xef\xbd\x9c" "dsml" "\xef\xbd\x9c",
+                "|DSML|",
+                "|dsml|",
             };
             for (const char* m : kPseudoPrefixes) {
                 const size_t mlen = std::strlen(m);
@@ -2183,12 +2228,33 @@ void split_hy41_thinking(const std::string& raw, bool enable_thinking,
                 size_t erase_len = dlen;
                 if (dk == DriftedTagKind::DSML_OPEN || dk == DriftedTagKind::DSML_CLOSE) {
                     size_t gt = out_reasoning.find('>', pos + dlen);
-                    if (gt != std::string::npos && gt - pos <= 160) erase_len = (gt + 1) - pos;
+                    size_t fgt = out_reasoning.find("\xef\xbc\x9e", pos + dlen);
+                    if (fgt != std::string::npos && (gt == std::string::npos || fgt < gt)) {
+                        if (fgt - pos <= 160) erase_len = (fgt + 3) - pos;
+                    } else if (gt != std::string::npos && gt - pos <= 160) {
+                        erase_len = (gt + 1) - pos;
+                    }
                 }
                 out_reasoning.erase(pos, erase_len);
                 pos = find_next_open_angle(out_reasoning, pos);
             } else {
                 pos = find_next_open_angle(out_reasoning, pos + 1);
+            }
+        }
+        // Also strip pipe-only DSML markers (`｜DSML｜` / `|DSML|`) & commentary pseudo-calls from reasoning_content
+        static const char* const kReasoningDsmlStray[] = {
+            "\xef\xbd\x9c" "DSML" "\xef\xbd\x9c",
+            "\xef\xbd\x9c" "dsml" "\xef\xbd\x9c",
+            "|DSML|", "|dsml|",
+            "[](/*/commentary", "[](/commentary",
+        };
+        for (const char* tag : kReasoningDsmlStray) {
+            const size_t tlen = std::strlen(tag);
+            size_t p = 0;
+            while ((p = out_reasoning.find(tag, p)) != std::string::npos) {
+                size_t gt = out_reasoning.find('>', p + tlen);
+                size_t erase_len = (gt != std::string::npos && gt - p <= 120) ? ((gt + 1) - p) : tlen;
+                out_reasoning.erase(p, erase_len);
             }
         }
     }
@@ -2786,7 +2852,8 @@ bool finalize_assistant_reply(const std::string& raw_reply,
                               std::string& out_reasoning,
                               std::string& out_content,
                               std::vector<ToolCallItem>& out_calls,
-                              bool& out_stopped) {
+                              bool& out_stopped,
+                              bool suppressed_tool_attempt) {
     out_calls.clear();
     split_hy41_thinking(raw_reply, enable_thinking, out_reasoning, out_content);
     out_stopped = trim_at_stop_sequences(out_content, stop_sequences);
@@ -2796,13 +2863,16 @@ bool finalize_assistant_reply(const std::string& raw_reply,
                            parse_hy41_tool_calls(out_content, clean_content, out_calls,
                                                  param_types, &tc_truncated, true);
     if (has_calls) {
-        out_content = std::move(clean_content);
-    } else if (tc_truncated || suppress_tool_tags ||
+        // Scrub any stray DSML / drifted tags that preceded a valid tool call!
+        out_content = (find_tool_tag_start(clean_content, nullptr, true) != std::string::npos)
+            ? strip_hy41_tool_blocks(clean_content, true)
+            : std::move(clean_content);
+    } else if (tc_truncated || suppress_tool_tags || suppressed_tool_attempt ||
                find_tool_tag_start(out_content, nullptr, true) != std::string::npos) {
         const std::string before_strip = out_content;
         out_content = strip_hy41_tool_blocks(out_content, true);
         const bool actually_stripped = (out_content.size() != before_strip.size());
-        if (!has_tools && actually_stripped) {
+        if (!has_tools && (actually_stripped || suppressed_tool_attempt)) {
             auto has_refusal = [](const std::string& s) {
                 std::string lo;
                 lo.reserve(s.size());
@@ -2814,7 +2884,7 @@ bool finalize_assistant_reply(const std::string& raw_reply,
                        s.find("\xE4\xB8\x8D\xE8\x83\xBD") != std::string::npos || // 不能
                        s.find("\xE6\xB2\xA1\xE6\x9C\x89") != std::string::npos;   // 没有
             };
-            if (out_content.empty() || (out_content.size() < 160 && !has_refusal(out_content))) {
+            if (out_content.empty() || (out_content.size() < 200 && !has_refusal(out_content))) {
                 out_content = "I cannot execute tool calls or run external commands in this session because no tools are available.";
             }
         }

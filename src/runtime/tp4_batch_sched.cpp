@@ -492,7 +492,10 @@ void Hy41Tp4Runner::step_batch_tp4(int32_t B, const int32_t* tok_ids, const int3
                 }
                 const int32_t* hptr = hist.empty() ? nullptr : hist.data();
                 if (TokenSampler::is_suppressed_special_token(best_i, bsp.suppress_tool_tags, bsp.enable_thinking, hptr, hist.size())) {
-                    const bool avoid_eos = (bsp.suppress_tool_tags && TokenSampler::is_native_tool_token(best_i));
+                    const bool is_tool_tok = TokenSampler::is_native_tool_token(best_i) ||
+                                             TokenSampler::is_drifted_tool_drift_token(best_i, hptr, hist.size());
+                    if (bsp.suppress_tool_tags && is_tool_tok && bsp.suppressed_tool_hit) *bsp.suppressed_tool_hit = true;
+                    const bool avoid_eos = (bsp.suppress_tool_tags && is_tool_tok);
                     float fb_v = -1e30f;
                     int32_t fb_i = best_i;
                     for (int r = 0; r < num_ranks_; ++r) {

@@ -4,9 +4,9 @@ set(HUATENG_BACKEND "CUDA" CACHE STRING "GPU compute backend: CUDA or HIP")
 set_property(CACHE HUATENG_BACKEND PROPERTY STRINGS CUDA HIP)
 
 if(HUATENG_BACKEND STREQUAL "HIP")
-    project(HuaTeng VERSION 1.7.2 LANGUAGES CXX)
+    project(HuaTeng VERSION 1.7.3 LANGUAGES CXX)
 else()
-    project(HuaTeng VERSION 1.7.2 LANGUAGES CXX CUDA)
+    project(HuaTeng VERSION 1.7.3 LANGUAGES CXX CUDA)
 endif()
 add_compile_definitions(HUATENG_VERSION_STR="${PROJECT_VERSION}")
 

@@ -1133,7 +1133,12 @@ inline int32_t pick_greedy_spec_token(const float* h_max_val, const int32_t* h_m
     const bool suppress_tools = (sp_opt != nullptr && sp_opt->suppress_tool_tags);
     const bool enable_think   = (sp_opt == nullptr || sp_opt->enable_thinking);
     if (TokenSampler::is_suppressed_special_token(best_i, suppress_tools, enable_think, prev2, np)) {
-        const bool avoid_eos = (suppress_tools && TokenSampler::is_native_tool_token(best_i) &&
+        const bool is_tool_tok = TokenSampler::is_native_tool_token(best_i) ||
+                                 TokenSampler::is_drifted_tool_drift_token(best_i, prev2, np);
+        if (suppress_tools && is_tool_tok && sp_opt && sp_opt->suppressed_tool_hit) {
+            *sp_opt->suppressed_tool_hit = true;
+        }
+        const bool avoid_eos = (suppress_tools && is_tool_tok &&
                                 (!history_opt || history_opt->size() < 64));
         float fb_v = -1e30f;
         int32_t fb_i = best_i;
@@ -2356,19 +2361,19 @@ bool Hy41Tp4Runner::detect_repetition_loop(const std::vector<int32_t>& gen, bool
     if (n >= kG * (kHits + 2) && check_ngram_window(kG, kWin, kHits)) return true;
 
     // 3. Monotonic Soft-Loop & Phrase-Repeat Guard (NEVER skipped by speculative +1..+7 jumps!):
-    //    - In thinking (n >= 256): catches paraphrased doubt, coordinate spirals, & 5-gram repeats (rep5 >= 4)
-    //      across both English and Chinese (min_alpha >= 2) while exempting numeric-heavy math derivations.
-    //    - In content prose (n >= 320): catches runaway prose phrase loops (e.g. tb2048 rep5=76) while
-    //      explicitly exempting structured SVG/XML/JSON/code markup!
-    const int32_t soft_min_n = in_thinking ? 256 : 320;
+    //    - In thinking (n >= 512, step += 48): catches genuine overthinking spirals (trigram redundancy >= 64%
+    //      or 5/8-word phrase loops like A3 "need draw wing..."), NEVER false-killing normal Collatz/Pelican CoT at n=256!
+    //    - In content prose (n >= 384, step += 32): catches runaway prose phrase loops (e.g. tb2048 rep5=76)
+    //      while exempting structured SVG/XML/JSON/code; even numeric-heavy math content is bounded at n >= 1200!
+    const int32_t soft_min_n = in_thinking ? 512 : 384;
     bool run_soft = false;
     if (tok_opt && n >= soft_min_n) {
         if (next_soft_n != nullptr) {
             if (n >= *next_soft_n) {
                 run_soft = true;
-                *next_soft_n = n + 24;
+                *next_soft_n = n + (in_thinking ? 48 : 32);
             }
-        } else if ((n & 15) <= 4) {
+        } else if ((n & 31) <= 4) {
             run_soft = true;
         }
     }
@@ -2429,7 +2434,8 @@ bool Hy41Tp4Runner::detect_repetition_loop(const std::vector<int32_t>& gen, bool
                 }
                 return (h == 0) ? 1ULL : h;
             };
-            if (in_thinking && words.size() >= 240 && digit_words * 100u < words.size() * 22u) {
+            auto trigram_repeat_pct = [&]() -> size_t {
+                if (words.size() < 240) return 0;
                 constexpr uint32_t kWMask = 1023u;
                 uint64_t wkeys[1024];
                 uint8_t  wused[1024];
@@ -2447,9 +2453,8 @@ bool Hy41Tp4Runner::detect_repetition_loop(const std::vector<int32_t>& gen, bool
                         ++unique_tri;
                     }
                 }
-                const size_t repeated_tri = tot_tri - unique_tri;
-                if (repeated_tri * 100u >= tot_tri * 62u) return true;
-            }
+                return ((tot_tri - unique_tri) * 100u) / tot_tri;
+            };
             auto check_phrase_repeat = [&](int k_words, int min_alpha, size_t min_bytes, int min_occ) -> bool {
                 if (words.size() < static_cast<size_t>(k_words * min_occ)) return false;
                 std::vector<uint64_t> hs;
@@ -2469,19 +2474,45 @@ bool Hy41Tp4Runner::detect_repetition_loop(const std::vector<int32_t>& gen, bool
                 return false;
             };
             const bool numeric_math = (!words.empty() && digit_words * 100u >= words.size() * 22u);
-            if (!numeric_math) {
-                if (in_thinking) {
-                    if (check_phrase_repeat(8, 2, 16, 4) || check_phrase_repeat(5, 2, 12, 6) || check_phrase_repeat(3, 2, 9, 10)) return true;
-                } else {
+            if (in_thinking) {
+                if (!numeric_math) {
+                    if (words.size() >= 260 && trigram_repeat_pct() >= 64u) return true;
                     if (check_phrase_repeat(8, 3, 24, 5) || check_phrase_repeat(5, 3, 18, 8)) return true;
+                } else if (n >= 1200) {
+                    // Bound stuck numeric derivations only after >=1200 tokens (never false-kill early Collatz!)
+                    if (words.size() >= 260 && trigram_repeat_pct() >= 72u) return true;
+                    if (check_phrase_repeat(8, 2, 24, 7)) return true;
+                }
+            } else {
+                if (!numeric_math) {
+                    if (check_phrase_repeat(8, 3, 24, 5) || check_phrase_repeat(5, 3, 18, 8)) return true;
+                } else if (n >= 1200) {
+                    // Never allow infinite 8192-tok numeric CoT meltdowns in visible content!
+                    if (words.size() >= 240 && trigram_repeat_pct() >= 72u) return true;
+                    if (check_phrase_repeat(8, 2, 24, 8) || check_phrase_repeat(5, 2, 18, 14)) return true;
                 }
             }
         }
     }
     // 4. Long-output content degeneration guard (strictly gated at n >= 900):
-    //    Catches runaway natural-language/planning loops while exempting varying-coordinate SVG/XML/code templates.
-    if (!in_thinking && n >= 900) {
-        if (check_ngram_window(12, 512, 11) || check_ngram_window(9, 512, 17)) return true;
+    //    Catches runaway natural-language/planning loops while skipping structured SVG/XML/JSON/code templates
+    //    (verbatim SVG/code infinite loops remain caught by Rules 1 & 2!).
+    if (!in_thinking && n >= 900 &&
+        (check_ngram_window(12, 512, 11) || check_ngram_window(9, 512, 17))) {
+        bool is_struct_tail = false;
+        if (tok_opt) {
+            const int32_t w_beg = std::max<int32_t>(0, n - 320);
+            std::vector<int32_t> sl(base + w_beg, base + n);
+            const std::string t = tok_opt->decode(sl);
+            int sh = 0;
+            if (t.find("<svg") != std::string::npos || t.find("/>") != std::string::npos) sh += 2;
+            if (t.find("</") != std::string::npos || t.find("=\"") != std::string::npos) ++sh;
+            if (t.find("\":") != std::string::npos || t.find("```") != std::string::npos) ++sh;
+            if (t.find("def ") != std::string::npos || t.find("function ") != std::string::npos ||
+                t.find("class ") != std::string::npos || t.find("return ") != std::string::npos) ++sh;
+            is_struct_tail = (sh >= 2);
+        }
+        if (!is_struct_tail) return true;
     }
     return false;
 }
@@ -2541,6 +2572,8 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                              " tokens) exceeds max context window (" + std::to_string(hard_max_seq) + ")");
     }
     SamplingParams eff_sp = sp;
+    bool suppressed_tool_hit_flag = false;
+    if (eff_sp.suppress_tool_tags) eff_sp.suppressed_tool_hit = &suppressed_tool_hit_flag;
     int32_t max_allowed_gen = std::max(1, hard_max_seq - static_cast<int32_t>(ids.size()) - 2);
     if (eff_sp.max_new_tokens > max_allowed_gen) eff_sp.max_new_tokens = max_allowed_gen;
 
@@ -3231,7 +3264,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
         int32_t req_m1_steps = 0;
         double  req_m1_ms = 0.0;
         size_t next_bloom_probe_gen = 64;
-        int32_t next_soft_loop_n = 256;
+        int32_t next_soft_loop_n = in_thinking ? 512 : 384;
         double draft_ms_sum = 0.0, verify_ms_sum = 0.0;
 
         while (!stream_canceled && static_cast<int32_t>(generated.size()) < eff_sp.max_new_tokens) {
@@ -3265,7 +3298,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                     in_thinking = false;
                     eff_sp.enable_thinking = false;
                     phase_tok_start = generated.size();
-                    next_soft_loop_n = 320;
+                    next_soft_loop_n = 384;
                     if (hot_vram_active_ && hot_kv_i8_active_ && hot_eviction_bloom_.evicted_count() > 0) {
                         (void)apply_eviction_bloom_hot_patch(generated);
                     }
@@ -3335,7 +3368,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                 next_tok = inj_out.back();
                 in_thinking = false;
                 phase_tok_start = generated.size();
-                next_soft_loop_n = 320;
+                next_soft_loop_n = 384;
                 continue;
             } else if (!in_thinking && loop_now) {
                 hit_loop_flag = true;
@@ -3585,7 +3618,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                     if (!emit_tok(tok)) break;
                     if (in_thinking) {
                         ++think_toks;
-                        if (check_closed_thinking(generated)) { in_thinking = false; eff_sp.enable_thinking = false; phase_tok_start = generated.size(); }
+                        if (check_closed_thinking(generated)) { in_thinking = false; eff_sp.enable_thinking = false; phase_tok_start = generated.size(); next_soft_loop_n = 384; }
                     }
                 }
                 if (!newly_committed.empty()) spec_mem_.append_accepted(newly_committed);
@@ -3648,7 +3681,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                 if (!emit_tok(tok)) break;
                 if (in_thinking) {
                     ++think_toks;
-                    if (check_closed_thinking(generated)) { in_thinking = false; eff_sp.enable_thinking = false; phase_tok_start = generated.size(); }
+                    if (check_closed_thinking(generated)) { in_thinking = false; eff_sp.enable_thinking = false; phase_tok_start = generated.size(); next_soft_loop_n = 384; }
                 }
             }
             if (!newly_committed.empty()) spec_mem_.append_accepted(newly_committed);
@@ -3716,7 +3749,8 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
                 out_outcome->hit_eos    = hit_eos_flag;
                 out_outcome->hit_loop   = hit_loop_flag;
                 out_outcome->thinking_forced_closed = forced_close_think_flag;
-        out_outcome->thinking_loop_broken   = thinking_loop_broken_flag;
+                out_outcome->thinking_loop_broken   = thinking_loop_broken_flag;
+                out_outcome->suppressed_tool_attempt = suppressed_tool_hit_flag;
                 out_outcome->hit_length = (!hit_eos_flag && !hit_loop_flag && !stream_canceled &&
                                            static_cast<int32_t>(generated.size()) >= eff_sp.max_new_tokens);
             }
@@ -3892,6 +3926,7 @@ Status Hy41Tp4Runner::generate(const std::string& prompt,
         out_outcome->hit_loop   = hit_loop_flag;
         out_outcome->thinking_forced_closed = forced_close_think_flag;
         out_outcome->thinking_loop_broken   = thinking_loop_broken_flag;
+        out_outcome->suppressed_tool_attempt = suppressed_tool_hit_flag;
         out_outcome->hit_length = (!hit_eos_flag && !hit_loop_flag && !stream_canceled &&
                                    static_cast<int32_t>(generated.size()) >= eff_sp.max_new_tokens);
     }
