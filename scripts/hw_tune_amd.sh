@@ -14,7 +14,15 @@ echo "[HuaTeng hw-tune-amd] Optimizing AMD RDNA 3 (RX 7900 XTX) host for peak PC
 for d in /sys/class/drm/card*/device; do
   [ -w "$d/power/control" ] && echo on > "$d/power/control" 2>/dev/null || true
 done
-AMD_GPU_COUNT=$(ls -d /sys/class/drm/card*/device/hwmon/hwmon*/power1_cap 2>/dev/null | wc -l || echo 0)
+AMD_GPU_COUNT=0
+for _try in 1 2 3 4 5 6 7 8 9 10; do
+  AMD_GPU_COUNT=0
+  for _p in /sys/class/drm/card*/device/hwmon/hwmon*/power1_cap; do
+    [ -r "$_p" ] && AMD_GPU_COUNT=$((AMD_GPU_COUNT + 1))
+  done
+  [ "$AMD_GPU_COUNT" -ge 1 ] && break
+  sleep 1
+done
 TARGET_CAP_W="${HUATENG_AMD_POWER_CAP_W:-}"
 if [ -z "$TARGET_CAP_W" ]; then
   if [ "$AMD_GPU_COUNT" -ge 4 ]; then TARGET_CAP_W=280; else TARGET_CAP_W=350; fi
